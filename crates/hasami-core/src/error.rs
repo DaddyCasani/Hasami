@@ -68,6 +68,18 @@ pub enum HasamiError {
     #[error("error de ONNX Runtime: {0}")]
     Runtime(String),
 
+    #[error("--device gpu solicitado pero WebGPU no se pudo usar: {0}")]
+    GpuUnavailable(String),
+
+    #[error("la ruta de salida `{0}` es el propio archivo original; elige otra con --out")]
+    OutputIsInput(PathBuf),
+
+    #[error("salida inesperada del modelo: {0}")]
+    ModelOutput(String),
+
+    #[error("color inválido `{0}` (usa `transparent` o hex como `#ffffff`)")]
+    InvalidColor(String),
+
     #[error("el archivo de modelo no existe: `{0}` (descárgalo con `hasami models pull`)")]
     ModelNotInstalled(PathBuf),
 

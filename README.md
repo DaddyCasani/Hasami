@@ -1,106 +1,173 @@
 # Hasami (鋏)
 
-Toolkit **open-source, local-first y multiplataforma** (Linux primero; Windows y macOS después) para procesar assets gráficos:
+Open-source, local-first and cross-platform (Linux first, then Windows and macOS) toolkit for processing graphic assets:
 
-- ✂️ **Recorte de fondo con IA** (auto-trim + decontaminación de bordes)
-- 🔍 **Escalado (upscaling)** con RGB y alfa tratados por separado
-- 🧵 **Vectorización limpia a SVG** para Figma (VTracer + oxvg)
-- 📦 **Exportación optimizada** PNG / WebP / AVIF / SVG
+- AI background removal with auto-trim and optional solid-color backgrounds
+- Upscaling with RGB and alpha processed separately (planned)
+- Clean SVG vectorization for Figma, using VTracer and oxvg (planned)
+- Optimized export to PNG / WebP (available), AVIF / SVG (planned)
 
-Incluye **CLI**, **servidor MCP nativo** (stdio) y, en la Fase 4, una app de escritorio con **Tauri v2**.
+It ships a CLI, a native MCP server (stdio) and, in a later phase, a desktop app built with Tauri v2. Everything runs on your machine: no image is ever uploaded anywhere.
 
-> **Estado: Fase 0 (scaffolding).** Compila y pasa tests, pero la inferencia real aún no está implementada: `cut`, `upscale` y `vectorize` devuelven "no implementado".
+## Status
 
-## Arquitectura
+| Phase | Scope                                                                    | State       |
+|-------|--------------------------------------------------------------------------|-------------|
+| 0     | Workspace, contracts, `models.json`, CI                                  | done        |
+| 1     | Background removal (ONNX + WebGPU/CPU), model downloads, PNG/WebP export | **done**    |
+| 2     | Upscaling (SPAN x4), RGB and alpha handled separately                    | planned     |
+| 3     | Vectorization (VTracer + oxvg), AVIF/SVG export                          | planned     |
+| 4     | Desktop app: Tauri v2 + React + Vite                                     | planned     |
+
+The MCP tools `list_images` and `analyze_image` work today; `cut_background`, `upscale`, `vectorize` and `export_assets` keep their final signatures but are not wired to the engine yet. The `upscale` and `vectorize` CLI commands report "not implemented".
+
+## Quick start
+
+Requires Rust 1.92 or newer.
+
+```bash
+cargo build --release -p hasami-cli
+
+# List the model catalog and what is already downloaded
+./target/release/hasami models list
+
+# Download a model (about 213 MiB; the SHA-256 is verified against models.json)
+./target/release/hasami models download ben2-base
+
+# Remove the background of one photo, crop to the subject, force the GPU
+./target/release/hasami cut photo.jpg --trim --device gpu
+```
+
+The first `cut` downloads the default model automatically if it is missing.
+
+### `hasami cut`
+
+```text
+hasami cut <INPUT> [--out <PATH>] [--format png|webp] [--quality 90]
+                   [--trim] [--padding 0] [--bg transparent|#ffffff]
+                   [--model ben2-base] [--device auto|gpu|cpu]
+```
+
+| Option        | Meaning                                                                                  |
+|---------------|------------------------------------------------------------------------------------------|
+| `INPUT`       | A single image, or a folder (every `jpg`, `jpeg`, `png`, `webp` inside; not recursive)   |
+| `--out`       | Output file, or an output folder (existing, or ending in `/`). Created if needed         |
+| `--format`    | `png` (default) or `webp`. If omitted it is deduced from the extension of `--out`        |
+| `--quality`   | 1-100, WebP only. `100` switches to lossless WebP. PNG is always lossless                |
+| `--trim`      | Crop the canvas to the bounding box of the non-transparent pixels                        |
+| `--padding`   | Extra margin in pixels around the subject (requires `--trim`)                            |
+| `--bg`        | `transparent` (default) or a hex color (`#ffffff`, `fff`) to composite onto              |
+| `--model`     | Model id from the catalog. Defaults to the default `background_removal` model            |
+| `--device`    | `auto` (default), `gpu` or `cpu`. Also readable from the `HASAMI_DEVICE` variable        |
+
+Output rules:
+
+- The original file is never overwritten. Without `--out`, results are written next to the source as `<name>_cut.<ext>`; in folder mode they go to `--out` if given.
+- When scanning a folder, files whose name already ends in `_cut` are skipped so previous results are not reprocessed.
+- In folder mode a failing image does not stop the batch; the command reports the failures at the end and exits with an error code.
+- Formats are detected from file contents, so a `.jpg` that is really a PNG still loads.
+
+### Other commands
+
+```bash
+hasami models list [--task background_removal|upscale]
+hasami models download <id> [--force]     # alias: pull
+hasami models verify <id>
+hasami models path <id>
+hasami mcp                                # MCP server over stdio
+```
+
+Add `-v` for Hasami logs, `-vv` to also see ONNX Runtime/WebGPU details.
+
+## GPU acceleration
+
+`hasami-core` builds `ort` v2 with the `webgpu` feature. WebGPU runs on Dawn, which uses Vulkan on Linux, Direct3D 12 on Windows and Metal on macOS.
+
+| `--device` | Behavior                                                                                       |
+|------------|------------------------------------------------------------------------------------------------|
+| `auto`     | Try WebGPU. If it cannot be registered, or fails during inference, silently fall back to CPU   |
+| `gpu`      | Require WebGPU. Fails with a clear error instead of falling back                               |
+| `cpu`      | CPU only                                                                                       |
+
+Every `cut` run prints the execution provider that ended up active:
+
+```text
+Model: ben2-base | execution provider: webgpu (--device gpu)
+```
+
+Notes:
+
+- Some GPUs have lower limits than some models need. For example, BiRefNet Lite fails on WebGPU on an Intel Iris Xe (a shader needs 17 storage buffers, the limit is 16). With `--device auto` Hasami detects the failure and finishes on CPU; with `--device gpu` it reports the error. BEN2 runs fine on the same GPU.
+- On Linux the binary loads `libwebgpu_dawn.so` at runtime. The build adds `$ORIGIN` and `$ORIGIN/../lib` to the rpath, so keep that library next to the `hasami` executable (Cargo already places it in `target/<profile>/`) or in `../lib` when installing the binary elsewhere. On Windows put the DLL next to the `.exe`.
+- A working Vulkan driver is required for the GPU path (`vulkaninfo --summary` should list your GPU).
+
+## Models and licenses
+
+The source code is MIT. **Model weights are never stored in this repository** (`*.onnx` is git-ignored). They are downloaded on demand to the user cache from the URLs in [`models.json`](models.json), pinned to a specific revision, and checked against the SHA-256 recorded there. A mismatching download is deleted. If a catalog entry still has the `TODO_VERIFY_SHA256` placeholder, the download is kept and the computed SHA-256 is printed so you can pin it.
+
+| ID              | Task                 | License   | Commercial use       | Default | Source                                                  |
+|-----------------|----------------------|-----------|----------------------|---------|---------------------------------------------------------|
+| `ben2-base`     | `background_removal` | MIT       | Yes                  | Yes     | [PramaLLC/BEN2](https://huggingface.co/PramaLLC/BEN2) (`BEN2_Base.onnx`) |
+| `birefnet-lite` | `background_removal` | MIT       | Yes                  | No      | [onnx-community/BiRefNet_lite-ONNX](https://huggingface.co/onnx-community/BiRefNet_lite-ONNX), export of [ZhengPeng7/BiRefNet](https://github.com/ZhengPeng7/BiRefNet) |
+| `span-4x-nomos` | `upscale`            | CC-BY-4.0 | Yes, with attribution | Yes    | OpenModelDB/4xNomosUni_span_multijpg (Phase 2, no artifact pinned yet) |
+
+Always check the current license of a model before redistributing it or its outputs.
+
+### Per-model preprocessing
+
+Each model is trained with its own input normalization, so it lives in the catalog (`preprocess` / `postprocess`) rather than in code:
+
+| Model           | Input         | Normalization                              | Output handling                         |
+|-----------------|---------------|--------------------------------------------|-----------------------------------------|
+| `ben2-base`     | 1024x1024 RGB | none (values in `[0, 1]`)                  | FP16 mask, min-max normalized           |
+| `birefnet-lite` | 1024x1024 RGB | ImageNet mean `[0.485, 0.456, 0.406]`, std `[0.229, 0.224, 0.225]` | sigmoid applied if the output is logits |
+
+BEN2 is the exception to ImageNet normalization: its official ONNX reference script feeds raw `[0, 1]` pixels, so applying mean/std would degrade the mask.
+
+### Cache and configuration
+
+| OS      | Model cache                                   | Optional catalog override                       |
+|---------|-----------------------------------------------|-------------------------------------------------|
+| Linux   | `~/.local/share/hasami/models`                | `~/.config/hasami/models.json`                  |
+| macOS   | `~/Library/Application Support/hasami/models` | `~/Library/Application Support/hasami/models.json` |
+| Windows | `%APPDATA%\hasami\data\models`                | `%APPDATA%\hasami\config\models.json`           |
+
+The catalog embedded in the binary is used unless the override file exists, in which case it replaces it entirely (an invalid override is an error, never silently ignored). Setting `HASAMI_HOME` moves both data and configuration under that directory.
+
+## Architecture
 
 ```text
 hasami/
-├── models.json               # Catálogo oficial de modelos (sin pesos)
+├── models.json               # Official model catalog (no weights)
 ├── crates/
-│   ├── hasami-core/          # Motor puro (sin CLI ni UI)
-│   │   ├── config.rs         #   Rutas de caché por SO + Device (auto/gpu/cpu)
-│   │   ├── error.rs          #   Errores tipados (thiserror)
-│   │   ├── models.rs         #   models.json + ModelManager (descarga + SHA-256)
-│   │   ├── runtime.rs        #   Sesiones ort con [WebGPU, CPU]
-│   │   └── pipeline/         #   Contratos: cut · upscale · vectorize · export
-│   ├── hasami-mcp/           # Servidor MCP por stdio (rmcp)
-│   └── hasami-cli/           # Binario `hasami` (clap v4)
-└── apps/desktop/             # Fase 4: Tauri v2 + React + Vite
+│   ├── hasami-core/          # Pure engine (no CLI or UI dependency)
+│   │   ├── config.rs         #   OS cache paths, Device (auto/gpu/cpu)
+│   │   ├── error.rs          #   Typed errors (thiserror)
+│   │   ├── models.rs         #   Catalog + ModelManager (streaming download, SHA-256)
+│   │   ├── runtime.rs        #   ONNX Runtime sessions: WebGPU with CPU fallback
+│   │   └── pipeline/
+│   │       ├── cut.rs        #   Preprocess, inference, mask, auto-trim, background
+│   │       ├── export.rs     #   PNG/WebP export, output path rules
+│   │       ├── upscale.rs    #   Contract (Phase 2)
+│   │       └── vectorize.rs  #   Contract and presets (Phase 3)
+│   ├── hasami-mcp/           # MCP server over stdio (rmcp)
+│   └── hasami-cli/           # `hasami` binary (clap)
+└── apps/desktop/             # Phase 4: Tauri v2 + React + Vite
 ```
 
-`hasami-cli`, `hasami-mcp` y la futura app Tauri dependen de `hasami-core`; `hasami-core` no depende de ninguno de ellos.
+`hasami-cli`, `hasami-mcp` and the future Tauri app depend on `hasami-core`; `hasami-core` depends on none of them.
 
-### Aceleración GPU
+The background-removal pipeline (`pipeline::cut::cut_background`):
 
-`hasami-core` compila `ort` v2 con el feature `webgpu` (Dawn): **Vulkan** en Linux, **D3D12** en Windows y **Metal** en macOS. La selección se controla con `--device` (o `HASAMI_DEVICE`):
+1. Resize to the model input (Lanczos3), normalize, build an NCHW `[1, 3, H, W]` `f32` tensor.
+2. Run the ONNX session. FP32 and FP16 outputs are both accepted.
+3. Apply sigmoid when the output holds logits, optionally min-max normalize, and resize the mask back to the original size with bilinear filtering.
+4. Use the mask as the alpha channel (multiplied with any existing alpha).
+5. Optionally crop to the subject's bounding box plus padding, and optionally composite onto a solid color.
 
-| `--device` | Proveedores de ejecución | Comportamiento                          |
-|------------|--------------------------|------------------------------------------|
-| `auto`     | WebGPU → CPU             | Fallback silencioso a CPU (por defecto)  |
-| `gpu`      | WebGPU → CPU             | Fallback a CPU con aviso en el log       |
-| `cpu`      | CPU                      | Nunca usa la GPU                         |
+`CutSession` wraps a session and implements the `auto` fallback: if WebGPU fails during inference, it rebuilds the session on CPU and retries the same image.
 
-### Rutas de caché de modelos
-
-| SO      | Ruta                                          |
-|---------|-----------------------------------------------|
-| Linux   | `~/.local/share/hasami/models`                |
-| macOS   | `~/Library/Application Support/hasami/models` |
-| Windows | `%APPDATA%\hasami\data\models`                |
-
-Sobrescribible con `HASAMI_HOME` (directorio base; los modelos van en `$HASAMI_HOME/models`).
-
-## Licencias: código vs. modelos
-
-| Componente              | Licencia                                     |
-|-------------------------|----------------------------------------------|
-| Código fuente de Hasami | **MIT** (ver [`LICENSE`](LICENSE))           |
-| Pesos de modelos IA     | **Licencia propia de cada modelo** (abajo)   |
-
-**Los pesos de los modelos nunca se guardan en este repositorio** (`*.onnx` está en `.gitignore`). Se descargan bajo demanda desde las URLs de [`models.json`](models.json) y se verifican con **SHA-256** antes de usarse; un modelo con hash `TODO_VERIFY_SHA256` se rechaza.
-
-| ID              | Tarea              | Licencia  | Uso comercial | Por defecto | Origen                                   |
-|-----------------|--------------------|-----------|---------------|-------------|------------------------------------------|
-| `ben2-base`     | `background_removal` | MIT       | Sí            | Sí          | `PramaLLC/BEN2`                          |
-| `birefnet-lite` | `background_removal` | MIT       | Sí            | No          | `ZhengPeng7/BiRefNet`                    |
-| `span-4x-nomos` | `upscale`          | CC-BY-4.0 | Sí (con atribución) | Sí    | `OpenModelDB/4xNomosUni_span_multijpg`   |
-
-> ⚠️ Los campos `sha256` y `download_url` de `models.json` son **placeholders** (`TODO_VERIFY_SHA256` / `TODO_VERIFY_URL`) hasta fijar los artefactos ONNX exactos. Revisa siempre la licencia vigente de cada modelo antes de redistribuirlo.
-
-## Uso (Fase 0)
-
-```bash
-cargo run -p hasami-cli -- --help
-cargo run -p hasami-cli -- models list
-cargo run -p hasami-cli -- --device cpu cut foto.jpg      # -> "no implementado" (Fase 1)
-cargo run -p hasami-cli -- mcp                            # servidor MCP por stdio
-```
-
-### Servidor MCP
-
-Tools expuestas: `list_images`, `analyze_image` (funcionales) y `cut_background`, `upscale`, `vectorize`, `export_assets` (firmas definitivas, implementación pendiente). Ejemplo de configuración de cliente:
-
-```json
-{
-  "mcpServers": {
-    "hasami": { "command": "hasami", "args": ["mcp"] }
-  }
-}
-```
-
-## Hoja de ruta
-
-| Fase | Contenido                                                          |
-|------|--------------------------------------------------------------------|
-| 0    | Scaffolding, contratos, `models.json`, CI (**esta fase**)          |
-| 1    | Inferencia de quitafondos (BEN2 / BiRefNet), auto-trim, decontaminación |
-| 2    | Upscaling (SPAN x4) con RGB y alfa separados                       |
-| 3    | Vectorización (VTracer + oxvg) y exportación PNG/WebP/AVIF/SVG     |
-| 4    | App de escritorio Tauri v2 + React + Vite                          |
-
-## Desarrollo
-
-Requiere Rust ≥ 1.92.
+## Development
 
 ```bash
 cargo fmt --all --check
@@ -108,6 +175,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-## Licencia
+The test suite needs no network access and no model files. End-to-end inference is covered with a tiny ONNX graph generated in memory (FP32 and FP16 variants), and the downloader is tested against a local HTTP server.
 
-Código bajo [MIT](LICENSE) © 2026 Dylan Casani. Los modelos mantienen sus licencias originales.
+## License
+
+Source code: [MIT](LICENSE), Copyright 2026 Dylan Casani. Models keep their original licenses.

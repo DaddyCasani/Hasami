@@ -8,7 +8,12 @@
 //! | macOS   | `~/Library/Application Support/hasami/models`         |
 //! | Windows | `%APPDATA%\hasami\data\models`                        |
 //!
-//! La variable de entorno `HASAMI_HOME` sobrescribe el directorio base de datos.
+//! La variable de entorno `HASAMI_HOME` sobrescribe el directorio base de datos y de
+//! configuración (útil para tests y entornos portables).
+//!
+//! Directorio de configuración (override opcional de `models.json`):
+//! `~/.config/hasami/models.json` en Linux, `~/Library/Application Support/hasami/` en macOS y
+//! `%APPDATA%\hasami\config\` en Windows.
 
 use std::{fmt, path::PathBuf, str::FromStr};
 
@@ -71,6 +76,8 @@ impl FromStr for Device {
 pub struct Config {
     /// Directorio base de datos (`.../hasami`).
     pub data_dir: PathBuf,
+    /// Directorio de configuración del usuario (puede contener un `models.json` propio).
+    pub config_dir: PathBuf,
     /// Directorio donde viven los pesos `.onnx` descargados.
     pub models_dir: PathBuf,
     /// Dispositivo solicitado.
@@ -80,15 +87,22 @@ pub struct Config {
 impl Config {
     /// Construye una configuración con rutas por defecto del SO (o `HASAMI_HOME`).
     pub fn discover() -> Result<Self> {
-        let data_dir = default_data_dir()?;
-        Ok(Self::with_data_dir(data_dir))
+        if let Some(home) = home_override() {
+            return Ok(Self::with_data_dir(home));
+        }
+        let dirs = ProjectDirs::from("", "", "hasami").ok_or(HasamiError::NoHomeDir)?;
+        let mut config = Self::with_data_dir(dirs.data_dir());
+        config.config_dir = dirs.config_dir().to_path_buf();
+        Ok(config)
     }
 
-    /// Construye una configuración a partir de un directorio base explícito.
+    /// Construye una configuración a partir de un directorio base explícito
+    /// (datos y configuración comparten directorio).
     pub fn with_data_dir(data_dir: impl Into<PathBuf>) -> Self {
         let data_dir = data_dir.into();
         let models_dir = data_dir.join("models");
         Self {
+            config_dir: data_dir.clone(),
             data_dir,
             models_dir,
             device: Device::Auto,
@@ -102,16 +116,27 @@ impl Config {
         self
     }
 
+    /// Ruta donde el usuario puede colocar su propio `models.json` (override del embebido).
+    pub fn catalog_override_path(&self) -> PathBuf {
+        self.config_dir.join("models.json")
+    }
+
     /// Ruta absoluta esperada para el archivo de un modelo.
     pub fn model_path(&self, filename: &str) -> PathBuf {
         self.models_dir.join(filename)
     }
 }
 
+fn home_override() -> Option<PathBuf> {
+    std::env::var_os(ENV_HOME)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Directorio base de datos: `HASAMI_HOME` o el estándar del SO.
 pub fn default_data_dir() -> Result<PathBuf> {
-    if let Some(custom) = std::env::var_os(ENV_HOME).filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(custom));
+    if let Some(custom) = home_override() {
+        return Ok(custom);
     }
     ProjectDirs::from("", "", "hasami")
         .map(|dirs| dirs.data_dir().to_path_buf())
@@ -146,5 +171,9 @@ mod tests {
             PathBuf::from("/tmp/hasami-test/models/x.onnx")
         );
         assert_eq!(cfg.device, Device::Auto);
+        assert_eq!(
+            cfg.catalog_override_path(),
+            PathBuf::from("/tmp/hasami-test/models.json")
+        );
     }
 }

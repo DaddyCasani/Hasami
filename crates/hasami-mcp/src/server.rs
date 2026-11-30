@@ -79,10 +79,12 @@ pub struct CutBackgroundParams {
     pub output: Option<String>,
     /// Id del modelo en `models.json` (por defecto el modelo por defecto de la tarea).
     pub model: Option<String>,
-    /// Recortar el lienzo al sujeto (por defecto `true`).
-    pub auto_trim: Option<bool>,
-    /// Eliminar el halo del fondo en los bordes (por defecto `true`).
-    pub decontaminate: Option<bool>,
+    /// Recortar el lienzo al sujeto (por defecto `false`).
+    pub trim: Option<bool>,
+    /// Margen en px alrededor del sujeto tras el trim (por defecto 0).
+    pub padding: Option<u32>,
+    /// `transparent` (por defecto) o un color hex como `#ffffff`.
+    pub background: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -157,8 +159,6 @@ pub struct ExportAssetsParams {
     pub formats: Option<Vec<FormatParam>>,
     /// Calidad 1-100 para formatos con pérdida (por defecto 90).
     pub quality: Option<u8>,
-    /// Lado máximo en px (sin límite por defecto).
-    pub max_side: Option<u32>,
 }
 
 // ---------------------------------------------------------------------------
@@ -212,12 +212,17 @@ impl HasamiServer {
     ) -> Result<String, String> {
         let defaults = CutOptions::default();
         let _options = CutOptions {
-            model: p.model,
-            auto_trim: p.auto_trim.unwrap_or(defaults.auto_trim),
-            decontaminate: p.decontaminate.unwrap_or(defaults.decontaminate),
+            trim: p.trim.unwrap_or(defaults.trim),
+            padding: p.padding.unwrap_or(defaults.padding),
+            background: match p.background.as_deref() {
+                Some(bg) => bg
+                    .parse()
+                    .map_err(|e: hasami_core::HasamiError| e.to_string())?,
+                None => defaults.background,
+            },
             ..defaults
         };
-        let _ = (p.input, p.output);
+        let _ = (p.input, p.output, p.model);
         Err(not_implemented("cut_background", "Fase 1"))
     }
 
@@ -265,8 +270,6 @@ impl HasamiServer {
             ExportOptions {
                 format,
                 quality: p.quality.unwrap_or(ExportOptions::default().quality),
-                max_side: p.max_side,
-                ..ExportOptions::default()
             }
             .validate()
             .map_err(|e| e.to_string())?;

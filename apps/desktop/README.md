@@ -1,11 +1,11 @@
-# Hasami Desktop (Fase 4)
+# Hasami Desktop (Phase 4)
 
-> **Placeholder.** Aquí vivirá la app de escritorio de Hasami.
+Placeholder. The desktop app will live here.
 
-Stack previsto:
+Planned stack:
 
-- **Tauri v2** (backend Rust que depende de `hasami-core` directamente, sin pasar por la CLI).
-- **React + Vite + TypeScript** para la interfaz.
-- Mismo catálogo `models.json` y misma caché de modelos que la CLI y el servidor MCP.
+- Tauri v2, with a Rust backend that depends on `hasami-core` directly (not on the CLI).
+- React, Vite and TypeScript for the UI.
+- The same `models.json` catalog and model cache as the CLI and the MCP server.
 
-Hasta la Fase 4 este directorio **no forma parte del workspace de Cargo** y no hay código ni dependencias de Node.
+Until Phase 4 this directory is not part of the Cargo workspace and contains no code or Node dependencies.

@@ -5,7 +5,7 @@
 //!
 //! - [`config`]: rutas de caché por SO y selección de [`Device`](config::Device).
 //! - [`models`]: catálogo `models.json` + descarga bajo demanda con SHA-256.
-//! - [`runtime`]: sesiones `ort` con `[WebGPU, CPU]`.
+//! - [`runtime`]: sesiones `ort` con WebGPU (Vulkan/D3D12/Metal) y fallback a CPU.
 //! - [`pipeline`]: contratos de `cut`, `upscale`, `vectorize` y `export`.
 
 pub mod config;
@@ -17,7 +17,7 @@ pub mod runtime;
 pub use config::{Config, Device};
 pub use error::{HasamiError, Result};
 pub use models::{FsModelManager, ModelCatalog, ModelEntry, ModelManager, ModelTask};
-pub use runtime::Runtime;
+pub use runtime::{Backend, create_session, create_session_with_backend};
 
 /// Versión del crate (útil para `--version` y User-Agent).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
