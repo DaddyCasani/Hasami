@@ -1,0 +1,28 @@
+# Rust
+target/
+**/*.rs.bk
+
+# Node / frontend (apps/desktop, Fase 4)
+node_modules/
+dist/
+
+# Pesos de modelos IA: NUNCA van al repositorio (licencias separadas, ver models.json)
+*.onnx
+*.onnx_data
+*.ort
+*.safetensors
+*.pth
+cache/
+
+# Binarios de ONNX Runtime descargados por `ort`
+*.so
+*.so.*
+*.dylib
+*.dll
+
+# Editor / SO
+.idea/
+.vscode/
+.DS_Store
+*.swp
+.env

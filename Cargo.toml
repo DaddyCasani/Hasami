@@ -1,0 +1,68 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/hasami-core",
+    "crates/hasami-mcp",
+    "crates/hasami-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+authors = ["Dylan Casani"]
+repository = "https://github.com/dylancasani/hasami"
+
+[workspace.dependencies]
+# Crates internos
+hasami-core = { path = "crates/hasami-core", version = "0.1.0" }
+hasami-mcp = { path = "crates/hasami-mcp", version = "0.1.0" }
+
+# Async / utilidades
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# CLI y rutas del SO
+clap = { version = "4", features = ["derive", "env"] }
+directories = "6"
+
+# Inferencia local (ONNX Runtime). `webgpu` => Dawn: Vulkan (Linux), D3D12 (Windows), Metal (macOS).
+# `tls-rustls` evita depender de OpenSSL del sistema al descargar los binarios de ONNX Runtime.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = [
+    "std",
+    "ndarray",
+    "tracing",
+    "download-binaries",
+    "tls-rustls",
+    "copy-dylibs",
+    "api-31",
+    "webgpu",
+] }
+
+# Imágenes, red y hashing
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+sha2 = "0.11"
+
+# Servidor MCP (SDK oficial de Rust)
+rmcp = { version = "3", features = ["server", "macros", "transport-io"] }
+
+# Solo tests
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

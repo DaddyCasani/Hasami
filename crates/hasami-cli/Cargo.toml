@@ -1,0 +1,26 @@
+[package]
+name = "hasami-cli"
+description = "CLI `hasami`: quitafondos, upscaling, vectorización, gestión de modelos y servidor MCP."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "hasami"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+hasami-core = { workspace = true }
+hasami-mcp = { workspace = true }
+image = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

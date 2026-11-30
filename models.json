@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "models": [
+    {
+      "id": "ben2-base",
+      "name": "BEN2 Base",
+      "task": "background_removal",
+      "license": "MIT",
+      "commercial_use": true,
+      "default": true,
+      "repo": "PramaLLC/BEN2",
+      "filename": "ben2-base.onnx",
+      "download_url": "TODO_VERIFY_URL",
+      "sha256": "TODO_VERIFY_SHA256",
+      "size_bytes": null,
+      "notes": "Quitafondos de alta calidad. Verificar el artefacto ONNX exacto antes de fijar url/sha256."
+    },
+    {
+      "id": "birefnet-lite",
+      "name": "BiRefNet Lite",
+      "task": "background_removal",
+      "license": "MIT",
+      "commercial_use": true,
+      "default": false,
+      "repo": "ZhengPeng7/BiRefNet",
+      "filename": "birefnet-lite.onnx",
+      "download_url": "TODO_VERIFY_URL",
+      "sha256": "TODO_VERIFY_SHA256",
+      "size_bytes": null,
+      "notes": "Alternativa ligera para equipos con poca VRAM/RAM."
+    },
+    {
+      "id": "span-4x-nomos",
+      "name": "SPAN 4x NomosUni (multijpg)",
+      "task": "upscale",
+      "license": "CC-BY-4.0",
+      "commercial_use": true,
+      "default": true,
+      "source": "OpenModelDB/4xNomosUni_span_multijpg",
+      "filename": "span-4x-nomos.onnx",
+      "download_url": "TODO_VERIFY_URL",
+      "sha256": "TODO_VERIFY_SHA256",
+      "size_bytes": null,
+      "scale": 4,
+      "attribution": "4xNomosUni_span_multijpg (OpenModelDB) - CC-BY-4.0. Requiere atribución al redistribuir resultados o el modelo.",
+      "notes": "Escalado x4. La licencia CC-BY-4.0 exige atribución."
+    }
+  ]
+}

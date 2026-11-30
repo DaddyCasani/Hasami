@@ -1,0 +1,27 @@
+[package]
+name = "hasami-core"
+description = "Motor puro de Hasami: quitafondos, upscaling, vectorización y exportación (sin CLI ni UI)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+directories = { workspace = true }
+image = { workspace = true }
+ort = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
