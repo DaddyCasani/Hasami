@@ -15,6 +15,7 @@ workspace = true
 directories = { workspace = true }
 half = { workspace = true }
 image = { workspace = true }
+moxcms = { workspace = true }
 ort = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }

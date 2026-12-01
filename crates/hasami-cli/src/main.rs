@@ -17,6 +17,7 @@ use hasami_core::{
     Backend, Config, Device, FsModelManager, ModelEntry, ModelManager, ModelTask,
     doctor::{self, BackendTiming},
     download,
+    imageio::IccOutcome,
     models::{DownloadProgress, ModelStatus},
     pipeline::{
         cut::{Background, CutOptions, CutSession},
@@ -743,10 +744,24 @@ async fn cmd_cut(config: Config, args: CutArgs) -> Result<()> {
 // upscale / vectorize (stubs hasta sus fases)
 // ---------------------------------------------------------------------------------------
 
-/// Abre una imagen (formato por contenido) aplicando su orientación EXIF.
+/// Abre una imagen (formato por contenido): color convertido a sRGB y orientación EXIF aplicada.
+/// Si su perfil ICC no es soportado, avisa en `warnings` y sigue asumiendo sRGB.
+fn load_image_to(path: &Path, warnings: &mut impl Write) -> Result<image::DynamicImage> {
+    let loaded = hasami_core::imageio::load_image_with_report(path).map_err(|e| {
+        anyhow::Error::new(e).context(t!("cut.err_open_image", path = path.display()))
+    })?;
+    if matches!(loaded.icc, IccOutcome::Unsupported { .. }) {
+        let _ = writeln!(
+            warnings,
+            "{}",
+            t!("cut.warn_icc_unsupported", path = path.display())
+        );
+    }
+    Ok(loaded.image)
+}
+
 fn load_image(path: &Path) -> Result<image::DynamicImage> {
-    hasami_core::imageio::load_image(path)
-        .map_err(|e| anyhow::Error::new(e).context(t!("cut.err_open_image", path = path.display())))
+    load_image_to(path, &mut std::io::stderr())
 }
 
 fn cmd_upscale(args: UpscaleArgs) -> Result<()> {
@@ -1378,6 +1393,61 @@ mod tests {
             single.finish(&mut Vec::new()).unwrap_err().to_string(),
             "could not open"
         );
+    }
+
+    /// PNG de un solo color con un perfil ICC incrustado.
+    fn png_with_icc(path: &Path, icc: Vec<u8>) {
+        use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+
+        let raw = [200u8, 120, 100].repeat(8 * 8);
+        let mut bytes = Vec::new();
+        let mut encoder = PngEncoder::new(&mut bytes);
+        encoder.set_icc_profile(icc).unwrap();
+        encoder
+            .write_image(&raw, 8, 8, ExtendedColorType::Rgb8)
+            .unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn unsupported_icc_profile_warns_and_continues_assuming_srgb() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("a.png");
+        png_with_icc(&path, b"not an icc profile".to_vec());
+
+        let mut warnings = Vec::new();
+        let img = load_image_to(&path, &mut warnings).unwrap();
+        let text = String::from_utf8(warnings).unwrap();
+        assert!(
+            text.contains("ICC") && text.contains("assuming sRGB"),
+            "{text}"
+        );
+        assert!(text.contains("a.png"), "{text}");
+        assert_eq!(img.to_rgb8().get_pixel(0, 0).0, [200, 120, 100]);
+
+        // Spanish text of the same warning (the catalog entry, without switching the global
+        // language of the test process).
+        let es = i18n::tr(
+            Lang::Es,
+            "cut.warn_icc_unsupported",
+            &[("path", "a.png".to_owned())],
+        );
+        assert!(es.contains("no soportado") && es.contains("sRGB"), "{es}");
+    }
+
+    #[test]
+    fn supported_profiles_do_not_warn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("p3.png");
+        png_with_icc(
+            &path,
+            moxcms::ColorProfile::new_display_p3().encode().unwrap(),
+        );
+        let mut warnings = Vec::new();
+        let img = load_image_to(&path, &mut warnings).unwrap();
+        assert!(warnings.is_empty());
+        // Converted from Display P3: no longer the stored value.
+        assert_ne!(img.to_rgb8().get_pixel(0, 0).0, [200, 120, 100]);
     }
 
     // --- `hasami cut` de extremo a extremo con un modelo ONNX sintético (sin descargas) ------

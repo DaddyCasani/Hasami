@@ -87,7 +87,8 @@ Reglas de salida:
 - Los formatos se detectan por el contenido del archivo, así que un `.jpg` que en realidad es un PNG se carga igualmente.
 - **La orientación EXIF se aplica al cargar**, antes de cualquier proceso, de modo que las fotos que móviles y cámaras guardan de lado se segmentan (y se exportan) como las ves. Soportado para JPEG, PNG (`eXIf`) y WebP.
 - WebP conserva el canal alfa (comprimido sin pérdida) con cualquier `--quality`.
-- **No se escriben metadatos en la salida.** Los archivos se codifican a partir de los píxeles, así que el EXIF, la ubicación GPS, el XMP y los perfiles ICC del original nunca se copian. Los colores se escriben tal cual, sin perfil ICC.
+- **Los colores se convierten a sRGB al cargar.** Si la entrada trae un perfil ICC distinto de sRGB (Display P3, Adobe RGB, un perfil de grises...), sus píxeles se convierten a sRGB con [moxcms](https://crates.io/crates/moxcms) (Rust puro) antes de procesar. Un perfil equivalente a sRGB deja los píxeles intactos, y una imagen sin perfil se asume sRGB. Se soportan perfiles RGB y de grises. Si el perfil no se puede leer o es de un tipo no soportado (CMYK, Lab, datos corruptos), Hasami muestra un aviso y continúa asumiendo sRGB. Las imágenes convertidas se procesan a 8 bits por canal.
+- **No se escriben metadatos en la salida.** Los archivos se codifican a partir de los píxeles, así que el EXIF, la ubicación GPS, el XMP y los perfiles ICC del original nunca se copian. Junto con el punto anterior, el resultado es siempre sRGB sin perfil incrustado.
 
 ### Otros comandos
 

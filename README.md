@@ -87,7 +87,8 @@ Output rules:
 - Formats are detected from file contents, so a `.jpg` that is really a PNG still loads.
 - **EXIF orientation is applied on load**, before any processing, so photos stored sideways by phones and cameras are segmented (and exported) the way you see them. Supported for JPEG, PNG (`eXIf`) and WebP.
 - WebP keeps the alpha channel (compressed losslessly) at any `--quality`.
-- **No metadata is written to the output.** Files are encoded from raw pixels, so EXIF, GPS location, XMP and ICC profiles from the original are never copied. Pixel colors are written as is, without an ICC profile.
+- **Colors are converted to sRGB on load.** If the input carries an ICC profile that is not sRGB (Display P3, Adobe RGB, a gray profile...), its pixels are converted to sRGB with [moxcms](https://crates.io/crates/moxcms) (pure Rust) before processing. A profile that is equivalent to sRGB leaves the pixels untouched, and an image without a profile is assumed to be sRGB. RGB and gray profiles are supported. If the profile cannot be read or is of an unsupported kind (CMYK, Lab, corrupt data), Hasami prints a warning and continues assuming sRGB. Converted images are processed at 8 bits per channel.
+- **No metadata is written to the output.** Files are encoded from raw pixels, so EXIF, GPS location, XMP and ICC profiles from the original are never copied. Together with the previous point, the result is always plain sRGB with no embedded profile.
 
 ### Other commands
 

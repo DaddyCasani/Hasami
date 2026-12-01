@@ -565,10 +565,11 @@ mod tests {
     fn exported_files_carry_no_exif_gps_or_other_metadata() {
         use crate::imageio::{load_from_memory, testing::*};
 
-        // Entrada con EXIF completo (descripción, orientación y un IFD de GPS), en JPEG y PNG.
+        // Entrada con EXIF completo (descripción, orientación y un IFD de GPS), en JPEG, PNG y WebP.
         let inputs = [
             jpeg_with_exif(&quadrants(), Some(6), true),
             png_with_exif(&quadrants(), Some(6), true),
+            webp_with_exif(&quadrants(), Some(6), true),
         ];
         for input in inputs {
             assert!(
@@ -608,6 +609,72 @@ mod tests {
                     }
                     _ => unreachable!(),
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn icc_inputs_are_exported_as_plain_srgb_without_a_profile() {
+        use crate::imageio::{IccOutcome, load_from_memory_with_report, testing::*};
+        use image::ExtendedColorType::Rgb8;
+
+        // Display P3 con un color saturado de P3 que cambia al pasar a sRGB.
+        let icc = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+        let src = image::RgbImage::from_pixel(8, 8, image::Rgb([200, 120, 100]));
+        let inputs = [
+            ("png", png_with_icc(src.as_raw(), 8, 8, Rgb8, &icc)),
+            ("jpeg", jpeg_with_icc(&src, &icc)),
+            ("webp", webp_with_metadata(&src, Some(&icc), None)),
+        ];
+        for (name, input) in inputs {
+            assert!(
+                contains(&input, b"ICC_PROFILE")
+                    || contains(&input, b"iCCP")
+                    || contains(&input, b"ICCP"),
+                "{name}: la entrada sí trae el perfil"
+            );
+            let loaded = load_from_memory_with_report(&input).unwrap();
+            assert_eq!(loaded.icc, IccOutcome::Converted, "{name}");
+            let img = loaded.image.to_rgba8();
+            let converted = img.get_pixel(0, 0).0;
+            assert!(
+                converted[0] > 200 && converted[1] < 120 && converted[2] < 100,
+                "{name}: el rojo de P3 es más saturado en sRGB: {converted:?}"
+            );
+
+            for format in [ExportFormat::Png, ExportFormat::Webp] {
+                let out = encode_image(
+                    &img,
+                    &ExportOptions {
+                        format,
+                        quality: 100,
+                    },
+                )
+                .unwrap();
+                let chunks = match format {
+                    ExportFormat::Png => png_chunk_types(&out),
+                    _ => webp_chunk_types(&out),
+                };
+                assert!(
+                    !chunks.iter().any(|c| c == "iCCP"
+                        || c == "ICCP"
+                        || c == "sRGB"
+                        || c == "gAMA"
+                        || c == "cHRM"),
+                    "{name} -> {format:?}: el archivo no debe llevar perfil ni etiquetas de color: {chunks:?}"
+                );
+                assert!(!contains(&out, b"ICC_PROFILE"), "{name} -> {format:?}");
+
+                // Los píxeles que se escriben son los ya convertidos (sRGB).
+                let decoded = match format {
+                    ExportFormat::Png => {
+                        image::load_from_memory_with_format(&out, image::ImageFormat::Png)
+                    }
+                    _ => image::load_from_memory_with_format(&out, image::ImageFormat::WebP),
+                }
+                .unwrap()
+                .to_rgba8();
+                assert_eq!(decoded.get_pixel(0, 0).0, converted, "{name} -> {format:?}");
             }
         }
     }

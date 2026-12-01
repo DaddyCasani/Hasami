@@ -40,6 +40,7 @@
   "cut.err_out_dir_is_file": "--out-dir `{path}` es un archivo, no una carpeta.",
   "cut.err_create_dir": "No se pudo crear `{path}`.",
   "cut.err_open_image": "No se pudo abrir la imagen `{path}`.",
+  "cut.warn_icc_unsupported": "Aviso: `{path}` tiene un perfil de color ICC no soportado; se asume sRGB.",
   "cut.err_task_mismatch": "El modelo `{id}` es de la tarea `{task}`, no de `background_removal`.",
   "cut.skipped_results": "Se ignoran {count} archivos `*{suffix}.*` (resultados anteriores).",
   "cut.model_download": "Descargando el modelo `{id}`{size} en {dir}",
