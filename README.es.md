@@ -1,0 +1,301 @@
+# Hasami (鋏)
+
+[English](README.md) | **Español**
+
+## Descripción
+
+Toolkit open source, local-first y multiplataforma (primero Linux, luego Windows y macOS) para procesar assets gráficos:
+
+- Quitafondos con IA, con auto-recorte y fondos de color sólido opcionales
+- Upscaling con RGB y alfa procesados por separado (planificado)
+- Vectorización SVG limpia para Figma, con VTracer y oxvg (planificado)
+- Exportación optimizada a PNG / WebP (disponible), AVIF / SVG (planificado)
+
+Incluye una CLI, un servidor MCP nativo (stdio) y, en una fase posterior, una app de escritorio hecha con Tauri v2. Todo se ejecuta en tu máquina: ninguna imagen se sube a ningún sitio.
+
+### Estado
+
+| Fase | Alcance                                                                      | Estado        |
+|------|------------------------------------------------------------------------------|---------------|
+| 0    | Workspace, contratos, `models.json`, CI                                      | hecha         |
+| 1    | Quitafondos (ONNX + WebGPU/CPU), descarga de modelos, export PNG/WebP        | **hecha**     |
+| 2    | Upscaling (SPAN x4), RGB y alfa por separado                                 | planificada   |
+| 3    | Vectorización (VTracer + oxvg), export AVIF/SVG                              | planificada   |
+| 4    | App de escritorio: Tauri v2 + React + Vite                                   | planificada   |
+
+Las tools MCP `list_images` y `analyze_image` funcionan hoy; `cut_background`, `upscale`, `vectorize` y `export_assets` conservan su firma final pero aún no están conectadas al motor. Los comandos `upscale` y `vectorize` de la CLI responden "no implementado".
+
+## Instalación
+
+Hasami se compila desde el código fuente. Requiere Rust 1.92 o superior.
+
+```bash
+cargo build --release -p hasami-cli
+./target/release/hasami --help
+```
+
+### Requisitos de compilación
+
+- Una toolchain de Rust (edition 2024, Rust 1.92 o superior).
+- Un **compilador de C** (`gcc`/`clang`, o MSVC en Windows). La exportación WebP usa [libwebp](https://developers.google.com/speed/webp) a través del crate `webp`, que compila en el build las fuentes C incluidas; no hace falta `libwebp` del sistema. El codificador WebP en Rust puro del crate `image` solo admite compresión sin pérdida, así que no podría respetar `--quality`.
+  - Ubuntu/Debian: `sudo apt install build-essential` (ya viene en los runners `ubuntu-latest` de GitHub, que es lo que usa la CI).
+  - Fedora: `sudo dnf install gcc`.
+- Acceso a red durante la compilación: `ort` descarga una vez los binarios de ONNX Runtime y Dawn (WebGPU) y los cachea.
+
+## Uso
+
+```bash
+# Lista el catálogo de modelos y cuáles están descargados
+hasami models list
+
+# Descarga un modelo (unos 213 MiB; se verifica el SHA-256 contra models.json)
+hasami models download ben2-base
+
+# Quita el fondo de una foto, recorta al sujeto y fuerza la GPU
+hasami cut foto.jpg --trim --device gpu
+```
+
+El primer `cut` descarga automáticamente el modelo por defecto si falta.
+
+### `hasami cut`
+
+```text
+hasami cut <INPUT> [--out <ARCHIVO> | --out-dir <CARPETA>] [--format png|webp] [--quality 90]
+                   [--trim] [--padding 0] [--bg transparent|#ffffff]
+                   [--model ben2-base] [--device auto|gpu|cpu] [--lang en|es]
+```
+
+| Opción        | Significado                                                                                  |
+|---------------|----------------------------------------------------------------------------------------------|
+| `INPUT`       | Una imagen, o una carpeta (todos los `jpg`, `jpeg`, `png`, `webp` que contenga; sin recursión) |
+| `--out`       | **Archivo** de salida (solo con una imagen). No se combina con `--out-dir`                   |
+| `--out-dir`   | **Carpeta** de salida, se crea si hace falta. Sirve para una imagen o para una carpeta entera |
+| `--format`    | `png` (por defecto) o `webp`. Si se omite, se deduce de la extensión de `--out`              |
+| `--quality`   | 1-100, solo WebP, 90 por defecto. `100` activa WebP sin pérdida. PNG siempre es sin pérdida  |
+| `--trim`      | Recorta el lienzo al rectángulo que contiene los píxeles no transparentes                    |
+| `--padding`   | Margen extra en píxeles alrededor del sujeto (requiere `--trim`)                             |
+| `--bg`        | `transparent` (por defecto) o un color hex (`#ffffff`, `fff`) sobre el que componer          |
+| `--model`     | Id del modelo del catálogo. Por defecto, el modelo `background_removal` por defecto          |
+| `--device`    | `auto` (por defecto), `gpu` o `cpu`. También se lee de la variable `HASAMI_DEVICE`           |
+| `--lang`      | Idioma de la interfaz, `en` o `es` (ver [Language / Idioma](#language--idioma))              |
+
+Reglas de salida:
+
+- **Nunca se sobrescribe nada**, ni el original ni un resultado anterior. Sin `--out`/`--out-dir`, los resultados se escriben junto al original como `<nombre>_cut.<ext>`; si ese archivo existe se usa el siguiente nombre libre (`<nombre>_cut_1.<ext>`, `_2`, ...). Lo mismo vale para `--out`.
+- Al recorrer una carpeta (sin recursión) se omiten los archivos cuyo nombre termina en `_cut`, para no reprocesar resultados anteriores, y nada de lo que haya dentro de la carpeta `--out-dir` se toma como entrada. Se informa de cuántos resultados se omitieron.
+- El modo carpeta muestra el progreso como `[n/total]`. Una imagen que falla no detiene el lote: los errores se listan en un resumen final y el código de salida es distinto de cero.
+- Los formatos se detectan por el contenido del archivo, así que un `.jpg` que en realidad es un PNG se carga igualmente.
+- **La orientación EXIF se aplica al cargar**, antes de cualquier proceso, de modo que las fotos que móviles y cámaras guardan de lado se segmentan (y se exportan) como las ves. Soportado para JPEG, PNG (`eXIf`) y WebP.
+- WebP conserva el canal alfa (comprimido sin pérdida) con cualquier `--quality`.
+- **No se escriben metadatos en la salida.** Los archivos se codifican a partir de los píxeles, así que el EXIF, la ubicación GPS, el XMP y los perfiles ICC del original nunca se copian. Los colores se escriben tal cual, sin perfil ICC.
+
+### Otros comandos
+
+```bash
+hasami models list [--task background_removal|upscale]
+hasami models download <id> [--force]     # alias: pull
+hasami models verify <id>
+hasami models path <id>
+hasami mcp                                # servidor MCP por stdio
+```
+
+Añade `-v` para ver los logs de Hasami y `-vv` para ver además los detalles de ONNX Runtime/WebGPU. Con `-v`, los errores muestran también su detalle técnico en inglés.
+
+## Language / Idioma
+
+Los mensajes de la línea de comandos (progreso, resúmenes, avisos, errores y la salida de `hasami doctor` y `hasami models`) están disponibles en inglés y en español. El inglés es el idioma base.
+
+El idioma se elige en este orden, gana la primera coincidencia:
+
+1. La variable de entorno `HASAMI_LANG` (`en` o `es`).
+2. El flag global `--lang en|es`.
+3. El idioma del sistema: `LC_ALL` y después `LANG` (por ejemplo `es_ES.UTF-8` elige español).
+4. Inglés, si ninguna de las anteriores indica un idioma soportado.
+
+```bash
+hasami models list                    # idioma del sistema
+hasami --lang es doctor               # español
+HASAMI_LANG=en hasami --lang es cut foto.jpg    # inglés: la variable gana al flag
+```
+
+`HASAMI_LANG` tiene precedencia sobre `--lang` a propósito, para que un script o un job de CI pueda fijar el idioma de toda una sesión. Un valor que no sea `en` ni `es` se ignora y se prueba la siguiente fuente.
+
+Lo que **no** se traduce:
+
+- La salida de `--help`. La genera clap en tiempo de compilación a partir del código y solo existe en inglés; traducirla de forma razonable exigiría una segunda capa de ayuda, que no compensa. Todo lo demás de la línea de comandos está localizado.
+- Los logs (`-v`), las claves JSON, los nombres y descripciones de las tools MCP y `models.json`.
+- El detalle técnico de los errores: Hasami muestra un mensaje localizado y, solo con `-v`, el error original en inglés para depuración.
+
+Los mensajes viven en dos catálogos, [`crates/hasami-cli/locales/en.json`](crates/hasami-cli/locales/en.json) y [`es.json`](crates/hasami-cli/locales/es.json). Un test falla si una clave existe en un idioma y no en el otro, si una clave no se usa, o si hay un mensaje de cara al usuario escrito a mano en el código.
+
+## Aceleración por GPU y `hasami doctor`
+
+`hasami-core` compila `ort` v2 con la feature `webgpu`. WebGPU funciona sobre Dawn, que usa Vulkan en Linux, Direct3D 12 en Windows y Metal en macOS.
+
+| `--device` | Comportamiento                                                                                  |
+|------------|-------------------------------------------------------------------------------------------------|
+| `auto`     | Intenta WebGPU. Si no se puede registrar, o falla durante la inferencia, cae a CPU. El motivo se registra (`-v`) y la caída a CPU se avisa |
+| `gpu`      | Exige WebGPU. Falla con un error claro en lugar de caer a CPU                                   |
+| `cpu`      | Solo CPU                                                                                        |
+
+Cada ejecución de `cut` muestra el proveedor de ejecución que quedó activo:
+
+```text
+Modelo: ben2-base | proveedor de ejecución: webgpu (--device gpu)
+```
+
+Notas:
+
+- Algunas GPU tienen límites inferiores a lo que necesitan ciertos modelos. Por ejemplo, BiRefNet Lite falla en WebGPU en una Intel Iris Xe (un shader necesita 17 storage buffers y el límite es 16). Con `--device auto` Hasami detecta el fallo y termina en CPU; con `--device gpu` informa del error. BEN2 funciona bien en la misma GPU.
+- En Linux el binario carga `libwebgpu_dawn.so` en tiempo de ejecución. El build añade `$ORIGIN` y `$ORIGIN/../lib` al rpath, así que mantén esa librería junto al ejecutable `hasami` (Cargo ya la deja en `target/<perfil>/`) o en `../lib` si instalas el binario en otro sitio. En Windows pon la DLL junto al `.exe`.
+- La ruta de GPU necesita un driver de Vulkan funcional (ver más abajo).
+
+### Comprobar Vulkan y forzar CPU
+
+```bash
+# Linux: la GPU debe aparecer aquí (paquete vulkan-tools / vulkan-utils)
+vulkaninfo --summary
+
+# Fuerza CPU en una ejecución, o en toda la sesión de la shell
+hasami cut foto.jpg --device cpu
+export HASAMI_DEVICE=cpu
+```
+
+Si `--device gpu` falla, el error explica qué revisar (driver de Vulkan, acceso a `/dev/dri`) y sugiere `--device cpu`. Con `--device auto` nunca ves ese error: Hasami usa la CPU y registra el motivo (ejecuta con `-v`).
+
+### `hasami doctor`
+
+```bash
+hasami doctor [--model ben2-base]
+```
+
+Muestra la versión de ONNX Runtime, las features compiladas, si los proveedores WebGPU y CPU se registran correctamente y (si el modelo está descargado) un benchmark sobre una imagen sintética. Para cada backend informa del tiempo de carga de la sesión, de la **primera ejecución** (en WebGPU incluye la compilación de shaders) y del **tiempo estable** (media de las 3 ejecuciones siguientes), para distinguir el coste puntual de arranque de la velocidad en régimen estable.
+
+## Modelos y licencias
+
+El código fuente de Hasami es MIT. Los modelos son obras independientes con sus propios autores y licencias; consulta [NOTICE](NOTICE) para los créditos completos.
+
+| Modelo (`id`)            | Tarea                | Licencia  | Uso comercial         | Origen |
+|--------------------------|----------------------|-----------|-----------------------|--------|
+| BEN2 Base (`ben2-base`)  | `background_removal` | MIT       | Sí                    | [PramaLLC/BEN2](https://huggingface.co/PramaLLC/BEN2) de Prama LLC ([GitHub](https://github.com/PramaLLC/BEN2)) |
+| BiRefNet Lite (`birefnet-lite`) | `background_removal` | MIT | Sí                   | [ZhengPeng7/BiRefNet](https://github.com/ZhengPeng7/BiRefNet) de ZhengPeng7; exportación ONNX de [onnx-community/BiRefNet_lite-ONNX](https://huggingface.co/onnx-community/BiRefNet_lite-ONNX) |
+| 4xNomosUni_span_multijpg (`span-4x-nomos`) | `upscale` (planificado) | CC-BY-4.0 | Sí, **con atribución** | [OpenModelDB](https://openmodeldb.info/models/4x-NomosUni-span-multijpg) de Helaman |
+
+Ten en cuenta:
+
+- **Solo se usa BEN2 Base, y solo la versión open source MIT.** Prama LLC ofrece además un modelo BEN2 mayor y comercial (BEN2 completo, mediante su API y su demo web); es un producto distinto y propietario y **no** está incluido ni soportado por Hasami.
+- **Los pesos de los modelos no forman parte de este repositorio.** Se descargan bajo demanda, desde sus servidores originales, a tu propia caché (ver [Comportamiento de las descargas](#comportamiento-de-las-descargas)). Hasami no los redistribuye.
+- **Cada modelo conserva su propia licencia.** La licencia MIT del código de Hasami no se aplica a los pesos. Si redistribuyes un modelo, o construyes algo sobre él, debes cumplir la licencia de ese modelo (para CC-BY-4.0: dar crédito al autor, enlazar la licencia e indicar los cambios).
+- `span-4x-nomos` aún no se puede descargar: está en el catálogo para dejar registrados el modelo y su licencia, y se conectará en la fase de upscaling.
+- Comprueba siempre la licencia vigente de un modelo antes de redistribuirlo o redistribuir sus resultados.
+
+### Comportamiento de las descargas
+
+- Los bytes se escriben en `<archivo>.part`; solo cuando se verifica el SHA-256 del archivo completo se renombra de forma atómica a su nombre final. Un `.part` nunca se trata como un modelo instalado (`hasami models list` lo muestra como `parcial (reanudable)`).
+- Una descarga interrumpida se reanuda con una petición HTTP `Range` si el servidor lo admite (y el catálogo tiene un SHA-256 real con el que validar el resultado). Si no, se reinicia desde cero.
+- Se aplican timeouts de conexión y de lectura, y los fallos transitorios (errores de red, `408`, `429`, `5xx`) se reintentan hasta 3 veces con backoff exponencial (1 s, 2 s). Otros errores HTTP como `404` fallan de inmediato.
+- Un SHA-256 real que no coincide borra el archivo parcial y falla; el modelo nunca queda instalado. Si una entrada aún tiene el placeholder `TODO_VERIFY_SHA256`, el archivo se conserva, se imprime el SHA-256 calculado y un aviso indica que el modelo está **sin verificar**.
+- `hasami models download <id>` siempre imprime el SHA-256 calculado.
+- Las URL de Hugging Face deben tener la forma `/resolve/<commit>/<archivo>` y coincidir con la `revision` de la entrada (un commit completo de 40 caracteres, nunca `main`). En caso contrario `models.json` se rechaza.
+- La CI también corre en los tags `v*`. En un tag (`GITHUB_REF=refs/tags/*`) un test falla si alguna entrada del catálogo conserva un placeholder `TODO_VERIFY_*`, de modo que no se puede publicar una release con modelos sin fijar.
+
+### Contrato de E/S del modelo (`schema_version` 2)
+
+Cada modelo se entrena con su propia normalización de entrada y sus propios tipos de tensor, así que el contrato vive en el catálogo y no en el código. Cada entrada `background_removal` declara:
+
+| Campo          | Significado                                                          |
+|----------------|----------------------------------------------------------------------|
+| `input_size`   | `[alto, ancho]` de la entrada del modelo                             |
+| `mean`, `std`  | Normalización RGB por canal, aplicada tras escalar a `[0, 1]`        |
+| `output`       | `logits` (se aplica sigmoide) o `probability` (se usa tal cual)      |
+| `dtype`        | `{ "input": "fp32"\|"fp16", "output": "fp32"\|"fp16" }` del grafo ONNX |
+| `revision`     | Revisión inmutable del origen (commit de Hugging Face)               |
+| `file_name`    | Nombre de archivo local dentro de la caché de modelos                |
+
+Al abrir un modelo, Hasami lee del archivo ONNX los tipos y la forma reales de entrada y salida y los compara con el catálogo. Una discrepancia (archivo equivocado, catálogo desactualizado, otra precisión) se notifica como error antes de ejecutar ninguna inferencia. Los tensores fp16 se admiten en ambos lados.
+
+| Modelo          | Entrada       | Normalización                              | Salida                                   |
+|-----------------|---------------|--------------------------------------------|------------------------------------------|
+| `ben2-base`     | RGB 1024x1024 | ninguna (valores en `[0, 1]`)              | probabilidad fp16, normalizada min-max   |
+| `birefnet-lite` | RGB 1024x1024 | media ImageNet `[0.485, 0.456, 0.406]`, std `[0.229, 0.224, 0.225]` | logits fp32 |
+
+BEN2 es la excepción a la normalización ImageNet: su script ONNX oficial de referencia usa píxeles `[0, 1]` sin normalizar, así que aplicar media/std degradaría la máscara.
+
+### Caché y configuración
+
+| SO      | Caché de modelos                              | Override opcional del catálogo                  |
+|---------|-----------------------------------------------|-------------------------------------------------|
+| Linux   | `~/.local/share/hasami/models`                | `~/.config/hasami/models.json`                  |
+| macOS   | `~/Library/Application Support/hasami/models` | `~/Library/Application Support/hasami/models.json` |
+| Windows | `%APPDATA%\hasami\data\models`                | `%APPDATA%\hasami\config\models.json`           |
+
+Se usa el catálogo embebido en el binario salvo que exista el archivo de override, en cuyo caso lo sustituye por completo (un override inválido es un error, nunca se ignora en silencio). Un override escrito para un `schema_version` anterior (por ejemplo la versión 1 de la Fase 1) se ignora con un aviso y se usa el catálogo embebido. Definir `HASAMI_HOME` mueve datos y configuración a ese directorio.
+
+## Arquitectura
+
+```text
+hasami/
+├── models.json               # Catálogo oficial de modelos (sin pesos)
+├── crates/
+│   ├── hasami-core/          # Motor puro (sin dependencia de CLI ni UI)
+│   │   ├── config.rs         #   Rutas de caché por SO, Device (auto/gpu/cpu)
+│   │   ├── error.rs          #   Errores tipados (thiserror, en inglés)
+│   │   ├── models.rs         #   Catálogo + ModelManager (descarga en streaming, SHA-256)
+│   │   ├── runtime.rs        #   Sesiones de ONNX Runtime: WebGPU con fallback a CPU
+│   │   └── pipeline/
+│   │       ├── cut.rs        #   Preproceso, inferencia, máscara, auto-trim, fondo
+│   │       ├── export.rs     #   Export PNG/WebP, reglas de rutas de salida
+│   │       ├── upscale.rs    #   Contrato (Fase 2)
+│   │       └── vectorize.rs  #   Contrato y presets (Fase 3)
+│   ├── hasami-mcp/           # Servidor MCP por stdio (rmcp)
+│   └── hasami-cli/           # Binario `hasami` (clap)
+│       ├── src/i18n.rs       #   Detección de idioma y búsqueda de mensajes
+│       ├── src/errors.rs     #   Error tipado -> mensaje localizado
+│       └── locales/          #   en.json, es.json
+└── apps/desktop/             # Fase 4: Tauri v2 + React + Vite
+```
+
+`hasami-cli`, `hasami-mcp` y la futura app Tauri dependen de `hasami-core`; `hasami-core` no depende de ninguno de ellos.
+
+El pipeline de quitafondos (`pipeline::cut::cut_background`):
+
+1. Reescala a la entrada del modelo (Lanczos3), normaliza y construye un tensor `f32` NCHW `[1, 3, H, W]`.
+2. Ejecuta la sesión ONNX. Se aceptan salidas FP32 y FP16.
+3. Aplica sigmoide cuando la salida son logits, normaliza min-max si procede y reescala la máscara al tamaño original con filtro bilineal.
+4. Usa la máscara como canal alfa (multiplicada por el alfa existente).
+5. Opcionalmente recorta a la caja del sujeto más el margen y, opcionalmente, compone sobre un color sólido.
+
+`CutSession` envuelve una sesión e implementa el fallback `auto`: si WebGPU falla durante la inferencia, reconstruye la sesión en CPU y reintenta la misma imagen.
+
+## Desarrollo
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+La suite de tests por defecto no necesita red ni archivos de modelo. La inferencia de extremo a extremo se cubre con un grafo ONNX diminuto generado en memoria (variantes FP32 y FP16), y el descargador se prueba contra un servidor HTTP local.
+
+Los tests que ejecutan los **modelos reales** están marcados con `#[ignore]` y no forman parte de la CI. Ejecútalos a mano (descargan los modelos a tu caché si faltan, ~200 MiB cada uno, y tardan un minuto):
+
+```bash
+cargo test -p hasami-core --release --test real_model -- --ignored --nocapture
+# o: cargo test --workspace --release -- --ignored
+```
+
+Comprueban que cada ONNX real cumple su contrato de `models.json` y que la máscara alfa es suave (contiene valores intermedios, no solo 0 y 255). Define `HASAMI_TEST_IMAGE=/ruta/foto.jpg` para usar una foto real en lugar de la escena sintética incluida, y `HASAMI_HOME` para usar otra caché de modelos.
+
+La CI (`.github/workflows/ci.yml`) ejecuta `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` y `cargo test --workspace` en los push a `main`, los pull requests y los tags `v*`.
+
+## Créditos y licencia
+
+Código fuente: [MIT](LICENSE), Copyright 2026 `<NOMBRE_TITULAR>` (TODO: el nombre del titular del copyright está pendiente de confirmar).
+
+Los modelos conservan sus licencias originales y están acreditados en [NOTICE](NOTICE):
+
+- BEN2 Base de Prama LLC (MIT).
+- BiRefNet Lite de ZhengPeng7 (MIT), exportación ONNX de onnx-community.
+- 4xNomosUni_span_multijpg de Helaman (CC-BY-4.0), planificado.
+
+Hasami se apoya en librerías open source como ONNX Runtime y Dawn, libwebp, el crate `image` de Rust y `moxcms`; consulta `Cargo.lock` para la lista completa.

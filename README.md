@@ -1,5 +1,9 @@
 # Hasami (鋏)
 
+**English** | [Español](README.es.md)
+
+## Description
+
 Open-source, local-first and cross-platform (Linux first, then Windows and macOS) toolkit for processing graphic assets:
 
 - AI background removal with auto-trim and optional solid-color backgrounds
@@ -9,7 +13,7 @@ Open-source, local-first and cross-platform (Linux first, then Windows and macOS
 
 It ships a CLI, a native MCP server (stdio) and, in a later phase, a desktop app built with Tauri v2. Everything runs on your machine: no image is ever uploaded anywhere.
 
-## Status
+### Status
 
 | Phase | Scope                                                                    | State       |
 |-------|--------------------------------------------------------------------------|-------------|
@@ -21,21 +25,34 @@ It ships a CLI, a native MCP server (stdio) and, in a later phase, a desktop app
 
 The MCP tools `list_images` and `analyze_image` work today; `cut_background`, `upscale`, `vectorize` and `export_assets` keep their final signatures but are not wired to the engine yet. The `upscale` and `vectorize` CLI commands report "not implemented".
 
-## Quick start
+## Installation
 
-Requires Rust 1.92 or newer.
+Hasami is built from source. Requires Rust 1.92 or newer.
 
 ```bash
 cargo build --release -p hasami-cli
+./target/release/hasami --help
+```
 
+### Build requirements
+
+- A Rust toolchain (edition 2024, Rust 1.92 or newer).
+- A **C compiler** (`gcc`/`clang`, or MSVC on Windows). WebP export uses [libwebp](https://developers.google.com/speed/webp) through the `webp` crate, which compiles the bundled C sources at build time; no system `libwebp` is needed. The pure-Rust WebP encoder in the `image` crate only supports lossless output, so it cannot honor `--quality`.
+  - Ubuntu/Debian: `sudo apt install build-essential` (already present on GitHub's `ubuntu-latest` runners, which is what CI uses).
+  - Fedora: `sudo dnf install gcc`.
+- Network access at build time: `ort` downloads the ONNX Runtime and Dawn (WebGPU) binaries once and caches them.
+
+## Usage
+
+```bash
 # List the model catalog and what is already downloaded
-./target/release/hasami models list
+hasami models list
 
 # Download a model (about 213 MiB; the SHA-256 is verified against models.json)
-./target/release/hasami models download ben2-base
+hasami models download ben2-base
 
 # Remove the background of one photo, crop to the subject, force the GPU
-./target/release/hasami cut photo.jpg --trim --device gpu
+hasami cut photo.jpg --trim --device gpu
 ```
 
 The first `cut` downloads the default model automatically if it is missing.
@@ -45,7 +62,7 @@ The first `cut` downloads the default model automatically if it is missing.
 ```text
 hasami cut <INPUT> [--out <FILE> | --out-dir <DIR>] [--format png|webp] [--quality 90]
                    [--trim] [--padding 0] [--bg transparent|#ffffff]
-                   [--model ben2-base] [--device auto|gpu|cpu]
+                   [--model ben2-base] [--device auto|gpu|cpu] [--lang en|es]
 ```
 
 | Option        | Meaning                                                                                  |
@@ -60,6 +77,7 @@ hasami cut <INPUT> [--out <FILE> | --out-dir <DIR>] [--format png|webp] [--quali
 | `--bg`        | `transparent` (default) or a hex color (`#ffffff`, `fff`) to composite onto              |
 | `--model`     | Model id from the catalog. Defaults to the default `background_removal` model            |
 | `--device`    | `auto` (default), `gpu` or `cpu`. Also readable from the `HASAMI_DEVICE` variable        |
+| `--lang`      | Interface language, `en` or `es` (see [Language / Idioma](#language--idioma))            |
 
 Output rules:
 
@@ -81,9 +99,36 @@ hasami models path <id>
 hasami mcp                                # MCP server over stdio
 ```
 
-Add `-v` for Hasami logs, `-vv` to also see ONNX Runtime/WebGPU details.
+Add `-v` for Hasami logs, `-vv` to also see ONNX Runtime/WebGPU details. With `-v`, errors also show their English technical detail.
 
-## GPU acceleration
+## Language / Idioma
+
+The command-line messages (progress, summaries, warnings, errors, and the output of `hasami doctor` and `hasami models`) are available in English and Spanish. English is the base language.
+
+The language is chosen in this order, first match wins:
+
+1. The `HASAMI_LANG` environment variable (`en` or `es`).
+2. The global `--lang en|es` flag.
+3. The system locale: `LC_ALL`, then `LANG` (for example `es_ES.UTF-8` selects Spanish).
+4. English, if none of the above names a supported language.
+
+```bash
+hasami models list                    # system language
+hasami --lang es doctor               # Spanish
+HASAMI_LANG=en hasami --lang es cut photo.jpg   # English: the variable wins over the flag
+```
+
+`HASAMI_LANG` deliberately takes precedence over `--lang`, so a script or CI job can pin the language for a whole session. A value that is not `en` or `es` is skipped and the next source is tried.
+
+What is **not** translated:
+
+- `--help` output. It is generated by clap at build time from the code and is English only; translating it reasonably would need a second help layer, which is not worth the weight. Everything else on the command line is localized.
+- Log output (`-v`), JSON keys, MCP tool names and descriptions, and `models.json`.
+- The technical detail of errors: Hasami shows a localized message and, only with `-v`, the original English error for debugging.
+
+The messages live in two catalogs, [`crates/hasami-cli/locales/en.json`](crates/hasami-cli/locales/en.json) and [`es.json`](crates/hasami-cli/locales/es.json). A test fails if a key exists in one language but not the other, if a key is unused, or if a user-facing message is hardcoded in the code.
+
+## GPU acceleration and `hasami doctor`
 
 `hasami-core` builds `ort` v2 with the `webgpu` feature. WebGPU runs on Dawn, which uses Vulkan on Linux, Direct3D 12 on Windows and Metal on macOS.
 
@@ -124,7 +169,7 @@ If `--device gpu` fails, the error explains what to check (Vulkan driver, access
 hasami doctor [--model ben2-base]
 ```
 
-Prints the ONNX Runtime build, the compiled features, whether the WebGPU and CPU providers register correctly, and (if the model is downloaded) a benchmark on a synthetic image. For each backend it reports the session load time, the **first run** (on WebGPU this includes shader compilation) and the **stable time** (mean of the next 3 runs), so you can tell one-off warm-up cost from steady-state speed.
+Prints the ONNX Runtime build, the compiled features, whether the WebGPU and CPU providers register correctly, and (if the model is downloaded) a benchmark on a synthetic image. For each backend it reports the session load time, the **first run** (on WebGPU this includes shader compilation) and the **steady time** (mean of the next 3 runs), so you can tell one-off warm-up cost from steady-state speed.
 
 ## Models and licenses
 
@@ -146,7 +191,7 @@ Please note:
 
 ### Download behavior
 
-- Bytes are written to `<file>.part`; only after the SHA-256 of the complete file is verified is it renamed atomically to its final name. A `.part` file is never treated as an installed model (`hasami models list` shows it as `parcial (reanudable)`).
+- Bytes are written to `<file>.part`; only after the SHA-256 of the complete file is verified is it renamed atomically to its final name. A `.part` file is never treated as an installed model (`hasami models list` shows it as `partial (resumable)`).
 - An interrupted download is resumed with an HTTP `Range` request when the server supports it (and the catalog has a real SHA-256 to validate the result). Otherwise it restarts from zero.
 - Connect and read timeouts are enforced, and transient failures (network errors, `408`, `429`, `5xx`) are retried up to 3 attempts with exponential backoff (1 s, 2 s). Other HTTP errors such as `404` fail immediately.
 - A real SHA-256 that does not match deletes the partial file and fails; the model is never installed. If an entry still has the `TODO_VERIFY_SHA256` placeholder, the file is kept, the computed SHA-256 is printed and a warning says the model is **unverified**.
@@ -194,7 +239,7 @@ hasami/
 ├── crates/
 │   ├── hasami-core/          # Pure engine (no CLI or UI dependency)
 │   │   ├── config.rs         #   OS cache paths, Device (auto/gpu/cpu)
-│   │   ├── error.rs          #   Typed errors (thiserror)
+│   │   ├── error.rs          #   Typed errors (thiserror, English)
 │   │   ├── models.rs         #   Catalog + ModelManager (streaming download, SHA-256)
 │   │   ├── runtime.rs        #   ONNX Runtime sessions: WebGPU with CPU fallback
 │   │   └── pipeline/
@@ -204,6 +249,9 @@ hasami/
 │   │       └── vectorize.rs  #   Contract and presets (Phase 3)
 │   ├── hasami-mcp/           # MCP server over stdio (rmcp)
 │   └── hasami-cli/           # `hasami` binary (clap)
+│       ├── src/i18n.rs       #   Language detection and message lookup
+│       ├── src/errors.rs     #   Typed error -> localized message
+│       └── locales/          #   en.json, es.json
 └── apps/desktop/             # Phase 4: Tauri v2 + React + Vite
 ```
 
@@ -218,14 +266,6 @@ The background-removal pipeline (`pipeline::cut::cut_background`):
 5. Optionally crop to the subject's bounding box plus padding, and optionally composite onto a solid color.
 
 `CutSession` wraps a session and implements the `auto` fallback: if WebGPU fails during inference, it rebuilds the session on CPU and retries the same image.
-
-## Build requirements
-
-- A Rust toolchain (edition 2024, Rust 1.92 or newer).
-- A **C compiler** (`gcc`/`clang`, or MSVC on Windows). WebP export uses [libwebp](https://developers.google.com/speed/webp) through the `webp` crate, which compiles the bundled C sources at build time; no system `libwebp` is needed. The pure-Rust WebP encoder in the `image` crate only supports lossless output, so it cannot honor `--quality`.
-  - Ubuntu/Debian: `sudo apt install build-essential` (already present on GitHub's `ubuntu-latest` runners, which is what CI uses).
-  - Fedora: `sudo dnf install gcc`.
-- Network access at build time: `ort` downloads the ONNX Runtime and Dawn (WebGPU) binaries once and caches them.
 
 ## Development
 
@@ -248,6 +288,14 @@ They check that each real ONNX file matches its `models.json` contract and that 
 
 CI (`.github/workflows/ci.yml`) runs `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` on pushes to `main`, pull requests and `v*` tags.
 
-## License
+## Credits and license
 
-Source code: [MIT](LICENSE), Copyright 2026 `<NOMBRE_TITULAR>` (TODO: the copyright holder's name is pending confirmation). Models keep their original licenses; see [NOTICE](NOTICE).
+Source code: [MIT](LICENSE), Copyright 2026 `<NOMBRE_TITULAR>` (TODO: the copyright holder's name is pending confirmation).
+
+Models keep their original licenses and are credited in [NOTICE](NOTICE):
+
+- BEN2 Base by Prama LLC (MIT).
+- BiRefNet Lite by ZhengPeng7 (MIT), ONNX export by onnx-community.
+- 4xNomosUni_span_multijpg by Helaman (CC-BY-4.0), planned.
+
+Hasami is built on open source libraries such as ONNX Runtime and Dawn, libwebp, the Rust `image` crate and `moxcms`; see `Cargo.lock` for the full list.
