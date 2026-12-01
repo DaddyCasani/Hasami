@@ -610,6 +610,7 @@ dependencies = [
  "hasami-core",
  "hasami-mcp",
  "image",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",

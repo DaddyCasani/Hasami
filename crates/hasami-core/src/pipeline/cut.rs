@@ -114,13 +114,13 @@ pub fn verify_session_io(session: &Session, spec: &SegmentationSpec) -> Result<(
     let input = session
         .inputs()
         .first()
-        .ok_or_else(|| HasamiError::ModelSpecMismatch("el modelo no declara entradas".into()))?;
+        .ok_or_else(|| HasamiError::ModelSpecMismatch("the model declares no inputs".into()))?;
     let ValueType::Tensor { ty, shape, .. } = input.dtype() else {
-        return mismatch(format!("la entrada `{}` no es un tensor", input.name()));
+        return mismatch(format!("input `{}` is not a tensor", input.name()));
     };
     if !dtype_matches(*ty, spec.dtype.input) {
         return mismatch(format!(
-            "la entrada `{}` es {} pero el catálogo declara dtype.input = {}",
+            "input `{}` is {} but the catalog declares dtype.input = {}",
             input.name(),
             element_type_label(*ty),
             spec.dtype.input
@@ -136,7 +136,7 @@ pub fn verify_session_io(session: &Session, spec: &SegmentationSpec) -> Result<(
             .all(|(actual, want)| *actual < 0 || *actual == want);
     if !compatible {
         return mismatch(format!(
-            "la entrada `{}` tiene forma {:?} pero el catálogo declara [1, 3, {h}, {w}] (input_size = [alto, ancho])",
+            "input `{}` has shape {:?} but the catalog declares [1, 3, {h}, {w}] (input_size = [height, width])",
             input.name(),
             &shape[..]
         ));
@@ -145,13 +145,13 @@ pub fn verify_session_io(session: &Session, spec: &SegmentationSpec) -> Result<(
     let output = session
         .outputs()
         .first()
-        .ok_or_else(|| HasamiError::ModelSpecMismatch("el modelo no declara salidas".into()))?;
+        .ok_or_else(|| HasamiError::ModelSpecMismatch("the model declares no outputs".into()))?;
     let ValueType::Tensor { ty, .. } = output.dtype() else {
-        return mismatch(format!("la salida `{}` no es un tensor", output.name()));
+        return mismatch(format!("output `{}` is not a tensor", output.name()));
     };
     if !dtype_matches(*ty, spec.dtype.output) {
         return mismatch(format!(
-            "la salida `{}` es {} pero el catálogo declara dtype.output = {}",
+            "output `{}` is {} but the catalog declares dtype.output = {}",
             output.name(),
             element_type_label(*ty),
             spec.dtype.output
@@ -216,7 +216,7 @@ pub fn postprocess_mask(raw: &[f32], spec: &SegmentationSpec) -> Vec<f32> {
 fn mask_to_gray(width: u32, height: u32, mask: &[f32]) -> Result<GrayImage> {
     let bytes: Vec<u8> = mask.iter().map(|v| (v * 255.0).round() as u8).collect();
     GrayImage::from_raw(width, height, bytes)
-        .ok_or_else(|| HasamiError::ModelOutput("dimensiones de máscara inconsistentes".into()))
+        .ok_or_else(|| HasamiError::ModelOutput("inconsistent mask dimensions".into()))
 }
 
 /// Extrae un tensor como `f32`, aceptando también salidas FP16 (BEN2 exporta en FP16).
@@ -226,7 +226,7 @@ fn extract_f32(value: &DynValue) -> Result<(Vec<i64>, Cow<'_, [f32]>)> {
     }
     let (shape, data) = value.try_extract_tensor::<half::f16>().map_err(|_| {
         HasamiError::ModelOutput(format!(
-            "tipo de salida no soportado ({:?}); se esperaba float32 o float16",
+            "unsupported output type ({:?}); expected float32 or float16",
             value.dtype()
         ))
     })?;
@@ -258,7 +258,7 @@ fn infer_mask(
     let input_name = session
         .inputs()
         .first()
-        .ok_or_else(|| HasamiError::ModelOutput("el modelo no declara entradas".into()))?
+        .ok_or_else(|| HasamiError::ModelOutput("the model declares no inputs".into()))?
         .name()
         .to_owned();
 
@@ -268,14 +268,14 @@ fn infer_mask(
     let (shape, raw) = extract_f32(&outputs[0])?;
     if shape.len() < 2 {
         return Err(HasamiError::ModelOutput(format!(
-            "se esperaba al menos 2 dimensiones, forma recibida {shape:?}"
+            "expected at least 2 dimensions, got shape {shape:?}"
         )));
     }
     let h = shape[shape.len() - 2];
     let w = shape[shape.len() - 1];
     if h <= 0 || w <= 0 || (h as usize) * (w as usize) != raw.len() {
         return Err(HasamiError::ModelOutput(format!(
-            "se esperaba una máscara de un solo canal (forma [1, 1, H, W]), forma recibida {shape:?}"
+            "expected a single-channel mask (shape [1, 1, H, W]), got shape {shape:?}"
         )));
     }
 
@@ -327,7 +327,7 @@ pub fn subject_bounds(img: &RgbaImage, threshold: u8) -> Option<(u32, u32, u32, 
 /// Si no hay ningún píxel por encima del umbral se devuelve la imagen sin cambios.
 pub fn auto_trim(img: &RgbaImage, padding: u32, threshold: u8) -> RgbaImage {
     let Some((x, y, w, h)) = subject_bounds(img, threshold) else {
-        tracing::warn!("la máscara está vacía; no se aplica auto-trim");
+        tracing::warn!("the mask is empty; skipping auto-trim");
         return img.clone();
     };
     let mut out = RgbaImage::from_pixel(w + 2 * padding, h + 2 * padding, Rgba([0, 0, 0, 0]));
@@ -438,7 +438,7 @@ impl CutSession {
     pub fn cut(&mut self, input: &DynamicImage, opts: &CutOptions) -> Result<RgbaImage> {
         match cut_background(input, &mut self.session, &self.spec, opts) {
             Err(err) if should_fall_back_to_cpu(self.device, self.backend, &err) => {
-                tracing::info!(error = %err, "WebGPU falló durante la inferencia; cambiando a CPU");
+                tracing::info!(error = %err, "WebGPU failed during inference; switching to CPU");
                 let (session, backend) =
                     Self::open_verified(&self.model_path, Device::Cpu, &self.spec)?;
                 self.session = session;
@@ -449,7 +449,7 @@ impl CutSession {
                 if self.device == Device::Gpu && self.backend == Backend::WebGpu =>
             {
                 Err(HasamiError::GpuUnavailable(format!(
-                    "{msg}. Prueba con --device auto (cae a CPU si la GPU no puede) o --device cpu"
+                    "{msg}. Try --device auto (falls back to CPU if the GPU cannot cope) or --device cpu"
                 )))
             }
             other => other,

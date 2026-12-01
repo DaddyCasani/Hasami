@@ -65,13 +65,13 @@ impl UpscaleOptions {
     pub fn validate(&self) -> Result<()> {
         if !(2..=8).contains(&self.scale) {
             return Err(HasamiError::InvalidOptions(format!(
-                "scale debe estar entre 2 y 8 (recibido {})",
+                "scale must be between 2 and 8 (got {})",
                 self.scale
             )));
         }
         if self.tile_size < 32 || self.tile_overlap * 2 >= self.tile_size {
             return Err(HasamiError::InvalidOptions(
-                "tile_size >= 32 y tile_overlap * 2 < tile_size".into(),
+                "tile_size must be >= 32 and tile_overlap * 2 < tile_size".into(),
             ));
         }
         Ok(())
@@ -98,7 +98,7 @@ pub struct OnnxUpscaler;
 impl Upscaler for OnnxUpscaler {
     fn upscale(&self, _input: &DynamicImage, options: &UpscaleOptions) -> Result<UpscaleOutput> {
         options.validate()?;
-        Err(HasamiError::not_implemented("upscale", "Fase 2"))
+        Err(HasamiError::not_implemented("upscale", "Phase 2"))
     }
 }
 

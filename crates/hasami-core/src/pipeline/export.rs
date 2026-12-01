@@ -81,7 +81,7 @@ impl ExportOptions {
     pub fn validate(&self) -> Result<()> {
         if !(1..=100).contains(&self.quality) {
             return Err(HasamiError::InvalidOptions(format!(
-                "quality debe estar entre 1 y 100 (recibido {})",
+                "quality must be between 1 and 100 (got {})",
                 self.quality
             )));
         }
@@ -118,7 +118,7 @@ pub fn encode_image(img: &RgbaImage, opts: &ExportOptions) -> Result<Vec<u8>> {
         ExportFormat::Webp => {
             if img.width().max(img.height()) > WEBP_MAX_SIDE {
                 return Err(HasamiError::InvalidOptions(format!(
-                    "WebP admite como máximo {WEBP_MAX_SIDE}px por lado ({}x{})",
+                    "WebP supports at most {WEBP_MAX_SIDE}px per side ({}x{})",
                     img.width(),
                     img.height()
                 )));
@@ -131,8 +131,8 @@ pub fn encode_image(img: &RgbaImage, opts: &ExportOptions) -> Result<Vec<u8>> {
             };
             Ok(mem.to_vec())
         }
-        ExportFormat::Avif => Err(HasamiError::not_implemented("export avif", "Fase 3")),
-        ExportFormat::Svg => Err(HasamiError::not_implemented("export svg", "Fase 3")),
+        ExportFormat::Avif => Err(HasamiError::not_implemented("export avif", "Phase 3")),
+        ExportFormat::Svg => Err(HasamiError::not_implemented("export svg", "Phase 3")),
     }
 }
 

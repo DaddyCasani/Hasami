@@ -70,7 +70,7 @@ pub fn benchmark(
 ) -> Result<BackendTiming> {
     if device == Device::Auto {
         return Err(HasamiError::InvalidOptions(
-            "benchmark necesita un backend explícito (gpu o cpu)".into(),
+            "benchmark needs an explicit backend (gpu or cpu)".into(),
         ));
     }
 

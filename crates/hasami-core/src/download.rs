@@ -168,7 +168,7 @@ impl Progress<'_> {
             && pct / 10 > self.last_decile
         {
             self.last_decile = pct / 10;
-            tracing::info!(model = %self.id, percent = pct, "descargando");
+            tracing::info!(model = %self.id, percent = pct, "downloading");
         }
         (self.notify)(&progress);
     }
@@ -200,7 +200,7 @@ async fn attempt(
     let response = loop {
         let mut request = client.get(&entry.download_url);
         if offset > 0 {
-            tracing::info!(model = %entry.id, offset, "reanudando descarga");
+            tracing::info!(model = %entry.id, offset, "resuming download");
             request = request.header(header::RANGE, format!("bytes={offset}-"));
         }
         let response = request.send().await.map_err(|e| {
@@ -214,7 +214,7 @@ async fn attempt(
         let status = response.status();
         if status == StatusCode::RANGE_NOT_SATISFIABLE && offset > 0 {
             // El `.part` no encaja con el archivo remoto: se descarta y se empieza de cero.
-            tracing::warn!(model = %entry.id, "el servidor rechazó el rango; reiniciando");
+            tracing::warn!(model = %entry.id, "the server rejected the range; restarting");
             let _ = tokio::fs::remove_file(part).await;
             offset = 0;
             continue;
@@ -241,7 +241,7 @@ async fn attempt(
             .and_then(content_range_start)
             == Some(offset);
     if offset > 0 && !resuming {
-        tracing::warn!(model = %entry.id, "el servidor no reanuda; descarga desde cero");
+        tracing::warn!(model = %entry.id, "the server does not resume; downloading from scratch");
     }
     let start = if resuming { offset } else { 0 };
 
@@ -317,7 +317,7 @@ pub(crate) async fn download_file(
             Ok(()) => break,
             Err(Failure::Fatal(err)) => return Err(err),
             Err(Failure::Retry(err)) if attempt_no == max_attempts => {
-                tracing::warn!(model = %entry.id, attempts = max_attempts, "descarga fallida");
+                tracing::warn!(model = %entry.id, attempts = max_attempts, "download failed");
                 return Err(err);
             }
             Err(Failure::Retry(err)) => {
@@ -328,7 +328,7 @@ pub(crate) async fn download_file(
                     max_attempts,
                     retry_in = ?delay,
                     error = %err,
-                    "descarga interrumpida; reintentando"
+                    "download interrupted; retrying"
                 );
                 tokio::time::sleep(delay).await;
             }
@@ -338,12 +338,12 @@ pub(crate) async fn download_file(
     let expected = entry.has_verified_sha256().then_some(entry.sha256.as_str());
     let sha256 = finalize(&entry.id, &part, dest, expected).await?;
     if expected.is_some() {
-        tracing::info!(model = %entry.id, sha256 = %sha256, "SHA-256 verificado");
+        tracing::info!(model = %entry.id, sha256 = %sha256, "SHA-256 verified");
     } else {
         tracing::warn!(
             model = %entry.id,
             sha256 = %sha256,
-            "sin sha256 verificado en models.json; fija este valor"
+            "no verified sha256 in models.json; pin this value"
         );
     }
     let bytes = tokio::fs::metadata(dest)

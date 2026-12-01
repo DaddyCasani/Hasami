@@ -107,9 +107,9 @@ const fn graphics_api() -> &'static str {
 /// Sugerencia accionable cuando WebGPU no se pudo registrar.
 fn gpu_hint() -> &'static str {
     if cfg!(target_os = "windows") {
-        "Actualiza el driver de la GPU (Direct3D 12) o usa --device cpu"
+        "Update the GPU driver (Direct3D 12) or use --device cpu"
     } else if cfg!(target_os = "macos") {
-        "WebGPU usa Metal: comprueba que macOS soporta tu GPU o usa --device cpu"
+        "WebGPU uses Metal: check that macOS supports your GPU, or use --device cpu"
     } else {
         "Comprueba que Vulkan funciona (`vulkaninfo --summary` debe listar tu GPU), que el \
          driver Mesa/NVIDIA/AMD está instalado y que tu usuario puede acceder a /dev/dri; \
@@ -123,7 +123,7 @@ static ENVIRONMENT: Mutex<Option<Environment>> = Mutex::new(None);
 fn shared_environment() -> Result<Environment> {
     let mut slot = ENVIRONMENT
         .lock()
-        .map_err(|_| HasamiError::Runtime("mutex del entorno ONNX envenenado".into()))?;
+        .map_err(|_| HasamiError::Runtime("ONNX environment mutex is poisoned".into()))?;
     if let Some(env) = slot.as_ref() {
         return Ok(env.clone());
     }
@@ -174,18 +174,18 @@ pub fn create_session_with_backend(
         Device::Cpu => (build_session(&env, source, Backend::Cpu)?, Backend::Cpu),
         Device::Gpu => {
             let session = build_session(&env, source, Backend::WebGpu).map_err(|e| {
-                tracing::info!(error = %e, "WebGPU no se pudo registrar (--device gpu)");
+                tracing::info!(error = %e, "WebGPU could not be registered (--device gpu)");
                 HasamiError::GpuUnavailable(format!("{e}. {}", gpu_hint()))
             })?;
             (session, Backend::WebGpu)
         }
         Device::Auto => match build_session(&env, source, Backend::WebGpu) {
             Ok(session) => {
-                tracing::info!("WebGPU registrado correctamente; se usará la GPU");
+                tracing::info!("WebGPU registered successfully; the GPU will be used");
                 (session, Backend::WebGpu)
             }
             Err(e) => {
-                tracing::info!(reason = %e, "WebGPU no disponible; fallback a CPU");
+                tracing::info!(reason = %e, "WebGPU unavailable; falling back to CPU");
                 (build_session(&env, source, Backend::Cpu)?, Backend::Cpu)
             }
         },
@@ -195,7 +195,7 @@ pub fn create_session_with_backend(
         model = %model_path.display(),
         requested = %device,
         provider = %backend,
-        "proveedor de ejecución activo"
+        "active execution provider"
     );
     Ok((session, backend))
 }

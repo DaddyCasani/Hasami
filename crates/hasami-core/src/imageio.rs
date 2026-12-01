@@ -23,14 +23,14 @@ use crate::error::{HasamiError, Result};
 pub fn decode_oriented<R: BufRead + Seek>(reader: ImageReader<R>) -> Result<DynamicImage> {
     let mut decoder = reader.into_decoder()?;
     let orientation = decoder.orientation().unwrap_or_else(|e| {
-        tracing::debug!(error = %e, "orientación EXIF ilegible; se ignora");
+        tracing::debug!(error = %e, "unreadable EXIF orientation; ignoring it");
         Orientation::NoTransforms
     });
     let mut img = DynamicImage::from_decoder(decoder)?;
     if orientation != Orientation::NoTransforms {
         tracing::debug!(
             exif_orientation = orientation.to_exif(),
-            "aplicando orientación EXIF"
+            "applying EXIF orientation"
         );
         img.apply_orientation(orientation);
     }
@@ -50,7 +50,7 @@ pub fn load_image(path: &Path) -> Result<DynamicImage> {
 pub fn load_from_memory(bytes: &[u8]) -> Result<DynamicImage> {
     let reader = ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
-        .map_err(|e| HasamiError::io("<memoria>", e))?;
+        .map_err(|e| HasamiError::io("<memory>", e))?;
     decode_oriented(reader)
 }
 

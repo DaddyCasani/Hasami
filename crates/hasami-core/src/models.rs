@@ -41,7 +41,7 @@ fn check_pinned_url(url: &str, revision: &str) -> std::result::Result<(), String
     if ["main", "master"].iter().any(|branch| {
         url.contains(&format!("/resolve/{branch}/")) || url.contains(&format!("/raw/{branch}/"))
     }) {
-        return Err("apunta a una rama (`main`/`master`), usa `/resolve/<commit>/`".into());
+        return Err("points to a branch (`main`/`master`); use `/resolve/<commit>/`".into());
     }
     let Some(path) = url.strip_prefix("https://huggingface.co/") else {
         return Ok(()); // Otros orígenes: solo se descartan las ramas obvias.
@@ -49,17 +49,17 @@ fn check_pinned_url(url: &str, revision: &str) -> std::result::Result<(), String
     let segments: Vec<&str> = path.split('/').collect();
     let [_owner, _repo, "resolve", url_revision, _file, ..] = segments.as_slice() else {
         return Err(
-            "en Hugging Face debe ser `/<owner>/<repo>/resolve/<revision>/<archivo>`".into(),
+            "on Hugging Face it must be `/<owner>/<repo>/resolve/<revision>/<file>`".into(),
         );
     };
     if *url_revision != revision {
         return Err(format!(
-            "la revisión de la URL (`{url_revision}`) no coincide con `revision` (`{revision}`)"
+            "the URL revision (`{url_revision}`) does not match `revision` (`{revision}`)"
         ));
     }
     if url_revision.len() != 40 || !url_revision.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!(
-            "`{url_revision}` no es un commit completo de 40 caracteres hexadecimales"
+            "`{url_revision}` is not a full 40-character hexadecimal commit"
         ));
     }
     Ok(())
@@ -243,7 +243,7 @@ impl ModelEntry {
         let bad = |msg: &str| HasamiError::InvalidCatalog(format!("`{}`: {msg}", self.id));
         let missing = |field: &str| {
             bad(&format!(
-                "falta `{field}` (obligatorio en {})",
+                "missing `{field}` (required for {})",
                 ModelTask::BackgroundRemoval
             ))
         };
@@ -255,10 +255,10 @@ impl ModelEntry {
         let dtype = self.dtype.ok_or_else(|| missing("dtype"))?;
 
         if input_size.iter().any(|d| !(32..=4096).contains(d)) {
-            return Err(bad("`input_size` [alto, ancho] fuera de rango (32-4096)"));
+            return Err(bad("`input_size` [height, width] out of range (32-4096)"));
         }
         if std.iter().any(|s| !s.is_finite() || *s <= 0.0) || mean.iter().any(|v| !v.is_finite()) {
-            return Err(bad("`mean`/`std` inválidos (finitos y std > 0)"));
+            return Err(bad("invalid `mean`/`std` (must be finite and std > 0)"));
         }
         Ok(SegmentationSpec {
             input_size,
@@ -319,14 +319,14 @@ impl ModelCatalog {
         }
         let catalog = Self::from_json(&json)
             .map_err(|e| HasamiError::InvalidCatalog(format!("{}: {e}", path.display())))?;
-        tracing::info!(path = %path.display(), "usando models.json del usuario");
+        tracing::info!(path = %path.display(), "using the user models.json");
         Ok((catalog, CatalogSource::UserOverride(path)))
     }
 
     /// Parsea y valida un catálogo desde JSON.
     pub fn from_json(json: &str) -> Result<Self> {
         let catalog: Self = serde_json::from_str(json)
-            .map_err(|e| HasamiError::InvalidCatalog(format!("JSON inválido: {e}")))?;
+            .map_err(|e| HasamiError::InvalidCatalog(format!("invalid JSON: {e}")))?;
         catalog.validate()?;
         Ok(catalog)
     }
@@ -382,30 +382,30 @@ impl ModelCatalog {
 
         if self.schema_version != SUPPORTED_SCHEMA_VERSION {
             return bad(format!(
-                "schema_version {} no soportado (esperado {SUPPORTED_SCHEMA_VERSION})",
+                "unsupported schema_version {} (expected {SUPPORTED_SCHEMA_VERSION})",
                 self.schema_version
             ));
         }
         if self.models.is_empty() {
-            return bad("`models` está vacío".into());
+            return bad("`models` is empty".into());
         }
 
         let mut ids = HashSet::new();
         for m in &self.models {
             if m.id.trim().is_empty() {
-                return bad("hay un modelo con `id` vacío".into());
+                return bad("a model has an empty `id`".into());
             }
             if !ids.insert(m.id.as_str()) {
-                return bad(format!("id duplicado `{}`", m.id));
+                return bad(format!("duplicate id `{}`", m.id));
             }
             if m.license.trim().is_empty() {
-                return bad(format!("`{}`: falta `license`", m.id));
+                return bad(format!("`{}`: missing `license`", m.id));
             }
             if m.revision.trim().is_empty() {
-                return bad(format!("`{}`: falta `revision`", m.id));
+                return bad(format!("`{}`: missing `revision`", m.id));
             }
             if m.repo.is_none() && m.source.is_none() {
-                return bad(format!("`{}`: requiere `repo` o `source`", m.id));
+                return bad(format!("`{}`: requires `repo` or `source`", m.id));
             }
             // Evita path traversal al construir la ruta local.
             if m.file_name.is_empty()
@@ -414,29 +414,26 @@ impl ModelCatalog {
                 || m.file_name == ".."
             {
                 return bad(format!(
-                    "`{}`: `file_name` inválido `{}` (solo nombre de archivo)",
+                    "`{}`: invalid `file_name` `{}` (file name only)",
                     m.id, m.file_name
                 ));
             }
             if m.sha256 != PLACEHOLDER_SHA256 && !is_hex_sha256(&m.sha256) {
                 return bad(format!(
-                    "`{}`: `sha256` debe ser 64 hex en minúsculas o `{PLACEHOLDER_SHA256}`",
+                    "`{}`: `sha256` must be 64 lowercase hex characters or `{PLACEHOLDER_SHA256}`",
                     m.id
                 ));
             }
             if m.has_verified_url() && !m.download_url.starts_with("https://") {
-                return bad(format!("`{}`: `download_url` debe usar https", m.id));
+                return bad(format!("`{}`: `download_url` must use https", m.id));
             }
             if m.has_verified_url()
                 && let Err(why) = check_pinned_url(&m.download_url, &m.revision)
             {
-                return bad(format!("`{}`: `download_url` no está fijada: {why}", m.id));
+                return bad(format!("`{}`: `download_url` is not pinned: {why}", m.id));
             }
             if m.task == ModelTask::Upscale && m.scale.is_none_or(|s| s < 2) {
-                return bad(format!(
-                    "`{}`: los modelos `upscale` requieren `scale` >= 2",
-                    m.id
-                ));
+                return bad(format!("`{}`: `upscale` models require `scale` >= 2", m.id));
             }
             if m.task == ModelTask::BackgroundRemoval {
                 m.segmentation_spec()?;
@@ -446,9 +443,7 @@ impl ModelCatalog {
         for task in [ModelTask::BackgroundRemoval, ModelTask::Upscale] {
             let defaults = self.by_task(task).filter(|m| m.default).count();
             if defaults > 1 {
-                return bad(format!(
-                    "la tarea `{task}` tiene {defaults} modelos por defecto"
-                ));
+                return bad(format!("task `{task}` has {defaults} default models"));
             }
         }
         Ok(())
@@ -655,7 +650,7 @@ impl ModelManager for FsModelManager {
     async fn ensure_model(&self, id: &str) -> Result<PathBuf> {
         let path = self.local_path(id)?;
         if path.is_file() {
-            tracing::debug!(model = id, path = %path.display(), "modelo ya instalado");
+            tracing::debug!(model = id, path = %path.display(), "model already installed");
             return Ok(path);
         }
         Ok(self.download_model(id, false).await?.path)
@@ -693,7 +688,7 @@ impl ModelManager for FsModelManager {
         tokio::fs::create_dir_all(&self.config.models_dir)
             .await
             .map_err(|e| HasamiError::io(&self.config.models_dir, e))?;
-        tracing::info!(model = %entry.id, url = %entry.download_url, "descargando modelo");
+        tracing::info!(model = %entry.id, url = %entry.download_url, "downloading model");
         let (sha256, bytes) = self.download_to(entry, &path).await?;
         Ok(DownloadReport {
             id: entry.id.clone(),

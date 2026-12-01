@@ -170,7 +170,7 @@ impl Vectorizer for VtracerVectorizer {
         _input: &DynamicImage,
         _options: &VectorizeOptions,
     ) -> Result<VectorizeOutput> {
-        Err(HasamiError::not_implemented("vectorize", "Fase 3"))
+        Err(HasamiError::not_implemented("vectorize", "Phase 3"))
     }
 }
 

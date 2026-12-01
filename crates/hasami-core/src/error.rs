@@ -11,38 +11,38 @@ pub type Result<T, E = HasamiError> = std::result::Result<T, E>;
 #[derive(Debug, Error)]
 pub enum HasamiError {
     /// La funcionalidad existe como contrato pero aún no está implementada.
-    #[error("`{feature}` aún no está implementado (previsto para {phase})")]
+    #[error("`{feature}` is not implemented yet (planned for {phase})")]
     NotImplemented {
         feature: &'static str,
         phase: &'static str,
     },
 
-    #[error("error de E/S en `{path}`: {source}")]
+    #[error("I/O error on `{path}`: {source}")]
     Io {
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
 
-    #[error("no se pudo determinar el directorio de datos de usuario para este sistema")]
+    #[error("could not determine the user data directory for this system")]
     NoHomeDir,
 
-    #[error("valor de dispositivo inválido `{0}` (esperado: auto, gpu o cpu)")]
+    #[error("invalid device `{0}` (expected: auto, gpu or cpu)")]
     InvalidDevice(String),
 
     // --- Catálogo de modelos -------------------------------------------------
-    #[error("`models.json` inválido: {0}")]
+    #[error("invalid `models.json`: {0}")]
     InvalidCatalog(String),
 
-    #[error("modelo desconocido `{0}` (usa `hasami models list`)")]
+    #[error("unknown model `{0}` (see `hasami models list`)")]
     UnknownModel(String),
 
-    #[error("no hay modelo por defecto para la tarea `{0}`")]
+    #[error("there is no default model for task `{0}`")]
     NoDefaultModel(String),
 
     #[error(
-        "el modelo `{id}` no tiene {field} verificado en models.json (placeholder `{value}`); \
-         rellénalo con el artefacto exacto antes de descargar"
+        "model `{id}` has no verified {field} in models.json (placeholder `{value}`); \
+         fill it in with the exact artifact before downloading"
     )]
     UnverifiedModel {
         id: String,
@@ -50,21 +50,21 @@ pub enum HasamiError {
         value: String,
     },
 
-    #[error("SHA-256 incorrecto para `{id}`: esperado {expected}, obtenido {actual}")]
+    #[error("SHA-256 mismatch for `{id}`: expected {expected}, got {actual}")]
     ChecksumMismatch {
         id: String,
         expected: String,
         actual: String,
     },
 
-    #[error("descarga de `{id}` incompleta: {received} de {expected} bytes")]
+    #[error("download of `{id}` is incomplete: {received} of {expected} bytes")]
     DownloadIncomplete {
         id: String,
         received: u64,
         expected: u64,
     },
 
-    #[error("fallo de red al descargar `{id}`: {source}")]
+    #[error("network error while downloading `{id}`: {source}")]
     Download {
         id: String,
         #[source]
@@ -72,34 +72,34 @@ pub enum HasamiError {
     },
 
     // --- Runtime / imágenes ---------------------------------------------------
-    #[error("error de ONNX Runtime: {0}")]
+    #[error("ONNX Runtime error: {0}")]
     Runtime(String),
 
-    #[error("--device gpu solicitado pero WebGPU no se pudo usar: {0}")]
+    #[error("--device gpu was requested but WebGPU could not be used: {0}")]
     GpuUnavailable(String),
 
-    #[error("la ruta de salida `{0}` es el propio archivo original; elige otra con --out")]
+    #[error("output path `{0}` is the original file itself; choose another one with --out")]
     OutputIsInput(PathBuf),
 
-    #[error("el archivo de salida `{0}` ya existe y no se sobrescribe")]
+    #[error("output file `{0}` already exists and is not overwritten")]
     OutputExists(PathBuf),
 
-    #[error("salida inesperada del modelo: {0}")]
+    #[error("unexpected model output: {0}")]
     ModelOutput(String),
 
-    #[error("el modelo ONNX no coincide con lo declarado en models.json: {0}")]
+    #[error("the ONNX model does not match what models.json declares: {0}")]
     ModelSpecMismatch(String),
 
-    #[error("color inválido `{0}` (usa `transparent` o hex como `#ffffff`)")]
+    #[error("invalid color `{0}` (use `transparent` or a hex color such as `#ffffff`)")]
     InvalidColor(String),
 
-    #[error("el archivo de modelo no existe: `{0}` (descárgalo con `hasami models pull`)")]
+    #[error("model file does not exist: `{0}` (download it with `hasami models download <id>`)")]
     ModelNotInstalled(PathBuf),
 
-    #[error("error de imagen: {0}")]
+    #[error("image error: {0}")]
     Image(#[from] image::ImageError),
 
-    #[error("opciones inválidas: {0}")]
+    #[error("invalid options: {0}")]
     InvalidOptions(String),
 
     #[error(transparent)]
