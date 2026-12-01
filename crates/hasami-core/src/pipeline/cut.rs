@@ -1,19 +1,19 @@
-//! Quitafondos: segmentación con un modelo ONNX (BEN2 / BiRefNet), auto-trim y composición
-//! sobre color sólido opcional.
+//! Background removal: segmentation with an ONNX model (BEN2 / BiRefNet), auto-trim and
+//! optional composition over a solid color.
 //!
-//! Flujo de [`cut_background`]:
+//! Flow of [`cut_background`]:
 //!
-//! Todo el pre/postprocesado sale del [`SegmentationSpec`] del modelo elegido (`models.json`);
-//! no hay constantes en el código. Al abrir una [`CutSession`] se comparan los tipos y la forma
-//! reales del ONNX con ese contrato ([`verify_session_io`]).
+//! All pre/postprocessing comes from the [`SegmentationSpec`] of the chosen model (`models.json`);
+//! there are no constants in the code. When a [`CutSession`] is opened, the real ONNX types and
+//! shape are compared with that contract ([`verify_session_io`]).
 //!
-//! 1. **Preprocesado**: RGB, resize a `[alto, ancho]` (Lanczos3), normalización por canal y
-//!    tensor NCHW `[1, 3, H, W]` en `f32` o `f16` según el modelo ([`preprocess`]).
-//! 2. **Inferencia** con `ort`; se toma la primera salida como máscara.
-//! 3. **Postprocesado**: sigmoide si son logits, normalización min-max opcional, paso a `u8` y
-//!    resize de la máscara al tamaño original ([`postprocess_mask`]).
-//! 4. La máscara pasa a ser el canal alfa de la imagen original ([`apply_mask`]).
-//! 5. **Auto-trim** al bounding box del sujeto ([`auto_trim`]) y **fondo** sólido opcional
+//! 1. **Preprocessing**: RGB, resize to `[height, width]` (Lanczos3), per-channel normalization and
+//!    an NCHW `[1, 3, H, W]` tensor in `f32` or `f16` depending on the model ([`preprocess`]).
+//! 2. **Inference** with `ort`; the first output is taken as the mask.
+//! 3. **Postprocessing**: sigmoid if logits, optional min-max normalization, conversion to `u8` and
+//!    resize of the mask to the original size ([`postprocess_mask`]).
+//! 4. The mask becomes the alpha channel of the original image ([`apply_mask`]).
+//! 5. **Auto-trim** to the subject's bounding box ([`auto_trim`]) and optional solid **background**
 //!    ([`composite_over`]).
 
 use std::str::FromStr;
@@ -37,20 +37,20 @@ use crate::{
     runtime::{Backend, create_session_with_backend},
 };
 
-/// Fondo de la imagen final.
+/// Background of the final image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Background {
-    /// Canal alfa real (por defecto).
+    /// Real alpha channel (default).
     #[default]
     Transparent,
-    /// Compuesto sobre un color RGB opaco.
+    /// Composited over an opaque RGB color.
     Solid([u8; 3]),
 }
 
 impl FromStr for Background {
     type Err = HasamiError;
 
-    /// Acepta `transparent`, `none`, `#rgb`, `#rrggbb` (con o sin `#`).
+    /// Accepts `transparent`, `none`, `#rgb`, `#rrggbb` (with or without `#`).
     fn from_str(s: &str) -> Result<Self> {
         let t = s.trim();
         if t.eq_ignore_ascii_case("transparent") || t.eq_ignore_ascii_case("none") {
@@ -75,20 +75,20 @@ impl FromStr for Background {
     }
 }
 
-/// Opciones del recorte de fondo (independientes del modelo).
+/// Background-removal options (independent of the model).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CutOptions {
-    /// Recorta el lienzo al bounding box del sujeto.
+    /// Crops the canvas to the subject's bounding box.
     pub trim: bool,
-    /// Margen en píxeles alrededor del sujeto tras el trim (se añade como lienzo extra).
+    /// Margin in pixels around the subject after the trim (added as extra canvas).
     pub padding: u32,
-    /// Un píxel pertenece al sujeto si su alfa es **mayor** que este umbral (0 = cualquier alfa).
+    /// A pixel belongs to the subject if its alpha is **greater** than this threshold (0 = any alpha).
     pub trim_alpha_threshold: u8,
-    /// Transparente o compuesto sobre un color sólido.
+    /// Transparent or composited over a solid color.
     pub background: Background,
 }
 
-/// Nombre legible de un tipo de tensor para mensajes de error.
+/// Human-readable name of a tensor type for error messages.
 fn element_type_label(ty: TensorElementType) -> String {
     match ty {
         TensorElementType::Float32 => "fp32".into(),
@@ -104,10 +104,10 @@ fn dtype_matches(ty: TensorElementType, expected: Dtype) -> bool {
     )
 }
 
-/// Compara los tipos y la forma reales del ONNX con el contrato de `models.json`.
+/// Compares the real ONNX types and shape with the `models.json` contract.
 ///
-/// Detecta, antes de la primera inferencia, un archivo equivocado, un catálogo desactualizado
-/// o un modelo exportado con otra precisión. Las dimensiones dinámicas (`-1`) no se comparan.
+/// Detects, before the first inference, a wrong file, an outdated catalog
+/// or a model exported with another precision. Dynamic dimensions (`-1`) are not compared.
 pub fn verify_session_io(session: &Session, spec: &SegmentationSpec) -> Result<()> {
     let mismatch = |msg: String| Err(HasamiError::ModelSpecMismatch(msg));
 
@@ -160,9 +160,9 @@ pub fn verify_session_io(session: &Session, spec: &SegmentationSpec) -> Result<(
     Ok(())
 }
 
-/// Convierte la imagen a un tensor NCHW `[1, 3, H, W]` aplanado (`f32`).
+/// Converts the image into a flattened NCHW `[1, 3, H, W]` tensor (`f32`).
 ///
-/// `[H, W] = spec.input_size`; cada canal se escala a `[0, 1]` y se normaliza con
+/// `[H, W] = spec.input_size`; each channel is scaled to `[0, 1]` and normalized with
 /// `(v - mean) / std`.
 pub fn preprocess(input: &DynamicImage, spec: &SegmentationSpec) -> Vec<f32> {
     let [height, width] = spec.input_size;
@@ -178,10 +178,10 @@ pub fn preprocess(input: &DynamicImage, spec: &SegmentationSpec) -> Vec<f32> {
     data
 }
 
-/// Convierte la salida cruda del modelo en una máscara `[0, 1]`.
+/// Converts the raw model output into a `[0, 1]` mask.
 ///
-/// `logits` pasan por sigmoide; `probability` se deja tal cual. Si `min_max_normalize`, el
-/// rango se reescala a `[0, 1]`. Los NaN se tratan como 0.
+/// `logits` go through a sigmoid; `probability` is left as is. With `min_max_normalize`, the
+/// range is rescaled to `[0, 1]`. NaNs are treated as 0.
 pub fn postprocess_mask(raw: &[f32], spec: &SegmentationSpec) -> Vec<f32> {
     let mut mask: Vec<f32> = raw
         .iter()
@@ -212,14 +212,14 @@ pub fn postprocess_mask(raw: &[f32], spec: &SegmentationSpec) -> Vec<f32> {
     mask
 }
 
-/// Máscara `[0, 1]` (fila a fila, `w * h`) a imagen de 8 bits.
+/// `[0, 1]` mask (row by row, `w * h`) to an 8-bit image.
 fn mask_to_gray(width: u32, height: u32, mask: &[f32]) -> Result<GrayImage> {
     let bytes: Vec<u8> = mask.iter().map(|v| (v * 255.0).round() as u8).collect();
     GrayImage::from_raw(width, height, bytes)
         .ok_or_else(|| HasamiError::ModelOutput("inconsistent mask dimensions".into()))
 }
 
-/// Extrae un tensor como `f32`, aceptando también salidas FP16 (BEN2 exporta en FP16).
+/// Extracts a tensor as `f32`, also accepting FP16 outputs (BEN2 exports in FP16).
 fn extract_f32(value: &DynValue) -> Result<(Vec<i64>, Cow<'_, [f32]>)> {
     if let Ok((shape, data)) = value.try_extract_tensor::<f32>() {
         return Ok((shape.iter().copied().collect(), Cow::Borrowed(data)));
@@ -236,7 +236,7 @@ fn extract_f32(value: &DynValue) -> Result<(Vec<i64>, Cow<'_, [f32]>)> {
     ))
 }
 
-/// Construye el tensor de entrada en el tipo que declara el modelo (f32 o f16).
+/// Builds the input tensor in the type the model declares (f32 or f16).
 fn input_tensor(data: Vec<f32>, spec: &SegmentationSpec) -> Result<DynValue> {
     let [h, w] = spec.input_size.map(i64::from);
     let shape = [1i64, 3, h, w];
@@ -249,7 +249,7 @@ fn input_tensor(data: Vec<f32>, spec: &SegmentationSpec) -> Result<DynValue> {
     })
 }
 
-/// Ejecuta el modelo y devuelve la máscara en la resolución nativa de su salida.
+/// Runs the model and returns the mask at the native resolution of its output.
 fn infer_mask(
     input: &DynamicImage,
     session: &mut Session,
@@ -283,9 +283,9 @@ fn infer_mask(
     mask_to_gray(w as u32, h as u32, &mask)
 }
 
-/// Aplica `mask` como canal alfa de `original`, reescalando la máscara a su tamaño.
+/// Applies `mask` as the alpha channel of `original`, rescaling the mask to its size.
 ///
-/// Si la imagen original ya tenía transparencia, ambos alfas se multiplican.
+/// If the original image already had transparency, both alphas are multiplied.
 pub fn apply_mask(original: &DynamicImage, mask: &GrayImage) -> RgbaImage {
     let mut rgba = original.to_rgba8();
     let (w, h) = rgba.dimensions();
@@ -303,7 +303,7 @@ pub fn apply_mask(original: &DynamicImage, mask: &GrayImage) -> RgbaImage {
     rgba
 }
 
-/// Bounding box `(x, y, w, h)` de los píxeles con alfa `> threshold`, si existe alguno.
+/// Bounding box `(x, y, w, h)` of the pixels with alpha `> threshold`, if there is any.
 pub fn subject_bounds(img: &RgbaImage, threshold: u8) -> Option<(u32, u32, u32, u32)> {
     let (mut min_x, mut min_y) = (u32::MAX, u32::MAX);
     let (mut max_x, mut max_y) = (0u32, 0u32);
@@ -320,11 +320,11 @@ pub fn subject_bounds(img: &RgbaImage, threshold: u8) -> Option<(u32, u32, u32, 
     found.then(|| (min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
 }
 
-/// Recorta el exceso transparente alrededor del sujeto.
+/// Crops the transparent excess around the subject.
 ///
-/// El resultado mide `bbox + 2 * padding` en cada eje: el margen se añade como lienzo
-/// transparente, así que `padding` es siempre exacto aunque el sujeto toque el borde.
-/// Si no hay ningún píxel por encima del umbral se devuelve la imagen sin cambios.
+/// The result measures `bbox + 2 * padding` on each axis: the margin is added as transparent
+/// canvas, so `padding` is always exact even if the subject touches the edge.
+/// If no pixel is above the threshold the image is returned unchanged.
 pub fn auto_trim(img: &RgbaImage, padding: u32, threshold: u8) -> RgbaImage {
     let Some((x, y, w, h)) = subject_bounds(img, threshold) else {
         tracing::warn!("the mask is empty; skipping auto-trim");
@@ -340,7 +340,7 @@ pub fn auto_trim(img: &RgbaImage, padding: u32, threshold: u8) -> RgbaImage {
     out
 }
 
-/// Compone `img` sobre un color sólido; el resultado es totalmente opaco.
+/// Composites `img` over a solid color; the result is fully opaque.
 pub fn composite_over(img: &RgbaImage, color: [u8; 3]) -> RgbaImage {
     let mut out = img.clone();
     for p in out.pixels_mut() {
@@ -354,10 +354,10 @@ pub fn composite_over(img: &RgbaImage, color: [u8; 3]) -> RgbaImage {
     out
 }
 
-/// Quita el fondo de `input` con el modelo de `session`.
+/// Removes the background of `input` with the model of `session`.
 ///
-/// Devuelve la imagen RGBA a resolución original (o recortada con `opts.trim`), transparente o
-/// compuesta sobre `opts.background`.
+/// Returns the RGBA image at the original resolution (or cropped with `opts.trim`), transparent or
+/// composited over `opts.background`.
 pub fn cut_background(
     input: &DynamicImage,
     session: &mut Session,
@@ -375,19 +375,19 @@ pub fn cut_background(
     Ok(result)
 }
 
-/// `true` si un fallo de inferencia debe reintentarse en CPU.
+/// `true` if an inference failure should be retried on the CPU.
 ///
-/// Solo con `--device auto` y WebGPU activo: `gpu` debe fallar con claridad y `cpu` no tiene
-/// a qué recurrir. Un error de WebGPU en `run` es frecuente en GPUs con límites bajos (p. ej.
-/// "Too many storage buffers in shader" en algunas iGPU Intel con BiRefNet).
+/// Only with `--device auto` and WebGPU active: `gpu` must fail clearly and `cpu` has nothing
+/// to fall back to. A WebGPU error in `run` is common on GPUs with low limits (e.g.
+/// "Too many storage buffers in shader" on some Intel iGPUs with BiRefNet).
 fn should_fall_back_to_cpu(device: Device, backend: Backend, err: &HasamiError) -> bool {
     device == Device::Auto && backend == Backend::WebGpu && matches!(err, HasamiError::Runtime(_))
 }
 
-/// Sesión de recorte con degradación automática a CPU.
+/// Cut session with automatic degradation to the CPU.
 ///
-/// Envuelve una [`Session`] y, con `Device::Auto`, si WebGPU falla **durante la inferencia**
-/// recrea la sesión en CPU y reintenta la misma imagen; las siguientes ya usan CPU.
+/// Wraps a [`Session`] and, with `Device::Auto`, if WebGPU fails **during inference**
+/// it recreates the session on the CPU and retries the same image; later ones already use the CPU.
 pub struct CutSession {
     session: Session,
     backend: Backend,
@@ -407,7 +407,7 @@ impl std::fmt::Debug for CutSession {
 }
 
 impl CutSession {
-    /// Abre el modelo según el [`Device`] solicitado y verifica su E/S contra `spec`.
+    /// Opens the model according to the requested [`Device`] and verifies its I/O against `spec`.
     pub fn open(model_path: &Path, device: Device, spec: &SegmentationSpec) -> Result<Self> {
         let (session, backend) = Self::open_verified(model_path, device, spec)?;
         Ok(Self {
@@ -429,12 +429,12 @@ impl CutSession {
         Ok((session, backend))
     }
 
-    /// Backend activo en este momento (puede pasar de WebGPU a CPU tras un fallo).
+    /// Backend active right now (it can go from WebGPU to CPU after a failure).
     pub fn backend(&self) -> Backend {
         self.backend
     }
 
-    /// Quita el fondo de `input`; ver [`cut_background`].
+    /// Removes the background of `input`; see [`cut_background`].
     pub fn cut(&mut self, input: &DynamicImage, opts: &CutOptions) -> Result<RgbaImage> {
         match cut_background(input, &mut self.session, &self.spec, opts) {
             Err(err) if should_fall_back_to_cpu(self.device, self.backend, &err) => {
@@ -465,7 +465,7 @@ mod tests {
     const OPAQUE: Rgba<u8> = Rgba([200, 10, 10, 255]);
 
     fn block_image() -> RgbaImage {
-        // 20x20 transparente con un bloque opaco 3x2 en (5, 4).
+        // 20x20 transparent with a 3x2 opaque block at (5, 4).
         let mut img = RgbaImage::from_pixel(20, 20, Rgba([0, 0, 0, 0]));
         for y in 4..6 {
             for x in 5..8 {
@@ -596,10 +596,10 @@ mod tests {
 
     #[test]
     fn postprocess_follows_the_declared_output_kind() {
-        // Probabilidad: sin cambios.
+        // Probability: unchanged.
         let prob = spec_with(OutputKind::Probability, false);
         assert_eq!(postprocess_mask(&[0.0, 0.25, 1.0], &prob), [0.0, 0.25, 1.0]);
-        // Logits: sigmoide siempre (incluso con valores dentro de [0, 1]).
+        // Logits: always a sigmoid (even with values inside [0, 1]).
         let logits = spec_with(OutputKind::Logits, false);
         let out = postprocess_mask(&[-10.0, 0.0, 10.0], &logits);
         assert!(out[0] < 0.001 && (out[1] - 0.5).abs() < 1e-6 && out[2] > 0.999);
@@ -613,9 +613,9 @@ mod tests {
         assert!(
             (out[0]).abs() < 1e-6 && (out[1] - 0.5).abs() < 1e-6 && (out[2] - 1.0).abs() < 1e-6
         );
-        // Máscara constante: no divide por cero.
+        // Constant mask: no division by zero.
         assert_eq!(postprocess_mask(&[0.3, 0.3], &minmax), [0.3, 0.3]);
-        // NaN -> 0; fuera de rango se acota.
+        // NaN -> 0; out-of-range values are clamped.
         let plain = spec_with(OutputKind::Probability, false);
         assert_eq!(
             postprocess_mask(&[f32::NAN, 2.0, -1.0], &plain),
@@ -639,9 +639,9 @@ mod tests {
         assert_eq!(apply_mask(&half, &full).get_pixel(0, 0)[3], 128);
     }
 
-    // --- Pipeline completo con un modelo ONNX sintético (sin descargas, solo CPU) --------
+    // --- Full pipeline with a synthetic ONNX model (no downloads, CPU only) ------------
 
-    /// Sesión CPU sobre el modelo sintético de `spec`.
+    /// CPU session over the synthetic model of `spec`.
     fn synthetic_session(spec: &SegmentationSpec) -> (Session, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let path = testing::write_model(dir.path(), spec);
@@ -653,7 +653,7 @@ mod tests {
         testing::spec(32, 32, Dtype::Fp32, Dtype::Fp32)
     }
 
-    /// 64x48 negro con un rectángulo blanco de 24x16 en (20, 10).
+    /// 64x48 black with a 24x16 white rectangle at (20, 10).
     fn white_rect_on_black() -> DynamicImage {
         let mut img = image::RgbImage::new(64, 48);
         for y in 10..26 {
@@ -671,17 +671,17 @@ mod tests {
         let input = white_rect_on_black();
         let out = cut_background(&input, &mut session, &spec, &CutOptions::default()).unwrap();
 
-        // Misma resolución que la original, fondo transparente y sujeto opaco.
+        // Same resolution as the original, transparent background and opaque subject.
         assert_eq!(out.dimensions(), (64, 48));
         assert!(out.get_pixel(32, 18)[3] > 250, "centro del rectángulo");
         assert!(out.get_pixel(2, 2)[3] < 5, "esquina de fondo");
-        // El RGB original se conserva.
+        // The original RGB is preserved.
         assert_eq!(out.get_pixel(32, 18).0[..3], [255, 255, 255]);
     }
 
     #[test]
     fn end_to_end_cut_with_every_dtype_combination() {
-        // fp32/fp32, fp32/fp16 (BEN2 oficial), fp16/fp32 y fp16/fp16.
+        // fp32/fp32, fp32/fp16 (official BEN2), fp16/fp32, and fp16/fp16.
         for input in [Dtype::Fp32, Dtype::Fp16] {
             for output in [Dtype::Fp32, Dtype::Fp16] {
                 let spec = testing::spec(32, 32, input, output);
@@ -729,7 +729,7 @@ mod tests {
         };
         let trimmed = cut_background(&input, &mut session, &spec, &opts).unwrap();
         let (w, h) = trimmed.dimensions();
-        // Rectángulo de 24x16 (+/- 2 px por el suavizado del resize) más 4 px de margen.
+        // 24x16 rectangle (+/- 2 px from the resize smoothing) plus 4 px of margin.
         assert!((w as i32 - (24 + 8)).abs() <= 4, "ancho {w}");
         assert!((h as i32 - (16 + 8)).abs() <= 4, "alto {h}");
         assert_eq!(trimmed.get_pixel(0, 0)[3], 0, "el margen es transparente");
@@ -742,7 +742,7 @@ mod tests {
         assert_eq!(solid.get_pixel(w / 2, h / 2).0, [255, 255, 255, 255]);
     }
 
-    // --- Verificación de E/S contra el catálogo ------------------------------------------
+    // --- I/O verification against the catalog ------------------------------------------
 
     fn open_with(
         model_spec: &SegmentationSpec,
@@ -795,7 +795,7 @@ mod tests {
             open_with(&model, &wrong).unwrap_err(),
             HasamiError::ModelSpecMismatch(_)
         ));
-        // [alto, ancho] != [ancho, alto].
+        // [height, width] != [width, height].
         let swapped = testing::spec(40, 24, Dtype::Fp32, Dtype::Fp32);
         assert!(matches!(
             open_with(&model, &swapped).unwrap_err(),
@@ -807,7 +807,7 @@ mod tests {
     #[test]
     fn fallback_policy() {
         let rt = || HasamiError::Runtime("boom".into());
-        // Solo `auto` + WebGPU + error de runtime.
+        // Only `auto` + WebGPU + runtime error.
         assert!(should_fall_back_to_cpu(
             Device::Auto,
             Backend::WebGpu,

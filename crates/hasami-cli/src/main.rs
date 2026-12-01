@@ -246,7 +246,7 @@ enum ModelsCommand {
 
 fn init_tracing(verbose: u8) {
     use tracing_subscriber::EnvFilter;
-    // ONNX Runtime/WebGPU es muy verboso a nivel info: solo se activa desde -vv.
+    // ONNX Runtime/WebGPU is very verbose at info level: it is only enabled from -vv.
     let default = match verbose {
         0 => "warn,ort=error",
         1 => "warn,hasami=info,hasami_core=info,hasami_mcp=info",
@@ -254,7 +254,7 @@ fn init_tracing(verbose: u8) {
         _ => "trace",
     };
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default));
-    // stdout está reservado (salida de comandos y protocolo MCP): logs siempre a stderr.
+    // stdout is reserved (command output and MCP protocol): logs always go to stderr.
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
@@ -298,7 +298,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
 // cut
 // ---------------------------------------------------------------------------------------
 
-/// Una imagen a procesar y su destino ya resuelto.
+/// An image to process and its already resolved destination.
 #[derive(Debug, PartialEq, Eq)]
 struct Job {
     input: PathBuf,
@@ -311,15 +311,15 @@ fn is_supported_input(path: &Path) -> bool {
         .is_some_and(|e| INPUT_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
-/// Imágenes encontradas y cuántas se descartaron por ser resultados previos.
+/// Images found and how many were discarded for being previous results.
 #[derive(Debug, PartialEq, Eq)]
 struct Inputs {
     files: Vec<PathBuf>,
-    /// Archivos `*_cut.*` ignorados (resultados de ejecuciones anteriores).
+    /// `*_cut.*` files ignored (results of previous runs).
     skipped_results: usize,
 }
 
-/// `true` si `path` está dentro de `dir` (o es `dir`), resolviendo enlaces y `..`.
+/// `true` if `path` is inside `dir` (or is `dir`), resolving links and `..`.
 fn is_inside(path: &Path, dir: &Path) -> bool {
     match (path.canonicalize(), dir.canonicalize()) {
         (Ok(path), Ok(dir)) => path.starts_with(dir),
@@ -327,10 +327,10 @@ fn is_inside(path: &Path, dir: &Path) -> bool {
     }
 }
 
-/// Archivo único, o imágenes de una carpeta (sin recursión, ordenadas).
+/// A single file, or the images of a folder (no recursion, sorted).
 ///
-/// En modo carpeta se ignoran los `*_cut.*` (para no reprocesar resultados anteriores) y todo lo
-/// que esté dentro de `exclude_dir` (la carpeta de salida, si es distinta de la de entrada).
+/// In folder mode the `*_cut.*` files are ignored (so previous results are not reprocessed) and everything
+/// inside `exclude_dir` (the output folder, if it differs from the input one).
 fn collect_inputs(input: &Path, exclude_dir: Option<&Path>) -> Result<Inputs> {
     if input.is_file() {
         return Ok(Inputs {
@@ -375,7 +375,7 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
-/// Formato de salida: `--format`, o la extensión de `--out` (si es un archivo), o PNG.
+/// Output format: `--format`, or the extension of `--out` (if it is a file), or PNG.
 fn determine_format(
     explicit: Option<FormatArg>,
     out: Option<&Path>,
@@ -409,17 +409,17 @@ fn determine_format(
     }
 }
 
-/// Plan de trabajo: qué imágenes procesar y cuántos resultados previos se ignoraron.
+/// Work plan: which images to process and how many previous results were ignored.
 #[derive(Debug, PartialEq, Eq)]
 struct Plan {
     jobs: Vec<Job>,
     skipped_results: usize,
 }
 
-/// Resuelve (y valida) todas las rutas de salida antes de cargar el modelo.
+/// Resolves (and validates) all output paths before loading the model.
 ///
-/// Los destinos son los *deseados*: al escribir, [`export_image_unique`] añade `_1`, `_2`... si
-/// ya existen, de modo que nada se sobrescribe.
+/// The destinations are the *desired* ones: when writing, [`export_image_unique`] adds `_1`, `_2`... if
+/// they already exist, so nothing is overwritten.
 fn plan_jobs(args: &CutArgs, format: ExportFormat) -> Result<Plan> {
     let batch = args.input.is_dir();
 
@@ -459,19 +459,19 @@ fn plan_jobs(args: &CutArgs, format: ExportFormat) -> Result<Plan> {
     })
 }
 
-/// Resultado de procesar una lista de trabajos.
+/// Result of processing a list of jobs.
 #[derive(Debug, Default)]
 struct BatchSummary {
     total: usize,
     succeeded: usize,
-    /// Entrada y mensaje de cada fallo.
+    /// Input and message of each failure.
     failures: Vec<(PathBuf, anyhow::Error)>,
 }
 
-/// Ejecuta `process` sobre cada trabajo mostrando el progreso `n/total`.
+/// Runs `process` on each job showing `n/total` progress.
 ///
-/// Un fallo no detiene el lote: se anota y se continúa. `announce` imprime (en `err`) qué
-/// imagen se empieza, útil porque cada una puede tardar varios segundos.
+/// A failure does not stop the batch: it is recorded and the run continues. `announce` prints (to `err`) which
+/// image is starting, useful because each one can take several seconds.
 fn run_batch(
     jobs: &[Job],
     announce: bool,
@@ -517,7 +517,7 @@ fn run_batch(
                 );
             }
             Err(e) => {
-                // Con una sola imagen el error se muestra una vez, al terminar.
+                // With a single image the error is shown once, at the end.
                 if total > 1 {
                     let _ = writeln!(
                         err,
@@ -539,13 +539,13 @@ fn run_batch(
 }
 
 impl BatchSummary {
-    /// Escribe el resumen de errores y devuelve `Err` si algo falló (código de salida != 0).
+    /// Writes the error summary and returns `Err` if anything failed (exit code != 0).
     fn finish(mut self, err: &mut impl Write) -> Result<()> {
         if self.failures.is_empty() {
             return Ok(());
         }
         if self.total == 1 {
-            // Con una sola imagen el error se propaga tal cual (main lo localiza y lo muestra).
+            // With a single image the error is propagated as is (main localizes and shows it).
             return Err(self.failures.remove(0).1);
         }
         let _ = writeln!(
@@ -590,7 +590,7 @@ fn mib(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
 }
 
-/// Callback de progreso: barra en una línea si stderr es un terminal; silencioso si no.
+/// Progress callback: one-line bar if stderr is a terminal; silent otherwise.
 fn download_progress() -> hasami_core::models::ProgressCallback {
     let interactive = std::io::stderr().is_terminal();
     Arc::new(move |p: &DownloadProgress| {
@@ -741,11 +741,11 @@ async fn cmd_cut(config: Config, args: CutArgs) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------------------
-// upscale / vectorize (stubs hasta sus fases)
+// upscale / vectorize (stubs until their phases)
 // ---------------------------------------------------------------------------------------
 
-/// Abre una imagen (formato por contenido): color convertido a sRGB y orientación EXIF aplicada.
-/// Si su perfil ICC no es soportado, avisa en `warnings` y sigue asumiendo sRGB.
+/// Opens an image (format by content): color converted to sRGB and EXIF orientation applied.
+/// If its ICC profile is not supported, warns on `warnings` and keeps assuming sRGB.
 fn load_image_to(path: &Path, warnings: &mut impl Write) -> Result<image::DynamicImage> {
     let loaded = hasami_core::imageio::load_image_with_report(path).map_err(|e| {
         anyhow::Error::new(e).context(t!("cut.err_open_image", path = path.display()))
@@ -816,7 +816,7 @@ fn print_timing(t: &BackendTiming) {
     );
 }
 
-/// Extrae `rel-1.31.0 (402979a)` de la cadena de build de ONNX Runtime.
+/// Extracts `rel-1.31.0 (402979a)` from the ONNX Runtime build string.
 fn ort_version_label(build_info: &str) -> String {
     let field = |key: &str| {
         build_info
@@ -885,7 +885,7 @@ fn cmd_doctor(config: Config, args: DoctorArgs) -> Result<()> {
         }
     }
 
-    // Benchmark con el modelo real, si está instalado.
+    // Benchmark with the real model, if installed.
     let manager = FsModelManager::from_config(config)?;
     let entry = select_background_model(&manager, args.model.as_deref())?.clone();
     let ModelStatus::Installed { path, .. } = manager.status(&entry.id)? else {
@@ -947,7 +947,7 @@ fn cmd_doctor(config: Config, args: DoctorArgs) -> Result<()> {
 // models
 // ---------------------------------------------------------------------------------------
 
-/// Tabla de texto con columnas alineadas.
+/// Text table with aligned columns.
 fn render_table(header: &[&str], rows: &[Vec<String>]) -> String {
     let mut widths: Vec<usize> = header.iter().map(|h| h.chars().count()).collect();
     for row in rows {
@@ -990,7 +990,7 @@ async fn cmd_models(config: Config, cmd: ModelsCommand) -> Result<()> {
                     ModelStatus::NotInstalled if !m.is_downloadable() => {
                         t!("models.status_no_url")
                     }
-                    // Una descarga interrumpida deja un `.part` que `download` reanuda.
+                    // An interrupted download leaves a `.part` that `download` resumes.
                     ModelStatus::NotInstalled
                         if download::part_path(&manager.local_path(&m.id)?).exists() =>
                     {
@@ -1176,7 +1176,7 @@ mod tests {
             .iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
-        // Ordenadas, sin recursión, sin otros formatos y sin resultados previos (*_cut.*).
+        // Sorted, no recursion, no other formats and no previous results (*_cut.*).
         assert_eq!(names, ["a.jpg", "b.PNG", "c.jpeg", "d.webp"]);
         assert_eq!(found.skipped_results, 2);
 
@@ -1186,7 +1186,7 @@ mod tests {
 
         let empty = tempfile::tempdir().unwrap();
         assert!(collect_inputs(empty.path(), None).is_err());
-        // Solo resultados previos: nada nuevo que procesar.
+        // Only previous results: nothing new to process.
         let only_results = tempfile::tempdir().unwrap();
         touch(only_results.path(), "a_cut.png");
         assert!(collect_inputs(only_results.path(), None).is_err());
@@ -1212,7 +1212,7 @@ mod tests {
             ["a.png"]
         );
 
-        // Si la carpeta de salida es la propia de entrada no se excluye nada.
+        // If the output folder is the input folder itself nothing is excluded.
         assert_eq!(
             names(collect_inputs(tmp.path(), Some(tmp.path())).unwrap()),
             ["a.png"]
@@ -1237,10 +1237,10 @@ mod tests {
             f(Some(FormatArg::Webp), Some("o.webp"), false).unwrap(),
             ExportFormat::Webp
         );
-        // Contradicción y extensiones no soportadas.
+        // Contradiction and unsupported extensions.
         assert!(f(Some(FormatArg::Png), Some("o.webp"), false).is_err());
         assert!(f(None, Some("o.jpg"), false).is_err());
-        // Carpetas (batch o barra final): la extensión no cuenta.
+        // Folders (batch or trailing slash): the extension does not count.
         assert_eq!(f(None, Some("salida"), true).unwrap(), ExportFormat::Png);
         assert_eq!(f(None, Some("salida/"), false).unwrap(), ExportFormat::Png);
         assert_eq!(
@@ -1254,7 +1254,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         touch(tmp.path(), "a.jpg");
         touch(tmp.path(), "b.png");
-        touch(tmp.path(), "b_cut.png"); // resultado previo: se ignora
+        touch(tmp.path(), "b_cut.png"); // previous result: ignored
         let args = cut_args(tmp.path());
         let plan = plan_jobs(&args, ExportFormat::Webp).unwrap();
         assert_eq!(plan.skipped_results, 1);
@@ -1283,7 +1283,7 @@ mod tests {
         assert_eq!(plan.jobs[0].output, dir.join("a_cut.png"));
         assert!(dir.is_dir(), "--out-dir se crea");
 
-        // --out apuntando al propio original: error.
+        // --out pointing to the original itself: error.
         let input = tmp.path().join("a.png");
         let args = cut_args_with(&input, &["--out", input.to_str().unwrap()]);
         assert!(plan_jobs(&args, ExportFormat::Png).is_err());
@@ -1297,21 +1297,21 @@ mod tests {
         let dir = tmp.path().join("d");
         std::fs::create_dir(&dir).unwrap();
 
-        // No se pueden combinar.
+        // They cannot be combined.
         assert!(
             Cli::try_parse_from(["hasami", "cut", "x.png", "--out", "a", "--out-dir", "b"])
                 .is_err()
         );
-        // --out con una carpeta de entrada: error (usa --out-dir).
+        // --out with an input folder: error (use --out-dir).
         let args = cut_args_with(tmp.path(), &["--out", "todo.png"]);
         assert!(plan_jobs(&args, ExportFormat::Png).is_err());
-        // --out que es una carpeta: error (usa --out-dir).
+        // --out that is a folder: error (use --out-dir).
         let args = cut_args_with(&file, &["--out", dir.to_str().unwrap()]);
         assert!(plan_jobs(&args, ExportFormat::Png).is_err());
-        // --out-dir que es un archivo: error.
+        // --out-dir that is a file: error.
         let args = cut_args_with(tmp.path(), &["--out-dir", file.to_str().unwrap()]);
         assert!(plan_jobs(&args, ExportFormat::Png).is_err());
-        // --out con un archivo y una sola imagen: bien.
+        // --out with a file and a single image: fine.
         let args = cut_args_with(&file, &["--out", dir.join("x.png").to_str().unwrap()]);
         assert_eq!(
             plan_jobs(&args, ExportFormat::Png).unwrap().jobs[0].output,
@@ -1353,7 +1353,7 @@ mod tests {
 
         assert_eq!((summary.total, summary.succeeded), (3, 2));
         assert_eq!(summary.failures.len(), 1);
-        // Progreso n/total antes de cada imagen y resultado de las correctas.
+        // n/total progress before each image and result of the good ones.
         assert!(err.contains("[1/3] processing a.png") && err.contains("[3/3] processing c.png"));
         assert!(
             out.contains("[1/3] a.png -> a.png.out") && out.contains("[3/3] c.png -> c.png.out")
@@ -1361,7 +1361,7 @@ mod tests {
         assert!(!out.contains("rota.png"));
         assert!(err.contains("[2/3] rota.png: error: corrupt image"));
 
-        // El resumen lista los fallos y el resultado es un error (código de salida != 0).
+        // The summary lists the failures and the result is an error (exit code != 0).
         let mut summary_text = Vec::new();
         let result = summary.finish(&mut summary_text);
         let text = String::from_utf8(summary_text).unwrap();
@@ -1395,7 +1395,7 @@ mod tests {
         );
     }
 
-    /// PNG de un solo color con un perfil ICC incrustado.
+    /// Single-color PNG with an embedded ICC profile.
     fn png_with_icc(path: &Path, icc: Vec<u8>) {
         use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 
@@ -1450,9 +1450,9 @@ mod tests {
         assert_ne!(img.to_rgb8().get_pixel(0, 0).0, [200, 120, 100]);
     }
 
-    // --- `hasami cut` de extremo a extremo con un modelo ONNX sintético (sin descargas) ------
+    // --- `hasami cut` end to end with a synthetic ONNX model (no downloads) ------
 
-    /// Entorno aislado con un modelo `probe` (ONNX mínimo en memoria) como único del catálogo.
+    /// Isolated environment with a `probe` model (minimal in-memory ONNX) as the only one in the catalog.
     fn probe_config(root: &Path) -> Config {
         use hasami_core::{models::Dtype, probe::mean_over_channels};
 
@@ -1480,7 +1480,7 @@ mod tests {
         config
     }
 
-    /// 64x48: rectángulo blanco sobre fondo negro.
+    /// 64x48: white rectangle over a black background.
     fn write_subject(path: &Path) {
         let mut img = image::RgbImage::new(64, 48);
         for y in 10..30 {
@@ -1520,7 +1520,7 @@ mod tests {
         write_subject(&photos.join("a.png"));
         write_subject(&photos.join("b.jpg"));
         std::fs::write(photos.join("notas.txt"), b"no es imagen").unwrap();
-        // Un resultado previo de otro momento: no debe procesarse ni tocarse.
+        // A previous result from another time: it must not be processed or touched.
         std::fs::write(photos.join("vieja_cut.png"), b"resultado anterior").unwrap();
 
         run_cut(&config, &photos, &[]).unwrap();
@@ -1542,8 +1542,8 @@ mod tests {
         let first = std::fs::read(photos.join("a_cut.png")).unwrap();
         assert!(first.starts_with(b"\x89PNG"));
 
-        // Segunda pasada: los `*_cut.png` (incluidos los recién creados) se ignoran como
-        // entrada y los resultados nuevos no pisan a los anteriores.
+        // Second pass: the `*_cut.png` files (including the newly created ones) are ignored as
+        // input and the new results do not overwrite the previous ones.
         run_cut(&config, &photos, &[]).unwrap();
         assert_eq!(
             file_names(&photos),
@@ -1572,7 +1572,7 @@ mod tests {
         let photos = tmp.path().join("fotos");
         std::fs::create_dir(&photos).unwrap();
         write_subject(&photos.join("a.png"));
-        let out = photos.join("recortes"); // dentro de la carpeta de entrada
+        let out = photos.join("recortes"); // inside the input folder
         let out_arg = out.to_str().unwrap();
 
         run_cut(&config, &photos, &["--out-dir", out_arg]).unwrap();
@@ -1597,7 +1597,7 @@ mod tests {
 
         let err = run_cut(&config, &photos, &[]).unwrap_err();
         assert_eq!(err.to_string(), "1 of 3 images failed");
-        // Las buenas se procesaron, antes y después de la rota.
+        // The good ones were processed, before and after the broken one.
         assert_eq!(
             file_names(&photos),
             ["a.png", "a_cut.png", "b_rota.png", "c.png", "c_cut.png"]

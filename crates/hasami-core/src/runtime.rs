@@ -1,16 +1,16 @@
-//! Sesiones ONNX Runtime (`ort` v2) con aceleración GPU multiplataforma.
+//! ONNX Runtime sessions (`ort` v2) with cross-platform GPU acceleration.
 //!
-//! WebGPU usa Dawn: Vulkan (Linux), D3D12 (Windows) y Metal (macOS).
+//! WebGPU uses Dawn: Vulkan (Linux), D3D12 (Windows) and Metal (macOS).
 //!
-//! | `Device` | Comportamiento                                                              |
+//! | `Device` | Behavior                                                                  |
 //! |----------|-----------------------------------------------------------------------------|
-//! | `Auto`   | Intenta WebGPU; si no se puede registrar, CPU (el motivo queda en el log)    |
-//! | `Gpu`    | Exige WebGPU: si no se puede registrar devuelve [`HasamiError::GpuUnavailable`] |
-//! | `Cpu`    | Solo CPU, nunca toca la GPU                                                 |
+//! | `Auto`   | Tries WebGPU; if it cannot be registered, CPU (the reason is logged)         |
+//! | `Gpu`    | Requires WebGPU: if it cannot be registered returns [`HasamiError::GpuUnavailable`] |
+//! | `Cpu`    | CPU only, never touches the GPU                                              |
 //!
-//! WebGPU se registra con `error_on_failure`, de modo que ONNX Runtime no degrada en silencio
-//! y sabemos con certeza qué backend quedó activo. Los nodos que el EP de WebGPU no soporte se
-//! ejecutan en el CPU EP que ONNX Runtime añade siempre.
+//! WebGPU is registered with `error_on_failure`, so ONNX Runtime does not silently degrade
+//! and we know for certain which backend ended up active. Nodes the WebGPU EP does not support
+//! run on the CPU EP that ONNX Runtime always adds.
 
 use std::{
     path::Path,
@@ -31,7 +31,7 @@ use crate::{
     probe,
 };
 
-/// Backend de cómputo que quedó activo en una sesión.
+/// Compute backend that ended up active in a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
     WebGpu,
@@ -53,7 +53,7 @@ impl std::fmt::Display for Backend {
     }
 }
 
-/// Orden de preferencia de backends para un [`Device`] (lógica pura, testeable sin GPU).
+/// Backend preference order for a [`Device`] (pure logic, testable without a GPU).
 pub fn backend_preference(device: Device) -> &'static [Backend] {
     match device {
         Device::Auto => &[Backend::WebGpu, Backend::Cpu],
@@ -62,24 +62,24 @@ pub fn backend_preference(device: Device) -> &'static [Backend] {
     }
 }
 
-/// `true` si la build de ONNX Runtime incluye el EP WebGPU.
+/// `true` if the ONNX Runtime build includes the WebGPU EP.
 ///
-/// Que esté compilado no garantiza que haya un adaptador Vulkan/D3D12/Metal utilizable.
+/// Being compiled in does not guarantee a usable Vulkan/D3D12/Metal adapter.
 pub fn webgpu_compiled() -> bool {
     ep::WebGPU::is_available().unwrap_or(false)
 }
 
-/// Información del runtime para diagnóstico (`hasami doctor`).
+/// Runtime information for diagnostics (`hasami doctor`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeInfo {
-    /// Cadena de build de ONNX Runtime (versión, commit, flags).
+    /// ONNX Runtime build string (version, commit, flags).
     pub ort_build_info: String,
-    /// Versión de la API de ONNX Runtime con la que se compiló `ort` (`1.<n>`).
+    /// ONNX Runtime API version `ort` was compiled against (`1.<n>`).
     pub ort_api_version: u32,
     pub webgpu_compiled: bool,
     pub os: &'static str,
     pub arch: &'static str,
-    /// API gráfica que usa Dawn en este sistema.
+    /// Graphics API Dawn uses on this system.
     pub graphics_api: &'static str,
 }
 
@@ -104,7 +104,7 @@ const fn graphics_api() -> &'static str {
     }
 }
 
-/// Sugerencia accionable cuando WebGPU no se pudo registrar.
+/// Actionable hint when WebGPU could not be registered.
 fn gpu_hint() -> &'static str {
     if cfg!(target_os = "windows") {
         "Update the GPU driver (Direct3D 12) or use --device cpu"
@@ -119,7 +119,7 @@ fn gpu_hint() -> &'static str {
 
 static ENVIRONMENT: Mutex<Option<Environment>> = Mutex::new(None);
 
-/// ONNX Runtime solo admite un `Environment` por proceso; se comparte entre sesiones.
+/// ONNX Runtime only supports one `Environment` per process; it is shared between sessions.
 fn shared_environment() -> Result<Environment> {
     let mut slot = ENVIRONMENT
         .lock()
@@ -135,7 +135,7 @@ fn shared_environment() -> Result<Environment> {
     Ok(env)
 }
 
-/// Origen del grafo ONNX.
+/// Origin of the ONNX graph.
 #[derive(Clone, Copy)]
 enum ModelSource<'a> {
     File(&'a Path),
@@ -145,8 +145,8 @@ enum ModelSource<'a> {
 fn build_session(env: &Environment, source: ModelSource<'_>, backend: Backend) -> Result<Session> {
     let mut builder = Session::builder(env)?;
     let provider = match backend {
-        // `error_on_failure`: si el EP no se puede registrar (sin Vulkan, sin adaptador...)
-        // ONNX Runtime devuelve error en lugar de degradar sin avisar.
+        // `error_on_failure`: if the EP cannot be registered (no Vulkan, no adapter...)
+        // ONNX Runtime returns an error instead of silently degrading.
         Backend::WebGpu => ep::WebGPU::default().build().error_on_failure(),
         Backend::Cpu => ep::CPU::default().build(),
     };
@@ -159,7 +159,7 @@ fn build_session(env: &Environment, source: ModelSource<'_>, backend: Backend) -
     })
 }
 
-/// Crea una sesión y devuelve también el backend que quedó activo.
+/// Creates a session and also returns the backend that ended up active.
 pub fn create_session_with_backend(
     model_path: &Path,
     device: Device,
@@ -200,16 +200,16 @@ pub fn create_session_with_backend(
     Ok((session, backend))
 }
 
-/// Crea una sesión ONNX para `model_path` según el [`Device`] solicitado.
+/// Creates an ONNX session for `model_path` according to the requested [`Device`].
 ///
-/// Registra en el log (`info`) qué proveedor de ejecución quedó activo; usa
-/// [`create_session_with_backend`] si necesitas conocerlo programáticamente.
+/// Logs (`info`) which execution provider ended up active; use
+/// [`create_session_with_backend`] if you need to know it programmatically.
 pub fn create_session(model_path: &Path, device: Device) -> Result<Session> {
     create_session_with_backend(model_path, device).map(|(session, _)| session)
 }
 
-/// Comprueba que `backend` se registra correctamente usando un modelo mínimo en memoria
-/// (no requiere pesos descargados). Devuelve lo que tardó crear la sesión.
+/// Checks that `backend` registers correctly using a minimal in-memory model
+/// (no downloaded weights required). Returns how long creating the session took.
 pub fn probe_backend(backend: Backend) -> Result<Duration> {
     let env = shared_environment()?;
     let model = probe::mean_over_channels(8, 8, Dtype::Fp32, Dtype::Fp32);
@@ -242,7 +242,7 @@ mod tests {
 
     #[test]
     fn webgpu_is_compiled_in() {
-        // El feature `webgpu` de `ort` debe estar activo en esta build.
+        // The `ort` `webgpu` feature must be enabled in this build.
         assert!(webgpu_compiled());
         assert!(runtime_info().webgpu_compiled);
     }
@@ -257,7 +257,7 @@ mod tests {
 
     #[test]
     fn cpu_probe_always_registers() {
-        // Sonda sin pesos reales: la sesión mínima se crea en CPU.
+        // Probe without real weights: the minimal session is created on the CPU.
         probe_backend(Backend::Cpu).expect("el CPU EP siempre se registra");
     }
 

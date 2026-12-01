@@ -186,7 +186,7 @@ Ten en cuenta:
 - **Solo se usa BEN2 Base, y solo la versión open source MIT.** Prama LLC ofrece además un modelo BEN2 mayor y comercial (BEN2 completo, mediante su API y su demo web); es un producto distinto y propietario y **no** está incluido ni soportado por Hasami.
 - **Los pesos de los modelos no forman parte de este repositorio.** Se descargan bajo demanda, desde sus servidores originales, a tu propia caché (ver [Comportamiento de las descargas](#comportamiento-de-las-descargas)). Hasami no los redistribuye.
 - **Cada modelo conserva su propia licencia.** La licencia MIT del código de Hasami no se aplica a los pesos. Si redistribuyes un modelo, o construyes algo sobre él, debes cumplir la licencia de ese modelo (para CC-BY-4.0: dar crédito al autor, enlazar la licencia e indicar los cambios).
-- **Planificado para la Fase 2:** el modelo de upscaling `span-4x-nomos` (4xNomosUni_span_multijpg de Helaman, CC-BY-4.0). No está en `models.json` porque aún no tiene archivo ONNX ni URL de descarga estable; consulta [ROADMAP.md](ROADMAP.md). Su atribución ya consta en [NOTICE](NOTICE).
+- **Planificado para la Fase 2:** el modelo de upscaling `span-4x-nomos` (4xNomosUni_span_multijpg de Philip Hofmann, CC-BY-4.0). No está en `models.json` porque aún no tiene archivo ONNX ni URL de descarga estable; consulta [ROADMAP.md](ROADMAP.md). Su atribución ya consta en [NOTICE](NOTICE).
 - Comprueba siempre la licencia vigente de un modelo antes de redistribuirlo o redistribuir sus resultados.
 
 ### Comportamiento de las descargas
@@ -301,6 +301,6 @@ Los modelos conservan sus licencias originales y están acreditados en [NOTICE](
 
 - BEN2 Base de Prama LLC (MIT).
 - BiRefNet Lite de ZhengPeng7 (MIT), exportación ONNX de onnx-community.
-- 4xNomosUni_span_multijpg de Helaman (CC-BY-4.0), planificado para la Fase 2 y aún sin uso.
+- 4xNomosUni_span_multijpg de Philip Hofmann (CC-BY-4.0), planificado para la Fase 2 y aún sin uso.
 
 Hasami se apoya en librerías open source como ONNX Runtime y Dawn, libwebp, el crate `image` de Rust y `moxcms`; consulta `Cargo.lock` para la lista completa.

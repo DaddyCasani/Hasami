@@ -1,18 +1,18 @@
-//! Descarga robusta de archivos de modelo.
+//! Robust download of model files.
 //!
-//! Garantías:
+//! Guarantees:
 //!
-//! - **Nunca hay un modelo a medias**: los bytes se escriben en `<archivo>.part`, se verifica
-//!   el SHA-256 del archivo completo y solo entonces se hace `rename` atómico al nombre final.
-//!   Un `.part` no es un modelo instalado (nadie lo busca como tal).
-//! - **Reanudación**: si queda un `.part` de un intento anterior y el servidor admite `Range`,
-//!   se continúa desde el último byte. Solo se reanuda cuando hay un SHA-256 real contra el
-//!   que validar el resultado; con placeholder se empieza de cero.
-//! - **Timeouts y reintentos**: timeouts de conexión y de lectura, y hasta
-//!   [`DownloadPolicy::max_attempts`] intentos con espera exponencial ante errores de red,
-//!   `408`, `429` y `5xx`. Los demás errores HTTP (`404`...) no se reintentan.
-//! - **Integridad**: un SHA-256 real que no coincide borra el `.part` y devuelve error (nunca
-//!   se instala). Con placeholder se devuelve el hash calculado para poder fijarlo.
+//! - **There is never a half-written model**: the bytes are written to `<file>.part`, the
+//!   SHA-256 of the complete file is verified and only then is it atomically renamed to the final name.
+//!   A `.part` is not an installed model (nobody looks for it as such).
+//! - **Resuming**: if a `.part` from a previous attempt is left and the server supports `Range`,
+//!   the download continues from the last byte. It only resumes when there is a real SHA-256 to
+//!   validate the result against; with a placeholder it starts from zero.
+//! - **Timeouts and retries**: connect and read timeouts, and up to
+//!   [`DownloadPolicy::max_attempts`] attempts with exponential backoff on network errors,
+//!   `408`, `429` and `5xx`. Other HTTP errors (`404`...) are not retried.
+//! - **Integrity**: a real SHA-256 that does not match deletes the `.part` and returns an error (it
+//!   is never installed). With a placeholder the computed hash is returned so it can be pinned.
 
 use std::{
     ffi::OsString,
@@ -28,18 +28,18 @@ use crate::{
     models::{DownloadProgress, ModelEntry, sha256_file},
 };
 
-/// Sufijo de los archivos de descarga en curso.
+/// Suffix of in-progress download files.
 pub const PART_SUFFIX: &str = ".part";
 
-/// Timeouts y política de reintentos.
+/// Timeouts and retry policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadPolicy {
-    /// Intentos totales (el primero incluido).
+    /// Total attempts (the first one included).
     pub max_attempts: u32,
-    /// Espera antes del primer reintento; se duplica en cada uno (1 s, 2 s...).
+    /// Wait before the first retry; it doubles on each one (1 s, 2 s...).
     pub base_delay: Duration,
     pub connect_timeout: Duration,
-    /// Tiempo máximo sin recibir datos.
+    /// Maximum time without receiving data.
     pub read_timeout: Duration,
 }
 
@@ -55,7 +55,7 @@ impl Default for DownloadPolicy {
 }
 
 impl DownloadPolicy {
-    /// Cliente HTTP con los timeouts de esta política.
+    /// HTTP client with the timeouts of this policy.
     pub fn client(&self) -> reqwest::Client {
         reqwest::Client::builder()
             .user_agent(concat!("hasami/", env!("CARGO_PKG_VERSION")))
@@ -66,16 +66,16 @@ impl DownloadPolicy {
     }
 }
 
-/// Ruta del archivo temporal de `dest` (`modelo.onnx` -> `modelo.onnx.part`).
+/// Path of the temporary file of `dest` (`model.onnx` -> `model.onnx.part`).
 pub fn part_path(dest: &Path) -> PathBuf {
     let mut name: OsString = dest.as_os_str().to_owned();
     name.push(PART_SUFFIX);
     PathBuf::from(name)
 }
 
-/// Bytes ya descargados que se pueden reutilizar.
+/// Already downloaded bytes that can be reused.
 ///
-/// 0 si no hay `.part`, o si es más grande que el tamaño esperado (no puede ser un prefijo).
+/// 0 if there is no `.part`, or if it is larger than the expected size (it cannot be a prefix).
 pub fn resume_offset(part: &Path, expected_size: Option<u64>) -> u64 {
     let Ok(meta) = std::fs::metadata(part) else {
         return 0;
@@ -86,12 +86,12 @@ pub fn resume_offset(part: &Path, expected_size: Option<u64>) -> u64 {
     meta.len()
 }
 
-/// Espera antes del reintento número `retry` (1 = primer reintento): `base * 2^(retry-1)`.
+/// Wait before retry number `retry` (1 = first retry): `base * 2^(retry-1)`.
 pub fn backoff_delay(base: Duration, retry: u32) -> Duration {
     base.saturating_mul(1u32 << retry.saturating_sub(1).min(16))
 }
 
-/// Primer byte de un `Content-Range: bytes 100-199/200`.
+/// First byte of a `Content-Range: bytes 100-199/200`.
 fn content_range_start(value: &str) -> Option<u64> {
     value
         .trim()
@@ -103,11 +103,11 @@ fn content_range_start(value: &str) -> Option<u64> {
         .ok()
 }
 
-/// Verifica el `.part` completo y lo promueve al nombre final con un `rename` atómico.
+/// Verifies the complete `.part` and promotes it to the final name with an atomic `rename`.
 ///
-/// - SHA-256 real que no coincide: borra el `.part`, no toca `dest` y devuelve
+/// - Real SHA-256 that does not match: deletes the `.part`, leaves `dest` alone and returns
 ///   [`HasamiError::ChecksumMismatch`].
-/// - `expected = None` (placeholder): promueve igualmente y devuelve el hash calculado.
+/// - `expected = None` (placeholder): promotes it anyway and returns the computed hash.
 pub async fn finalize(
     id: &str,
     part: &Path,
@@ -131,7 +131,7 @@ pub async fn finalize(
     Ok(actual)
 }
 
-/// Resultado de un intento: reintentable (red caída, 5xx...) o definitivo.
+/// Result of an attempt: retryable (network down, 5xx...) or final.
 enum Failure {
     Retry(HasamiError),
     Fatal(HasamiError),
@@ -143,7 +143,7 @@ fn is_retryable_status(status: StatusCode) -> bool {
         || status == StatusCode::REQUEST_TIMEOUT
 }
 
-/// Notificador de progreso con el estrangulado habitual (~256 KiB).
+/// Progress notifier with the usual throttling (~256 KiB).
 struct Progress<'a> {
     id: &'a str,
     total: Option<u64>,
@@ -174,7 +174,7 @@ impl Progress<'_> {
     }
 }
 
-/// Un intento de descarga hacia `part` (reanudando si procede).
+/// One download attempt into `part` (resuming if applicable).
 async fn attempt(
     client: &reqwest::Client,
     entry: &ModelEntry,
@@ -186,14 +186,14 @@ async fn attempt(
         source,
     };
 
-    // Sin hash real no se puede validar un archivo reanudado: se empieza de cero.
+    // Without a real hash a resumed file cannot be validated: start from zero.
     let mut offset = if entry.has_verified_sha256() {
         resume_offset(part, entry.size_bytes)
     } else {
         0
     };
     if offset > 0 && Some(offset) == entry.size_bytes {
-        // Ya está completo (el proceso murió justo antes del rename): solo falta verificar.
+        // It is already complete (the process died right before the rename): it only needs verifying.
         return Ok(());
     }
 
@@ -213,7 +213,7 @@ async fn attempt(
 
         let status = response.status();
         if status == StatusCode::RANGE_NOT_SATISFIABLE && offset > 0 {
-            // El `.part` no encaja con el archivo remoto: se descarta y se empieza de cero.
+            // The `.part` does not fit the remote file: it is discarded and the download starts from zero.
             tracing::warn!(model = %entry.id, "the server rejected the range; restarting");
             let _ = tokio::fs::remove_file(part).await;
             offset = 0;
@@ -230,8 +230,8 @@ async fn attempt(
         break response;
     };
 
-    // 206 con el rango pedido: se añade al `.part`. 200: el servidor ignoró `Range` y envía el
-    // archivo entero, así que se sobrescribe.
+    // 206 with the requested range: it is appended to the `.part`. 200: the server ignored `Range` and sends the
+    // whole file, so it is overwritten.
     let resuming = offset > 0
         && response.status() == StatusCode::PARTIAL_CONTENT
         && response
@@ -266,7 +266,7 @@ async fn attempt(
 
     let mut response = response;
     let mut downloaded = start;
-    // Los errores de lectura conservan el `.part` para que el reintento pueda reanudar.
+    // Read errors keep the `.part` so the retry can resume.
     while let Some(chunk) = response
         .chunk()
         .await
@@ -281,7 +281,7 @@ async fn attempt(
     file.flush()
         .await
         .map_err(|e| Failure::Fatal(HasamiError::io(part, e)))?;
-    // El contenido debe estar en disco antes del rename.
+    // The content must be on disk before the rename.
     file.sync_all()
         .await
         .map_err(|e| Failure::Fatal(HasamiError::io(part, e)))?;
@@ -299,9 +299,9 @@ async fn attempt(
     Ok(())
 }
 
-/// Descarga `entry` a `dest` (vía `dest.part`) con reintentos, reanudación y verificación.
+/// Downloads `entry` to `dest` (via `dest.part`) with retries, resuming and verification.
 ///
-/// Devuelve `(sha256 calculado, bytes)`.
+/// Returns `(computed sha256, bytes)`.
 pub(crate) async fn download_file(
     client: &reqwest::Client,
     entry: &ModelEntry,
@@ -360,7 +360,7 @@ mod tests {
     use super::*;
     use crate::models::{ModelCatalog, PLACEHOLDER_SHA256, sha256_bytes};
 
-    // --- Lógica de .part / rename / hash con archivos locales (sin red) ---------------------
+    // --- .part / rename / hash logic with local files (no network) ------------------------
 
     #[test]
     fn part_path_appends_the_suffix_to_the_full_name() {
@@ -487,14 +487,14 @@ mod tests {
         assert!(matches!(err, HasamiError::Io { .. }), "{err}");
     }
 
-    // --- Descarga contra un servidor HTTP local ----------------------------------------------
+    // --- Download against a local HTTP server ------------------------------------------
 
-    /// Respuesta que el servidor de pruebas devuelve a una petición.
+    /// Response the test server returns to a request.
     struct Reply {
         status: u16,
         body: Vec<u8>,
         content_range: Option<String>,
-        /// `Content-Length` declarado si difiere del cuerpo (simula una conexión cortada).
+        /// Declared `Content-Length` if it differs from the body (simulates a cut connection).
         declared_len: Option<usize>,
     }
 
@@ -508,7 +508,7 @@ mod tests {
             }
         }
 
-        /// 200 con todo el cuerpo, o 206 desde `range` si lo pidieron.
+        /// 200 with the whole body, or 206 from `range` if they asked for it.
         fn serve(body: &[u8], range: Option<u64>) -> Self {
             match range {
                 Some(from) => {
@@ -533,7 +533,7 @@ mod tests {
             }
         }
 
-        /// Anuncia el cuerpo completo pero cierra la conexión tras `sent` bytes.
+        /// Announces the whole body but closes the connection after `sent` bytes.
         fn cut_after(body: &[u8], sent: usize) -> Self {
             Self {
                 status: 200,
@@ -546,7 +546,7 @@ mod tests {
 
     struct TestServer {
         url: String,
-        /// Valor de `Range` (byte inicial) de cada petición recibida, en orden.
+        /// `Range` value (start byte) of each received request, in order.
         requests: Arc<Mutex<Vec<Option<u64>>>>,
     }
 
@@ -559,7 +559,7 @@ mod tests {
         }
     }
 
-    /// `script(n, range)` decide la respuesta a la petición número `n` (desde 0).
+    /// `script(n, range)` decides the response to request number `n` (from 0).
     async fn spawn_server(
         script: impl Fn(usize, Option<u64>) -> Reply + Send + Sync + 'static,
     ) -> TestServer {
@@ -689,7 +689,7 @@ mod tests {
     async fn restarts_when_the_server_ignores_range() {
         let data = body(200_000);
         let served = data.clone();
-        // Siempre responde 200 con el archivo completo, aunque pidan un rango.
+        // Always answers 200 with the whole file, even if a range is requested.
         let server = spawn_server(move |_, _| Reply::serve(&served, None)).await;
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("m.onnx");

@@ -16,7 +16,7 @@ What is done, what is planned, and what is deliberately not in the catalog yet. 
 ### Phase 2: upscaling
 
 - Upscaling with RGB and alpha processed separately.
-- **Model: `span-4x-nomos`** (4xNomosUni_span_multijpg by Helaman, CC-BY-4.0, from [OpenModelDB](https://openmodeldb.info/models/4x-NomosUni-span-multijpg)).
+- **Model: `span-4x-nomos`** (4xNomosUni_span_multijpg by Philip Hofmann, CC-BY-4.0, from [Hugging Face](https://huggingface.co/Phips/4xNomosUni_span_multijpg); also listed on [OpenModelDB](https://openmodeldb.info/models/4x-NomosUni-span-multijpg) under the alias Helaman).
   It was removed from `models.json` in Phase 1.6 because it has no ONNX file and no stable download URL, so it could not be downloaded or verified. It comes back to the catalog when all of these are true:
   1. There is an ONNX export of the model (or a reproducible conversion from the original weights).
   2. It is hosted at a stable, pinned URL (an immutable revision or release asset).

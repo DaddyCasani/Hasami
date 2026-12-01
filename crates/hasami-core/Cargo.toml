@@ -1,6 +1,6 @@
 [package]
 name = "hasami-core"
-description = "Motor puro de Hasami: quitafondos, upscaling, vectorización y exportación (sin CLI ni UI)."
+description = "Hasami engine: background removal, upscaling, vectorization and export (no CLI or UI)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

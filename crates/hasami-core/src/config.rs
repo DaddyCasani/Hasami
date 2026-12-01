@@ -1,19 +1,19 @@
-//! Configuración: rutas de caché por plataforma y selección de dispositivo.
+//! Configuration: per-platform cache paths and device selection.
 //!
-//! Rutas de modelos por defecto (vía `directories`, sin `qualifier` ni `organization`):
+//! Default model paths (via `directories`, without `qualifier` or `organization`):
 //!
 //! | SO      | Ruta                                                  |
 //! |---------|-------------------------------------------------------|
-//! | Linux   | `~/.local/share/hasami/models` (respeta `XDG_DATA_HOME`) |
+//! | Linux   | `~/.local/share/hasami/models` (honors `XDG_DATA_HOME`) |
 //! | macOS   | `~/Library/Application Support/hasami/models`         |
 //! | Windows | `%APPDATA%\hasami\data\models`                        |
 //!
-//! La variable de entorno `HASAMI_HOME` sobrescribe el directorio base de datos y de
-//! configuración (útil para tests y entornos portables).
+//! The `HASAMI_HOME` environment variable overrides the base data and
+//! configuration directory (useful for tests and portable setups).
 //!
-//! Directorio de configuración (override opcional de `models.json`):
-//! `~/.config/hasami/models.json` en Linux, `~/Library/Application Support/hasami/` en macOS y
-//! `%APPDATA%\hasami\config\` en Windows.
+//! Configuration directory (optional `models.json` override):
+//! `~/.config/hasami/models.json` on Linux, `~/Library/Application Support/hasami/` on macOS and
+//! `%APPDATA%\hasami\config\` on Windows.
 
 use std::{fmt, path::PathBuf, str::FromStr};
 
@@ -22,21 +22,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{HasamiError, Result};
 
-/// Variable de entorno para sobrescribir el directorio base de datos de Hasami.
+/// Environment variable to override Hasami's base data directory.
 pub const ENV_HOME: &str = "HASAMI_HOME";
-/// Variable de entorno para sobrescribir el dispositivo (`auto`, `gpu`, `cpu`).
+/// Environment variable to override the device (`auto`, `gpu`, `cpu`).
 pub const ENV_DEVICE: &str = "HASAMI_DEVICE";
 
-/// Dispositivo de cómputo solicitado por el usuario.
+/// Compute device requested by the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Device {
-    /// WebGPU si está disponible; si no, CPU (fallback silencioso).
+    /// WebGPU if available; otherwise CPU (silent fallback).
     #[default]
     Auto,
-    /// Prefiere WebGPU y avisa (log `warn`) si tiene que caer a CPU.
+    /// Prefers WebGPU and warns (`warn` log) if it has to fall back to the CPU.
     Gpu,
-    /// Solo CPU.
+    /// CPU only.
     Cpu,
 }
 
@@ -71,21 +71,21 @@ impl FromStr for Device {
     }
 }
 
-/// Configuración resuelta del motor.
+/// Resolved engine configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
-    /// Directorio base de datos (`.../hasami`).
+    /// Base data directory (`.../hasami`).
     pub data_dir: PathBuf,
-    /// Directorio de configuración del usuario (puede contener un `models.json` propio).
+    /// User configuration directory (may contain its own `models.json`).
     pub config_dir: PathBuf,
-    /// Directorio donde viven los pesos `.onnx` descargados.
+    /// Directory where the downloaded `.onnx` weights live.
     pub models_dir: PathBuf,
-    /// Dispositivo solicitado.
+    /// Requested device.
     pub device: Device,
 }
 
 impl Config {
-    /// Construye una configuración con rutas por defecto del SO (o `HASAMI_HOME`).
+    /// Builds a configuration with the OS default paths (or `HASAMI_HOME`).
     pub fn discover() -> Result<Self> {
         if let Some(home) = home_override() {
             return Ok(Self::with_data_dir(home));
@@ -96,8 +96,8 @@ impl Config {
         Ok(config)
     }
 
-    /// Construye una configuración a partir de un directorio base explícito
-    /// (datos y configuración comparten directorio).
+    /// Builds a configuration from an explicit base directory
+    /// (data and configuration share the directory).
     pub fn with_data_dir(data_dir: impl Into<PathBuf>) -> Self {
         let data_dir = data_dir.into();
         let models_dir = data_dir.join("models");
@@ -109,19 +109,19 @@ impl Config {
         }
     }
 
-    /// Cambia el dispositivo solicitado.
+    /// Changes the requested device.
     #[must_use]
     pub fn with_device(mut self, device: Device) -> Self {
         self.device = device;
         self
     }
 
-    /// Ruta donde el usuario puede colocar su propio `models.json` (override del embebido).
+    /// Path where the user can place their own `models.json` (override of the embedded one).
     pub fn catalog_override_path(&self) -> PathBuf {
         self.config_dir.join("models.json")
     }
 
-    /// Ruta absoluta esperada para el archivo de un modelo.
+    /// Expected absolute path of a model's file.
     pub fn model_path(&self, filename: &str) -> PathBuf {
         self.models_dir.join(filename)
     }
@@ -133,7 +133,7 @@ fn home_override() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Directorio base de datos: `HASAMI_HOME` o el estándar del SO.
+/// Base data directory: `HASAMI_HOME` or the OS standard.
 pub fn default_data_dir() -> Result<PathBuf> {
     if let Some(custom) = home_override() {
         return Ok(custom);

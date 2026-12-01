@@ -1,12 +1,12 @@
-//! Modelo ONNX mínimo generado en memoria.
+//! Minimal ONNX model generated in memory.
 //!
-//! Sirve para dos cosas sin necesidad de descargar pesos reales:
+//! It serves two purposes without downloading real weights:
 //!
-//! - `hasami doctor`: comprobar que WebGPU/CPU se registran correctamente.
-//! - Tests de la tubería completa (entrada `[1,3,S,S]` -> máscara `[1,1,S,S]`).
+//! - `hasami doctor`: check that WebGPU/CPU register correctly.
+//! - Tests of the whole pipeline (input `[1,3,S,S]` -> mask `[1,1,S,S]`).
 //!
-//! El grafo es `y = ReduceMean(x, axes=[1], keepdims=1)` (brillo medio por píxel), con `Cast`
-//! opcionales a FLOAT16 en la entrada y/o la salida (el ONNX oficial de BEN2 devuelve FLOAT16).
+//! The graph is `y = ReduceMean(x, axes=[1], keepdims=1)` (mean brightness per pixel), with optional `Cast`
+//! to FLOAT16 on the input and/or the output (the official BEN2 ONNX returns FLOAT16).
 
 use crate::models::Dtype;
 
@@ -76,10 +76,10 @@ const fn elem_type(dtype: Dtype) -> i64 {
     }
 }
 
-/// Modelo `y = ReduceMean(x, axes=[1], keepdims=1)`: `[1,3,H,W] -> [1,1,H,W]`.
+/// Model `y = ReduceMean(x, axes=[1], keepdims=1)`: `[1,3,H,W] -> [1,1,H,W]`.
 ///
-/// `input`/`output` fijan el tipo de los tensores del grafo; el cálculo siempre es en f32 y se
-/// añaden `Cast` en los bordes cuando hace falta (BEN2 oficial: entrada fp32, salida fp16).
+/// `input`/`output` fix the type of the graph tensors; the computation is always f32 and
+/// `Cast`s are added at the edges when needed (official BEN2: fp32 input, fp16 output).
 pub fn mean_over_channels(height: i64, width: i64, input: Dtype, output: Dtype) -> Vec<u8> {
     let mut axes = Vec::new();
     string(1, "axes", &mut axes);
@@ -100,7 +100,7 @@ pub fn mean_over_channels(height: i64, width: i64, input: Dtype, output: Dtype) 
     bytes(5, &axes, &mut node);
     bytes(5, &keepdims, &mut node);
 
-    // Los nodos del grafo deben ir en orden topológico.
+    // The graph nodes must be in topological order.
     let mut graph = Vec::new();
     if input == Dtype::Fp16 {
         bytes(1, &cast_node("x", "xf", "cast_in", 1), &mut graph);
@@ -133,7 +133,7 @@ pub fn mean_over_channels(height: i64, width: i64, input: Dtype, output: Dtype) 
     model
 }
 
-/// Utilidades compartidas por los tests de la crate.
+/// Utilities shared by the crate's tests.
 #[cfg(test)]
 pub(crate) mod testing {
     use std::path::PathBuf;
@@ -141,8 +141,8 @@ pub(crate) mod testing {
     use super::*;
     use crate::models::{ModelDtypes, OutputKind, SegmentationSpec};
 
-    /// Contrato coherente con [`mean_over_channels`]: entrada `[h, w]`, sin normalización,
-    /// salida ya en probabilidad.
+    /// Contract consistent with [`mean_over_channels`]: `[h, w]` input, no normalization,
+    /// output already a probability.
     pub fn spec(height: u32, width: u32, input: Dtype, output: Dtype) -> SegmentationSpec {
         SegmentationSpec {
             input_size: [height, width],
@@ -154,7 +154,7 @@ pub(crate) mod testing {
         }
     }
 
-    /// Escribe el modelo sintético que corresponde a `spec` y devuelve su ruta.
+    /// Writes the synthetic model that corresponds to `spec` and returns its path.
     pub fn write_model(dir: &std::path::Path, spec: &SegmentationSpec) -> PathBuf {
         let path = dir.join("probe.onnx");
         let [h, w] = spec.input_size.map(i64::from);

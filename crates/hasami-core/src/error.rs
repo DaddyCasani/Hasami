@@ -1,16 +1,16 @@
-//! Errores tipados del motor.
+//! Typed engine errors.
 
 use std::path::PathBuf;
 
 use thiserror::Error;
 
-/// Alias de resultado del crate.
+/// Result alias of the crate.
 pub type Result<T, E = HasamiError> = std::result::Result<T, E>;
 
-/// Error unificado de `hasami-core`.
+/// Unified error of `hasami-core`.
 #[derive(Debug, Error)]
 pub enum HasamiError {
-    /// La funcionalidad existe como contrato pero aún no está implementada.
+    /// The functionality exists as a contract but is not implemented yet.
     #[error("`{feature}` is not implemented yet (planned for {phase})")]
     NotImplemented {
         feature: &'static str,
@@ -30,7 +30,7 @@ pub enum HasamiError {
     #[error("invalid device `{0}` (expected: auto, gpu or cpu)")]
     InvalidDevice(String),
 
-    // --- Catálogo de modelos -------------------------------------------------
+    // --- Model catalog -------------------------------------------------
     #[error("invalid `models.json`: {0}")]
     InvalidCatalog(String),
 
@@ -71,7 +71,7 @@ pub enum HasamiError {
         source: reqwest::Error,
     },
 
-    // --- Runtime / imágenes ---------------------------------------------------
+    // --- Runtime / images ---------------------------------------------------
     #[error("ONNX Runtime error: {0}")]
     Runtime(String),
 
@@ -107,7 +107,7 @@ pub enum HasamiError {
 }
 
 impl HasamiError {
-    /// Atajo para construir [`HasamiError::Io`].
+    /// Shortcut to build [`HasamiError::Io`].
     pub fn io(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
         Self::Io {
             path: path.into(),
@@ -115,7 +115,7 @@ impl HasamiError {
         }
     }
 
-    /// Atajo para construir [`HasamiError::NotImplemented`].
+    /// Shortcut to build [`HasamiError::NotImplemented`].
     pub const fn not_implemented(feature: &'static str, phase: &'static str) -> Self {
         Self::NotImplemented { feature, phase }
     }

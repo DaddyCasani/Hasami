@@ -18,11 +18,11 @@ authors = ["<NOMBRE_TITULAR>"]
 repository = "<REPO_URL>"
 
 [workspace.dependencies]
-# Crates internos
+# Internal crates
 hasami-core = { path = "crates/hasami-core", version = "0.1.0" }
 hasami-mcp = { path = "crates/hasami-mcp", version = "0.1.0" }
 
-# Async / utilidades
+# Async / utilities
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -31,12 +31,12 @@ anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# CLI y rutas del SO
+# CLI and OS paths
 clap = { version = "4", features = ["derive", "env"] }
 directories = "6"
 
 # Inferencia local (ONNX Runtime). `webgpu` => Dawn: Vulkan (Linux), D3D12 (Windows), Metal (macOS).
-# `tls-rustls` evita depender de OpenSSL del sistema al descargar los binarios de ONNX Runtime.
+# `tls-rustls` avoids depending on the system OpenSSL when downloading the ONNX Runtime binaries.
 ort = { version = "=2.0.0-rc.15", default-features = false, features = [
     "std",
     "ndarray",
@@ -48,21 +48,21 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = [
     "webgpu",
     "half",
 ] }
-# Salida FP16 de algunos modelos (p. ej. BEN2).
+# FP16 output of some models (e.g. BEN2).
 half = "2"
 
-# Imágenes, red y hashing
+# Images, network and hashing
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 moxcms = "0.8"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 sha2 = "0.11"
-# WebP con pérdida y calidad (libwebp); el codificador de `image` solo soporta lossless.
+# Lossy WebP with quality (libwebp); the `image` encoder only supports lossless.
 webp = { version = "0.3", default-features = false }
 
-# Servidor MCP (SDK oficial de Rust)
+# MCP server (official Rust SDK)
 rmcp = { version = "3", features = ["server", "macros", "transport-io"] }
 
-# Solo tests
+# Tests only
 tempfile = "3"
 
 [workspace.lints.rust]

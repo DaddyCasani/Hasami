@@ -186,7 +186,7 @@ Please note:
 - **Only BEN2 Base is used, and only the open source MIT release.** Prama LLC also offers a larger commercial BEN2 model (BEN2 full, through their API and web demo); it is a different, proprietary product and is **not** included in or supported by Hasami.
 - **Model weights are not part of this repository.** They are downloaded on demand, from the original hosts, to your own cache (see [Download behavior](#download-behavior)). Hasami does not redistribute them.
 - **Each model keeps its own license.** The MIT license of Hasami's source code does not apply to the weights. If you redistribute a model, or build something on it, you must follow that model's license (for CC-BY-4.0: give credit to the author, link the license and indicate changes).
-- **Planned for Phase 2:** the upscaling model `span-4x-nomos` (4xNomosUni_span_multijpg by Helaman, CC-BY-4.0). It is not in `models.json` because it has no ONNX file or stable download URL yet; see [ROADMAP.md](ROADMAP.md). Its attribution is already recorded in [NOTICE](NOTICE).
+- **Planned for Phase 2:** the upscaling model `span-4x-nomos` (4xNomosUni_span_multijpg by Philip Hofmann, CC-BY-4.0). It is not in `models.json` because it has no ONNX file or stable download URL yet; see [ROADMAP.md](ROADMAP.md). Its attribution is already recorded in [NOTICE](NOTICE).
 - Always check the current license of a model before redistributing it or its outputs.
 
 ### Download behavior
@@ -301,6 +301,6 @@ Models keep their original licenses and are credited in [NOTICE](NOTICE):
 
 - BEN2 Base by Prama LLC (MIT).
 - BiRefNet Lite by ZhengPeng7 (MIT), ONNX export by onnx-community.
-- 4xNomosUni_span_multijpg by Helaman (CC-BY-4.0), planned for Phase 2 and not in use yet.
+- 4xNomosUni_span_multijpg by Philip Hofmann (CC-BY-4.0), planned for Phase 2 and not in use yet.
 
 Hasami is built on open source libraries such as ONNX Runtime and Dawn, libwebp, the Rust `image` crate and `moxcms`; see `Cargo.lock` for the full list.

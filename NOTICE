@@ -49,10 +49,14 @@ BiRefNet Lite  (model id: birefnet-lite)
                  Hasami does not download it and does not use it today. This
                  credit is kept here so the attribution is in place the day the
                  model is added.
-  Author:        Helaman (as credited on OpenModelDB)
+  Author:        Philip Hofmann (Hugging Face: Phips, GitHub: Phhofm). OpenModelDB
+                 lists the same work under the alias "Helaman".
   License:       Creative Commons Attribution 4.0 International (CC-BY-4.0)
                  https://creativecommons.org/licenses/by/4.0/
-  Source:        https://openmodeldb.info/models/4x-NomosUni-span-multijpg
+  Source:        https://huggingface.co/Phips/4xNomosUni_span_multijpg (model card:
+                 "Author: Philip Hofmann, License: CC BY 4.0")
+                 https://github.com/Phhofm/models/releases/tag/4xNomosUni_span_multijpg
+                 https://openmodeldb.info/models/4x-NomosUni-span-multijpg
   Architecture:  SPAN, 4x, trained on the nomos_uni dataset
   Intended use:  image upscaling
 

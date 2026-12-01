@@ -1,14 +1,14 @@
 //! # hasami-core
 //!
-//! Motor puro de **Hasami (鋏)**: sin dependencia de CLI ni de UI. Lo consumen
-//! `hasami-cli`, `hasami-mcp` y (Fase 4) la app de escritorio Tauri v2.
+//! Pure engine of **Hasami (鋏)**: no dependency on the CLI or any UI. It is consumed by
+//! `hasami-cli`, `hasami-mcp` and (Phase 4) the Tauri v2 desktop app.
 //!
-//! - [`config`]: rutas de caché por SO y selección de [`Device`](config::Device).
-//! - [`imageio`]: carga de imágenes con orientación EXIF.
-//! - [`models`]: catálogo `models.json` + descarga bajo demanda con SHA-256.
-//! - [`doctor`]: diagnóstico y benchmark de backends.
-//! - [`runtime`]: sesiones `ort` con WebGPU (Vulkan/D3D12/Metal) y fallback a CPU.
-//! - [`pipeline`]: contratos de `cut`, `upscale`, `vectorize` y `export`.
+//! - [`config`]: per-OS cache paths and [`Device`](config::Device) selection.
+//! - [`imageio`]: image loading with EXIF orientation.
+//! - [`models`]: `models.json` catalog + on-demand download with SHA-256.
+//! - [`doctor`]: backend diagnostics and benchmark.
+//! - [`runtime`]: `ort` sessions with WebGPU (Vulkan/D3D12/Metal) and CPU fallback.
+//! - [`pipeline`]: `cut`, `upscale`, `vectorize` and `export` contracts.
 
 pub mod config;
 pub mod doctor;
@@ -26,5 +26,5 @@ pub use error::{HasamiError, Result};
 pub use models::{FsModelManager, ModelCatalog, ModelEntry, ModelManager, ModelTask};
 pub use runtime::{Backend, create_session, create_session_with_backend};
 
-/// Versión del crate (útil para `--version` y User-Agent).
+/// Crate version (useful for `--version` and User-Agent).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

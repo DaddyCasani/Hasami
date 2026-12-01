@@ -1,4 +1,4 @@
-//! Exportación optimizada. Fase 1: PNG y WebP (con calidad). AVIF y SVG llegan en la Fase 3.
+//! Optimized export. PNG and WebP (with quality); AVIF and SVG arrive later.
 
 use std::path::{Path, PathBuf};
 
@@ -10,10 +10,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{HasamiError, Result};
 
-/// Máximo de píxeles por lado que admite el formato WebP.
+/// Maximum pixels per side supported by the WebP format.
 const WEBP_MAX_SIDE: u32 = 16_383;
 
-/// Formato de salida.
+/// Output format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ExportFormat {
@@ -42,7 +42,7 @@ impl ExportFormat {
         }
     }
 
-    /// Deduce el formato por extensión de archivo.
+    /// Deduces the format from the file extension.
     pub fn from_extension(ext: &str) -> Option<Self> {
         match ext.to_ascii_lowercase().as_str() {
             "png" => Some(Self::Png),
@@ -58,13 +58,13 @@ impl ExportFormat {
     }
 }
 
-/// Opciones de exportación.
+/// Export options.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExportOptions {
     pub format: ExportFormat,
-    /// Calidad 1-100 (por defecto 90). Solo afecta a WebP: con 100 se codifica **sin pérdida**.
-    /// PNG siempre es sin pérdida y la ignora.
+    /// Quality 1-100 (default 90). Only affects WebP: with 100 it is encoded **losslessly**.
+    /// PNG is always lossless and ignores it.
     pub quality: u8,
 }
 
@@ -89,7 +89,7 @@ impl ExportOptions {
     }
 }
 
-/// Informe de un archivo exportado.
+/// Report of an exported file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportReport {
     pub path: PathBuf,
@@ -97,10 +97,10 @@ pub struct ExportReport {
     pub bytes: u64,
 }
 
-/// Codifica una imagen RGBA a bytes en el formato indicado.
+/// Encodes an RGBA image to bytes in the given format.
 ///
-/// La salida se genera siempre desde el búfer de píxeles: no se copian metadatos de la imagen
-/// original (EXIF, GPS, XMP, perfil ICC...). Los colores se escriben tal cual, sin perfil.
+/// The output is always generated from the pixel buffer: no metadata from the original image
+/// is copied (EXIF, GPS, XMP, ICC profile...). Colors are written as is, without a profile.
 pub fn encode_image(img: &RgbaImage, opts: &ExportOptions) -> Result<Vec<u8>> {
     opts.validate()?;
     match opts.format {
@@ -136,9 +136,9 @@ pub fn encode_image(img: &RgbaImage, opts: &ExportOptions) -> Result<Vec<u8>> {
     }
 }
 
-/// Crea `path` solo si no existe (`create_new`, sin carreras) y escribe `bytes`.
+/// Creates `path` only if it does not exist (`create_new`, race-free) and writes `bytes`.
 ///
-/// Si la escritura falla a medias se borra el archivo parcial.
+/// If the write fails halfway the partial file is deleted.
 fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
 
@@ -161,10 +161,10 @@ fn ensure_parent_dir(out: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Codifica y escribe `img` en `out` (crea los directorios intermedios).
+/// Encodes and writes `img` to `out` (creates intermediate directories).
 ///
-/// **No sobrescribe**: si `out` ya existe devuelve [`HasamiError::OutputExists`]. Para elegir un
-/// nombre libre automáticamente usa [`export_image_unique`].
+/// **Does not overwrite**: if `out` already exists it returns [`HasamiError::OutputExists`]. To pick a
+/// free name automatically use [`export_image_unique`].
 pub fn export_image(img: &RgbaImage, opts: &ExportOptions, out: &Path) -> Result<ExportReport> {
     let bytes = encode_image(img, opts)?;
     ensure_parent_dir(out)?;
@@ -181,10 +181,10 @@ pub fn export_image(img: &RgbaImage, opts: &ExportOptions, out: &Path) -> Result
     }
 }
 
-/// Máximo de sufijos numéricos que se prueban en [`export_image_unique`].
+/// Maximum numeric suffixes tried in [`export_image_unique`].
 const MAX_UNIQUE_SUFFIX: u32 = 9_999;
 
-/// `foto_cut.png` + `n = 2` -> `foto_cut_2.png` (`n = 0` devuelve la ruta sin cambios).
+/// `photo_cut.png` + `n = 2` -> `photo_cut_2.png` (`n = 0` returns the path unchanged).
 pub fn numbered_path(path: &Path, n: u32) -> PathBuf {
     if n == 0 {
         return path.to_path_buf();
@@ -197,8 +197,8 @@ pub fn numbered_path(path: &Path, n: u32) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// Como [`export_image`], pero si `desired` existe prueba `_1`, `_2`... hasta hallar un nombre
-/// libre. Nunca sobrescribe; la ruta realmente escrita va en [`ExportReport::path`].
+/// Like [`export_image`], but if `desired` exists it tries `_1`, `_2`... until a free name
+/// is found. It never overwrites; the path actually written is in [`ExportReport::path`].
 pub fn export_image_unique(
     img: &RgbaImage,
     opts: &ExportOptions,
@@ -223,11 +223,11 @@ pub fn export_image_unique(
     Err(HasamiError::OutputExists(desired.to_path_buf()))
 }
 
-/// Resuelve la ruta de salida para `input` y garantiza que **nunca** sea el propio original.
+/// Resolves the output path for `input` and guarantees it is **never** the original file itself.
 ///
-/// - `out == None`: `<carpeta de input>/<nombre><suffix>.<ext>`.
-/// - `out` es un directorio existente o termina en `/`: `<out>/<nombre><suffix>.<ext>`.
-/// - En otro caso `out` es la ruta del archivo; si no tiene extensión se añade la del formato.
+/// - `out == None`: `<input folder>/<name><suffix>.<ext>`.
+/// - `out` is an existing directory or ends in `/`: `<out>/<name><suffix>.<ext>`.
+/// - Otherwise `out` is the file path; if it has no extension the format's is added.
 pub fn resolve_output_path(
     input: &Path,
     out: Option<&Path>,
@@ -262,13 +262,13 @@ pub fn resolve_output_path(
     Ok(resolved)
 }
 
-/// `true` si ambas rutas apuntan al mismo archivo (resuelve enlaces simbólicos y `..`).
+/// `true` if both paths point to the same file (resolves symlinks and `..`).
 fn same_file(a: &Path, b: &Path) -> bool {
     let canon = |p: &Path| -> Option<PathBuf> {
         if let Ok(c) = p.canonicalize() {
             return Some(c);
         }
-        // El destino puede no existir todavía: canonicaliza el directorio padre.
+        // The destination may not exist yet: canonicalizes the parent directory.
         let parent = p.parent().filter(|d| !d.as_os_str().is_empty());
         let parent = parent.map_or_else(|| PathBuf::from("."), Path::to_path_buf);
         Some(parent.canonicalize().ok()?.join(p.file_name()?))
@@ -285,7 +285,7 @@ mod tests {
     use image::Rgba;
 
     fn sample() -> RgbaImage {
-        // Degradado con transparencia: 16x16.
+        // Gradient with transparency: 16x16.
         RgbaImage::from_fn(16, 16, |x, y| {
             Rgba([(x * 16) as u8, (y * 16) as u8, 128, (x * 16) as u8])
         })
@@ -341,7 +341,7 @@ mod tests {
             .unwrap()
             .to_rgba8();
         assert_eq!(decoded.dimensions(), (16, 16));
-        // Sin pérdida: los píxeles visibles son idénticos (con alfa 0 el RGB puede perderse).
+        // Lossless: the visible pixels are identical (with alpha 0 the RGB may be lost).
         for (a, b) in img.pixels().zip(decoded.pixels()) {
             if a[3] > 0 {
                 assert_eq!(a, b);
@@ -349,8 +349,8 @@ mod tests {
         }
     }
 
-    /// 96x96 con ruido (para que la calidad se note en el tamaño) y un alfa con degradado:
-    /// opaco a la izquierda, transparente a la derecha y valores intermedios en medio.
+    /// 96x96 with noise (so quality shows in the size) and a gradient alpha:
+    /// opaque on the left, transparent on the right and intermediate values in the middle.
     fn noisy_with_alpha() -> RgbaImage {
         RgbaImage::from_fn(96, 96, |x, y| {
             let n = x
@@ -387,7 +387,7 @@ mod tests {
             q50.len(),
             q95.len()
         );
-        // Y la calidad por defecto (90) queda entre ambas.
+        // And the default quality (90) falls between both.
         let q90 = webp_at(&img, ExportOptions::default().quality);
         assert!(q50.len() < q90.len() && q90.len() < q95.len());
     }
@@ -408,7 +408,7 @@ mod tests {
             .unwrap()
             .to_rgba8();
             assert_eq!(decoded.dimensions(), (96, 96));
-            // libwebp comprime el alfa sin pérdida por defecto: coincide exactamente.
+            // libwebp compresses alpha losslessly by default: it matches exactly.
             for y in [0, 40, 95] {
                 for x in 0..96 {
                     assert_eq!(
@@ -428,7 +428,7 @@ mod tests {
             image::load_from_memory_with_format(&webp_at(&img, 50), image::ImageFormat::WebP)
                 .unwrap()
                 .to_rgba8();
-        // Dentro de la zona opaca el color cambia (compresión con pérdida)...
+        // Inside the opaque area the color changes (lossy compression)...
         let differs =
             (0..32).any(|x| decoded.get_pixel(x, 20).0[..3] != img.get_pixel(x, 20).0[..3]);
         assert!(differs, "q50 debería alterar el RGB");
@@ -476,21 +476,21 @@ mod tests {
         let dir = tmp.path().join("salida");
         std::fs::create_dir(&dir).unwrap();
 
-        // Directorio existente.
+        // Existing directory.
         let out = resolve_output_path(&input, Some(&dir), "_cut", ExportFormat::Png).unwrap();
         assert_eq!(out, dir.join("foto_cut.png"));
-        // Directorio (aún inexistente) indicado con barra final.
+        // (Not yet existing) directory given with a trailing slash.
         let new_dir = format!("{}/nuevo/", tmp.path().display());
         let out = resolve_output_path(&input, Some(Path::new(&new_dir)), "_cut", ExportFormat::Png)
             .unwrap();
         assert_eq!(out, tmp.path().join("nuevo").join("foto_cut.png"));
-        // Archivo explícito.
+        // Explicit file.
         let file = tmp.path().join("resultado.webp");
         assert_eq!(
             resolve_output_path(&input, Some(&file), "_cut", ExportFormat::Webp).unwrap(),
             file
         );
-        // Archivo sin extensión: se añade la del formato.
+        // File without extension: the format's is added.
         let bare = tmp.path().join("resultado");
         assert_eq!(
             resolve_output_path(&input, Some(&bare), "_cut", ExportFormat::Png).unwrap(),
@@ -504,7 +504,7 @@ mod tests {
         let input = tmp.path().join("foto.png");
         std::fs::write(&input, b"x").unwrap();
 
-        // Mismo archivo, incluso escrito con `..` o por enlace simbólico.
+        // Same file, even when written with `..` or through a symlink.
         let sneaky = tmp.path().join("sub/../foto.png");
         std::fs::create_dir(tmp.path().join("sub")).unwrap();
         for out in [&input, &sneaky] {
@@ -522,16 +522,16 @@ mod tests {
                 Err(HasamiError::OutputIsInput(_))
             ));
         }
-        // Sufijo vacío + mismo formato + misma carpeta apunta al original.
+        // Empty suffix + same format + same folder points to the original.
         assert!(matches!(
             resolve_output_path(&input, None, "", ExportFormat::Png),
             Err(HasamiError::OutputIsInput(_))
         ));
     }
 
-    // --- Sin metadatos en la salida -----------------------------------------------------------
+    // --- No metadata in the output -----------------------------------------------------------
 
-    /// Tipos de chunk de un PNG, en orden.
+    /// Chunk types of a PNG, in order.
     fn png_chunk_types(png: &[u8]) -> Vec<String> {
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
         let mut chunks = Vec::new();
@@ -544,7 +544,7 @@ mod tests {
         chunks
     }
 
-    /// Tipos de chunk de un contenedor RIFF/WebP.
+    /// Chunk types of a RIFF/WebP container.
     fn webp_chunk_types(webp: &[u8]) -> Vec<String> {
         assert!(&webp[..4] == b"RIFF" && &webp[8..12] == b"WEBP");
         let mut chunks = Vec::new();
@@ -565,7 +565,7 @@ mod tests {
     fn exported_files_carry_no_exif_gps_or_other_metadata() {
         use crate::imageio::{load_from_memory, testing::*};
 
-        // Entrada con EXIF completo (descripción, orientación y un IFD de GPS), en JPEG, PNG y WebP.
+        // Input with full EXIF (description, orientation and a GPS IFD), in JPEG, PNG and WebP.
         let inputs = [
             jpeg_with_exif(&quadrants(), Some(6), true),
             png_with_exif(&quadrants(), Some(6), true),
@@ -590,7 +590,7 @@ mod tests {
                 match format {
                     ExportFormat::Png => {
                         let chunks = png_chunk_types(&out);
-                        // Solo chunks críticos (y tRNS): sin eXIf, iCCP, tEXt, iTXt, zTXt, pHYs...
+                        // Only critical chunks (and tRNS): no eXIf, iCCP, tEXt, iTXt, zTXt, pHYs...
                         for chunk in &chunks {
                             assert!(
                                 ["IHDR", "PLTE", "IDAT", "IEND", "tRNS"].contains(&chunk.as_str()),
@@ -618,7 +618,7 @@ mod tests {
         use crate::imageio::{IccOutcome, load_from_memory_with_report, testing::*};
         use image::ExtendedColorType::Rgb8;
 
-        // Display P3 con un color saturado de P3 que cambia al pasar a sRGB.
+        // Display P3 with a saturated P3 color that changes when converted to sRGB.
         let icc = moxcms::ColorProfile::new_display_p3().encode().unwrap();
         let src = image::RgbImage::from_pixel(8, 8, image::Rgb([200, 120, 100]));
         let inputs = [
@@ -665,7 +665,7 @@ mod tests {
                 );
                 assert!(!contains(&out, b"ICC_PROFILE"), "{name} -> {format:?}");
 
-                // Los píxeles que se escriben son los ya convertidos (sRGB).
+                // The pixels that are written are the already converted ones (sRGB).
                 let decoded = match format {
                     ExportFormat::Png => {
                         image::load_from_memory_with_format(&out, image::ImageFormat::Png)
@@ -711,7 +711,7 @@ mod tests {
         assert_eq!(first.path, desired);
         let second = export_image_unique(&sample(), &opts, &desired).unwrap();
         assert_eq!(second.path, tmp.path().join("a_cut_1.png"));
-        // Un hueco: `_1` ocupado, `_2` libre.
+        // A gap: `_1` taken, `_2` free.
         let third = export_image_unique(&sample(), &opts, &desired).unwrap();
         assert_eq!(third.path, tmp.path().join("a_cut_2.png"));
         assert!(first.path.is_file() && second.path.is_file() && third.path.is_file());

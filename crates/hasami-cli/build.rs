@@ -1,7 +1,7 @@
-//! `ort` enlaza dinámicamente `libwebgpu_dawn` (WebGPU/Vulkan). Sin un rpath, el binario solo la
-//! encuentra si está en `LD_LIBRARY_PATH`. Se añade una ruta relativa al ejecutable para que
-//! funcione colocando la librería junto a `hasami` (o en `../lib`). En Windows las DLL se
-//! buscan junto al `.exe` por defecto.
+//! `ort` dynamically links `libwebgpu_dawn` (WebGPU/Vulkan). Without an rpath, the binary only
+//! finds it if it is in `LD_LIBRARY_PATH`. A path relative to the executable is added so it
+//! works by placing the library next to `hasami` (or in `../lib`). On Windows DLLs are
+//! searched next to the `.exe` by default.
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");

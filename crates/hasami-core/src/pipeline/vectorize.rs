@@ -1,23 +1,23 @@
-//! Vectorización limpia a SVG (pensada para pegar en Figma).
+//! Clean vectorization to SVG (meant to be pasted into Figma).
 //!
-//! Trazado con **VTracer** y optimización posterior del SVG con **oxvg**. Ambas
-//! dependencias se añadirán en la Fase 3; aquí solo se fijan el contrato y los presets.
+//! Tracing with **VTracer** and SVG post-optimization with **oxvg**. Both
+//! dependencies will be added in Phase 3; here only the contract and the presets are fixed.
 
 use image::DynamicImage;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{HasamiError, Result};
 
-/// Presets pensados para casos de uso concretos.
+/// Presets designed for specific use cases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum VectorizePreset {
-    /// Logotipos: pocos colores, curvas suaves, formas limpias.
+    /// Logos: few colors, smooth curves, clean shapes.
     #[default]
     Logo,
-    /// Ilustración plana: más colores, detalle medio.
+    /// Flat illustration: more colors, medium detail.
     Flat,
-    /// Pixel art: sin suavizado, esquinas rectas (cada píxel es un cuadrado).
+    /// Pixel art: no smoothing, straight corners (each pixel is a square).
     PixelArt,
 }
 
@@ -33,47 +33,47 @@ impl VectorizePreset {
     }
 }
 
-/// Modo de curva del trazador.
+/// Curve mode of the tracer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CurveMode {
-    /// Polígonos rectos (pixel art).
+    /// Straight polygons (pixel art).
     Polygon,
-    /// Splines Bézier (resto de casos).
+    /// Bezier splines (everything else).
     Spline,
 }
 
-/// Parámetros del trazador (equivalentes a la configuración de VTracer).
+/// Tracer parameters (equivalent to the VTracer configuration).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TraceParams {
     pub mode: CurveMode,
     /// Descarta manchas menores a N px.
     pub filter_speckle: u32,
-    /// Bits significativos por canal de color (1-8).
+    /// Significant bits per color channel (1-8).
     pub color_precision: u32,
-    /// Diferencia mínima entre capas de color.
+    /// Minimum difference between color layers.
     pub layer_difference: u32,
-    /// Ángulo mínimo (grados) para considerar una esquina.
+    /// Minimum angle (degrees) to consider a corner.
     pub corner_threshold: u32,
-    /// Longitud máxima de segmento al ajustar curvas.
+    /// Maximum segment length when fitting curves.
     pub length_threshold_x10: u32,
-    /// Ángulo mínimo (grados) para dividir un spline.
+    /// Minimum angle (degrees) to split a spline.
     pub splice_threshold: u32,
-    /// Apilar formas (`true`) o recortar (`false`) en la salida.
+    /// Stack shapes (`true`) or cut out (`false`) in the output.
     pub hierarchical_stacked: bool,
 }
 
-/// Parámetros del optimizador SVG (oxvg).
+/// SVG optimizer (oxvg) parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SvgOptimize {
     pub enabled: bool,
-    /// Decimales máximos en coordenadas de paths.
+    /// Maximum decimals in path coordinates.
     pub path_precision: u8,
-    /// Elimina metadatos/comentarios/ids innecesarios para un SVG limpio en Figma.
+    /// Removes unnecessary metadata/comments/ids for a clean SVG in Figma.
     pub strip_metadata: bool,
 }
 
-/// Opciones de vectorización.
+/// Vectorization options.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VectorizeOptions {
     pub preset: VectorizePreset,
@@ -82,7 +82,7 @@ pub struct VectorizeOptions {
 }
 
 impl VectorizeOptions {
-    /// Construye las opciones canónicas de un preset.
+    /// Builds the canonical options of a preset.
     pub fn from_preset(preset: VectorizePreset) -> Self {
         let (trace, path_precision) = match preset {
             VectorizePreset::Logo => (
@@ -143,7 +143,7 @@ impl Default for VectorizeOptions {
     }
 }
 
-/// Resultado: documento SVG en texto.
+/// Result: SVG document as text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VectorizeOutput {
     pub svg: String,
@@ -151,7 +151,7 @@ pub struct VectorizeOutput {
     pub height: u32,
 }
 
-/// Contrato de un vectorizador.
+/// Contract of a vectorizer.
 pub trait Vectorizer: Send + Sync {
     fn vectorize(
         &self,
@@ -160,7 +160,7 @@ pub trait Vectorizer: Send + Sync {
     ) -> Result<VectorizeOutput>;
 }
 
-/// Vectorizador VTracer + oxvg. **Esqueleto**: llega en la Fase 3.
+/// VTracer + oxvg vectorizer. **Skeleton**: arrives in Phase 3.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct VtracerVectorizer;
 

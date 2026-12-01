@@ -1,17 +1,17 @@
-//! Carga de imágenes: formato por contenido, orientación EXIF y perfil de color ICC.
+//! Image loading: format by content, EXIF orientation and ICC color profile.
 //!
-//! Las fotos de móviles y cámaras suelen guardarse "de lado" con una etiqueta EXIF de
-//! orientación. Si no se aplica antes de procesar, el modelo ve la foto girada, la máscara sale
-//! girada y el resultado no coincide con lo que el usuario ve. Por eso [`load_image`] aplica la
-//! orientación a los píxeles **antes** de cualquier procesado.
+//! Photos from phones and cameras are often stored "sideways" with an EXIF orientation tag.
+//! If it is not applied before processing, the model sees the rotated photo, the mask comes out
+//! rotated and the result does not match what the user sees. That is why [`load_image`] applies
+//! the orientation to the pixels **before** any processing.
 //!
-//! Lo mismo ocurre con el color: una imagen con un perfil ICC distinto de sRGB (Display P3,
-//! Adobe RGB...) tiene píxeles que significan otros colores. Al cargarla se convierten a sRGB
-//! (ver [`IccOutcome`]); como la exportación no escribe perfil, el resultado queda en sRGB y los
-//! colores se ven igual en cualquier visor.
+//! The same goes for color: an image with an ICC profile other than sRGB (Display P3,
+//! Adobe RGB...) has pixels that mean other colors. On load they are converted to sRGB
+//! (see [`IccOutcome`]); since export writes no profile, the result stays sRGB and the
+//! colors look the same in any viewer.
 //!
-//! La exportación (ver `pipeline::export`) codifica siempre desde un búfer de píxeles, así que
-//! ningún metadato (EXIF, GPS, perfil ICC, XMP) llega al archivo de salida.
+//! Export (see `pipeline::export`) always encodes from a pixel buffer, so
+//! no metadata (EXIF, GPS, ICC profile, XMP) reaches the output file.
 
 use std::{
     io::{BufRead, Seek},
@@ -23,36 +23,36 @@ use moxcms::{ColorProfile, DataColorSpace, Layout, TransformOptions};
 
 use crate::error::{HasamiError, Result};
 
-/// Qué pasó con el perfil de color de una imagen al cargarla.
+/// What happened to an image's color profile when it was loaded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IccOutcome {
-    /// La imagen no trae perfil ICC: se asume sRGB.
+    /// The image has no ICC profile: sRGB is assumed.
     Absent,
-    /// Trae un perfil equivalente a sRGB: los píxeles no se tocan.
+    /// It has a profile equivalent to sRGB: the pixels are left untouched.
     AlreadySrgb,
-    /// Trae otro perfil (Display P3, Adobe RGB, gris...): los píxeles se convirtieron a sRGB.
+    /// It has another profile (Display P3, Adobe RGB, gray...): the pixels were converted to sRGB.
     Converted,
-    /// El perfil no se pudo leer o no es de un tipo soportado: se asume sRGB y se continúa.
-    /// `reason` es un texto técnico en inglés (para logs; la CLI muestra un aviso localizado).
+    /// The profile could not be read or is not a supported kind: sRGB is assumed and loading continues.
+    /// `reason` is a technical English text (for logs; the CLI shows a localized warning).
     Unsupported { reason: String },
 }
 
-/// Imagen cargada junto con lo ocurrido con su perfil de color.
+/// Loaded image together with what happened to its color profile.
 #[derive(Debug, Clone)]
 pub struct LoadedImage {
     pub image: DynamicImage,
     pub icc: IccOutcome,
 }
 
-/// Niveles por canal de la rejilla con la que se comprueba si un perfil equivale a sRGB.
+/// Levels per channel of the grid used to check whether a profile is equivalent to sRGB.
 const PROBE_LEVELS: [u8; 6] = [0, 51, 102, 153, 204, 255];
-/// Diferencia máxima (en niveles de 8 bits) para considerar que un perfil "es" sRGB.
+/// Maximum difference (in 8-bit levels) to consider a profile to "be" sRGB.
 const SRGB_TOLERANCE: i16 = 1;
 
-/// Convierte `img` de su perfil `icc` a sRGB.
+/// Converts `img` from its `icc` profile to sRGB.
 ///
-/// `Ok(None)` si el perfil ya equivale a sRGB (no hay nada que convertir). Soporta perfiles RGB
-/// (matriz/TRC o LUT) y de gris; el resto (CMYK, Lab...) devuelve `Err` con el motivo.
+/// `Ok(None)` if the profile is already equivalent to sRGB (nothing to convert). Supports RGB
+/// profiles (matrix/TRC or LUT) and gray ones; the rest (CMYK, Lab...) return `Err` with the reason.
 fn convert_to_srgb(
     img: &DynamicImage,
     icc: &[u8],
@@ -67,8 +67,8 @@ fn convert_to_srgb(
 
     match source.color_space {
         DataColorSpace::Rgb => {
-            // ¿Equivale a sRGB? Se mide, en vez de fiarse del nombre del perfil. La misma
-            // transformación (RGB -> RGB) sirve después para imágenes sin alfa.
+            // Is it equivalent to sRGB? It is measured instead of trusting the profile name. The same
+            // transform (RGB -> RGB) is later reused for images without alpha.
             let probe = source
                 .create_transform_8bit(Layout::Rgb, &srgb, Layout::Rgb, options)
                 .map_err(transform_error)?;
@@ -149,7 +149,7 @@ fn convert_to_srgb(
     }
 }
 
-/// Aplica el perfil `icc` (si lo hay) a `img` y describe el resultado.
+/// Applies the `icc` profile (if any) to `img` and describes the outcome.
 fn apply_icc(img: DynamicImage, icc: Option<&[u8]>) -> (DynamicImage, IccOutcome) {
     let Some(icc) = icc.filter(|p| !p.is_empty()) else {
         return (img, IccOutcome::Absent);
@@ -161,10 +161,10 @@ fn apply_icc(img: DynamicImage, icc: Option<&[u8]>) -> (DynamicImage, IccOutcome
     }
 }
 
-/// Decodifica `reader`, convierte el perfil ICC a sRGB y aplica la orientación EXIF.
+/// Decodes `reader`, converts the ICC profile to sRGB and applies the EXIF orientation.
 ///
-/// Una orientación ilegible o inválida se trata como "sin transformación". Un perfil ICC no
-/// soportado no es un error: se asume sRGB y queda reflejado en [`LoadedImage::icc`].
+/// An unreadable or invalid orientation is treated as "no transform". An unsupported ICC
+/// profile is not an error: sRGB is assumed and it is reflected in [`LoadedImage::icc`].
 pub fn decode_with_report<R: BufRead + Seek>(reader: ImageReader<R>) -> Result<LoadedImage> {
     let mut decoder = reader.into_decoder()?;
     let orientation = decoder.orientation().unwrap_or_else(|e| {
@@ -199,13 +199,13 @@ pub fn decode_with_report<R: BufRead + Seek>(reader: ImageReader<R>) -> Result<L
     Ok(LoadedImage { image: img, icc })
 }
 
-/// Como [`decode_with_report`], sin el informe del perfil.
+/// Like [`decode_with_report`], without the profile report.
 pub fn decode_oriented<R: BufRead + Seek>(reader: ImageReader<R>) -> Result<DynamicImage> {
     decode_with_report(reader).map(|loaded| loaded.image)
 }
 
-/// Abre una imagen detectando el formato por su contenido (no por la extensión, de modo que un
-/// `.jpg` que en realidad es PNG o WebP también se lee), con el informe del perfil de color.
+/// Opens an image detecting the format from its content (not from the extension, so a
+/// `.jpg` that is really a PNG or WebP is also read), with the color profile report.
 pub fn load_image_with_report(path: &Path) -> Result<LoadedImage> {
     let reader = ImageReader::open(path)
         .and_then(ImageReader::with_guessed_format)
@@ -213,12 +213,12 @@ pub fn load_image_with_report(path: &Path) -> Result<LoadedImage> {
     decode_with_report(reader)
 }
 
-/// Abre una imagen: formato por contenido, color en sRGB y orientación EXIF aplicada.
+/// Opens an image: format by content, color in sRGB and EXIF orientation applied.
 pub fn load_image(path: &Path) -> Result<DynamicImage> {
     load_image_with_report(path).map(|loaded| loaded.image)
 }
 
-/// Igual que [`load_image_with_report`] pero desde memoria.
+/// Same as [`load_image_with_report`] but from memory.
 pub fn load_from_memory_with_report(bytes: &[u8]) -> Result<LoadedImage> {
     let reader = ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
@@ -226,28 +226,28 @@ pub fn load_from_memory_with_report(bytes: &[u8]) -> Result<LoadedImage> {
     decode_with_report(reader)
 }
 
-/// Igual que [`load_image`] pero desde memoria.
+/// Same as [`load_image`] but from memory.
 pub fn load_from_memory(bytes: &[u8]) -> Result<DynamicImage> {
     load_from_memory_with_report(bytes).map(|loaded| loaded.image)
 }
 
 #[cfg(test)]
 pub(crate) mod testing {
-    //! Imágenes sintéticas con metadatos EXIF (sin depender de archivos de ejemplo).
+    //! Synthetic images with EXIF metadata (without depending on sample files).
 
     use image::{Rgb, RgbImage};
 
-    /// Colores de los cuadrantes de la imagen almacenada (saturados, para resistir a JPEG).
+    /// Colors of the quadrants of the stored image (saturated, to survive JPEG).
     pub const RED: [u8; 3] = [255, 0, 0];
     pub const GREEN: [u8; 3] = [0, 255, 0];
     pub const BLUE: [u8; 3] = [0, 0, 255];
     pub const YELLOW: [u8; 3] = [255, 255, 0];
 
-    /// Texto reconocible dentro del EXIF para comprobar que no llega a la salida.
+    /// Recognizable text inside the EXIF to check that it does not reach the output.
     pub const SECRET: &str = "HASAMI-SECRET-GPS-DESCRIPTION";
 
-    /// 32x16: arriba-izquierda rojo, arriba-derecha verde, abajo-izquierda azul, abajo-derecha
-    /// amarillo.
+    /// 32x16: top-left red, top-right green, bottom-left blue, bottom-right
+    /// yellow.
     pub fn quadrants() -> RgbImage {
         RgbImage::from_fn(32, 16, |x, y| {
             Rgb(match (x < 16, y < 8) {
@@ -259,7 +259,7 @@ pub(crate) mod testing {
         })
     }
 
-    /// Color primario más cercano a `pixel`.
+    /// Primary color closest to `pixel`.
     pub fn classify(pixel: [u8; 3]) -> [u8; 3] {
         [RED, GREEN, BLUE, YELLOW]
             .into_iter()
@@ -287,13 +287,13 @@ pub(crate) mod testing {
         out.extend_from_slice(&value);
     }
 
-    /// Bloque TIFF/EXIF (big-endian) con descripción de imagen, orientación opcional y un IFD de
-    /// GPS. No incluye la cabecera `Exif\0\0` ni el marcador de contenedor.
+    /// TIFF/EXIF block (big-endian) with image description, optional orientation and a GPS
+    /// IFD. It does not include the `Exif\0\0` header or the container marker.
     pub fn exif_tiff(orientation: Option<u16>, with_gps: bool) -> Vec<u8> {
         let description = format!("{SECRET}\0");
         let mut entries: Vec<(u16, u16, u32, [u8; 4])> = Vec::new();
 
-        // Disposición: cabecera (8) | IFD0 | descripción | IFD GPS
+        // Layout: header (8) | IFD0 | description | GPS IFD
         let n = 1 + usize::from(orientation.is_some()) + usize::from(with_gps);
         let ifd0_len = 2 + n * 12 + 4;
         let desc_offset = 8 + ifd0_len;
@@ -329,7 +329,7 @@ pub(crate) mod testing {
         out
     }
 
-    /// JPEG de `img` con un segmento APP1 Exif justo después de SOI.
+    /// JPEG of `img` with an APP1 Exif segment right after SOI.
     pub fn jpeg_with_exif(img: &RgbImage, orientation: Option<u16>, with_gps: bool) -> Vec<u8> {
         use image::{ExtendedColorType, ImageEncoder, codecs::jpeg::JpegEncoder};
 
@@ -371,7 +371,7 @@ pub(crate) mod testing {
         !crc
     }
 
-    /// PNG de `img` con un chunk `eXIf` antes de `IDAT`.
+    /// PNG of `img` with an `eXIf` chunk before `IDAT`.
     pub fn png_with_exif(img: &RgbImage, orientation: Option<u16>, with_gps: bool) -> Vec<u8> {
         use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 
@@ -392,7 +392,7 @@ pub(crate) mod testing {
         chunk.extend_from_slice(&body);
         chunk.extend_from_slice(&crc32(&body).to_be_bytes());
 
-        // Tras la firma (8) y IHDR (4 + 4 + 13 + 4 = 25).
+        // After the signature (8) and IHDR (4 + 4 + 13 + 4 = 25).
         let at = 8 + 25;
         let mut out = png[..at].to_vec();
         out.extend_from_slice(&chunk);
@@ -400,7 +400,7 @@ pub(crate) mod testing {
         out
     }
 
-    /// PNG de `raw` (8 bits, `color`) con un perfil ICC incrustado (`iCCP`).
+    /// PNG of `raw` (8 bits, `color`) with an embedded ICC profile (`iCCP`).
     pub fn png_with_icc(
         raw: &[u8],
         width: u32,
@@ -417,7 +417,7 @@ pub(crate) mod testing {
         png
     }
 
-    /// JPEG de `img` con el perfil `icc` en un segmento APP2 `ICC_PROFILE` tras SOI.
+    /// JPEG of `img` with the `icc` profile in an APP2 `ICC_PROFILE` segment after SOI.
     pub fn jpeg_with_icc(img: &RgbImage, icc: &[u8]) -> Vec<u8> {
         use image::{ExtendedColorType, ImageEncoder, codecs::jpeg::JpegEncoder};
 
@@ -431,7 +431,7 @@ pub(crate) mod testing {
             )
             .unwrap();
 
-        // Un único fragmento (secuencia 1 de 1): suficiente para perfiles pequeños.
+        // A single fragment (sequence 1 of 1): enough for small profiles.
         let mut payload = b"ICC_PROFILE\0".to_vec();
         payload.extend_from_slice(&[1, 1]);
         payload.extend_from_slice(icc);
@@ -456,8 +456,8 @@ pub(crate) mod testing {
         chunk
     }
 
-    /// WebP sin pérdida de `img` en contenedor extendido (`VP8X`), con un perfil `ICCP` y/o un
-    /// bloque `EXIF` (TIFF sin cabecera `Exif\0\0`, como manda la especificación).
+    /// Lossless WebP of `img` in an extended container (`VP8X`), with an `ICCP` profile and/or an
+    /// `EXIF` chunk (TIFF without the `Exif\0\0` header, as the specification requires).
     pub fn webp_with_metadata(img: &RgbImage, icc: Option<&[u8]>, exif: Option<&[u8]>) -> Vec<u8> {
         use image::{ExtendedColorType, ImageEncoder, codecs::webp::WebPEncoder};
 
@@ -494,7 +494,7 @@ pub(crate) mod testing {
         out
     }
 
-    /// WebP con EXIF (ver [`exif_tiff`]).
+    /// WebP with EXIF (see [`exif_tiff`]).
     pub fn webp_with_exif(img: &RgbImage, orientation: Option<u16>, with_gps: bool) -> Vec<u8> {
         webp_with_metadata(img, None, Some(&exif_tiff(orientation, with_gps)))
     }
@@ -505,8 +505,8 @@ mod tests {
     use super::testing::*;
     use super::*;
 
-    /// Colores (TL, TR, BL, BR) de la imagen **mostrada** y sus dimensiones, para cada valor EXIF
-    /// de orientación, partiendo de la imagen almacenada [`quadrants`] (32x16).
+    /// Colors (TL, TR, BL, BR) of the **displayed** image and its dimensions, for each EXIF
+    /// orientation value, starting from the stored image [`quadrants`] (32x16).
     #[allow(clippy::type_complexity)]
     fn expected(orientation: u16) -> ((u32, u32), [[u8; 3]; 4]) {
         match orientation {
@@ -522,7 +522,7 @@ mod tests {
         }
     }
 
-    /// Color dominante en el centro de cada cuadrante: TL, TR, BL, BR.
+    /// Dominant color at the center of each quadrant: TL, TR, BL, BR.
     fn corners(img: &DynamicImage) -> [[u8; 3]; 4] {
         let rgb = img.to_rgb8();
         let (w, h) = rgb.dimensions();
@@ -563,7 +563,7 @@ mod tests {
 
     #[test]
     fn images_without_orientation_are_left_alone() {
-        // JPEG sin EXIF de orientación, con EXIF pero sin la etiqueta, y orientación inválida.
+        // JPEG without an orientation EXIF, with EXIF but without the tag, and invalid orientation.
         let plain = jpeg_with_exif(&quadrants(), None, false);
         let img = load_from_memory(&plain).unwrap();
         assert_eq!((img.width(), img.height()), (32, 16));
@@ -587,10 +587,10 @@ mod tests {
         }
     }
 
-    // --- Perfiles de color ICC -----------------------------------------------------------------
+    // --- ICC color profiles --------------------------------------------------------------
 
-    /// Display P3 (D65, TRC de sRGB) a sRGB, calculado a mano con la matriz publicada de P3 a
-    /// sRGB lineal: un oráculo independiente de moxcms. Satura fuera de gamut.
+    /// Display P3 (D65, sRGB TRC) to sRGB, computed by hand with the published P3 to
+    /// linear sRGB matrix: an oracle independent of moxcms. Clips out-of-gamut values.
     fn p3_to_srgb(p3: [u8; 3]) -> [u8; 3] {
         let decode = |v: u8| {
             let c = f64::from(v) / 255.0;
@@ -617,8 +617,8 @@ mod tests {
         ]
     }
 
-    /// Colores de Display P3 que caen dentro de sRGB (la conversión no recorta) y que cambian de
-    /// forma apreciable al convertirlos.
+    /// Display P3 colors that fall inside sRGB (the conversion does not clip) and that change
+    /// noticeably when converted.
     const P3_PATCHES: [[u8; 3]; 4] = [
         [200, 120, 100],
         [90, 140, 200],
@@ -647,7 +647,7 @@ mod tests {
 
     #[test]
     fn the_oracle_really_moves_colors() {
-        // Si el oráculo no cambiara los colores, los tests de conversión no probarían nada.
+        // If the oracle did not change the colors, the conversion tests would prove nothing.
         assert!(P3_PATCHES.iter().take(3).all(|p| {
             let out = p3_to_srgb(*p);
             out.iter()
@@ -677,7 +677,7 @@ mod tests {
                 &format!("{patch:?}"),
             );
         }
-        // Nada de perfil en lo que devuelve la carga: son píxeles sRGB sin etiqueta.
+        // No profile in what loading returns: they are untagged sRGB pixels.
         assert!(loaded.image.color().channel_count() >= 3);
     }
 
@@ -692,7 +692,7 @@ mod tests {
             assert_eq!(loaded.icc, IccOutcome::Converted, "{name}");
             let out = loaded.image.to_rgb8();
             for (x, patch) in P3_PATCHES.iter().enumerate() {
-                // JPEG añade su propio error de cuantización.
+                // JPEG adds its own quantization error.
                 let tolerance_ctx = format!("{name} {patch:?}");
                 let got = out.get_pixel(x as u32, 0).0;
                 let want = p3_to_srgb(*patch);
@@ -776,14 +776,14 @@ mod tests {
                 panic!("{name}: {:?}", loaded.icc);
             };
             assert!(!reason.is_empty(), "{name}");
-            // Se continúa asumiendo sRGB: los píxeles quedan como estaban.
+            // It continues assuming sRGB: the pixels stay as they were.
             assert_eq!(loaded.image.to_rgb8(), src, "{name}");
         }
     }
 
     #[test]
     fn a_gray_profile_on_a_gray_image_is_converted_to_srgb() {
-        // Gris lineal (gamma 1.0): 128 en el archivo es 50 % de luz, que en sRGB codifica ~188.
+        // Linear gray (gamma 1.0): 128 in the file is 50 % light, which encodes to ~188 in sRGB.
         let icc = ColorProfile::new_gray_with_gamma(1.0).encode().unwrap();
         let raw = [0u8, 64, 128, 255];
         let bytes = png_with_icc(&raw, 4, 1, image::ExtendedColorType::L8, &icc);
@@ -816,7 +816,7 @@ mod tests {
     #[test]
     fn load_image_sniffs_content_and_applies_orientation_from_disk() {
         let dir = tempfile::tempdir().unwrap();
-        // Un PNG con extensión .jpg y orientación 6.
+        // A PNG with a .jpg extension and orientation 6.
         let path = dir.path().join("foto.jpg");
         std::fs::write(&path, png_with_exif(&quadrants(), Some(6), false)).unwrap();
         let img = load_image(&path).unwrap();

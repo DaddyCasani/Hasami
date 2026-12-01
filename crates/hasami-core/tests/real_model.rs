@@ -1,16 +1,16 @@
-//! Pruebas con los **modelos reales**. Están marcadas `#[ignore]`: no corren con
-//! `cargo test --workspace` (CI) porque descargan ~200 MiB y son lentas. Se ejecutan a mano con
+//! Tests with the **real models**. They are marked `#[ignore]`: they do not run with
+//! `cargo test --workspace` (CI) because they download ~200 MiB and are slow. They are run by hand with
 //!
 //! ```text
 //! cargo test -p hasami-core --release --test real_model -- --ignored --nocapture
 //! ```
 //!
-//! - Si el modelo no está en la caché de Hasami se descarga (y se verifica su SHA-256).
-//! - `HASAMI_HOME=/ruta` cambia la caché; `HASAMI_TEST_IMAGE=/ruta/foto.jpg` sustituye la
-//!   imagen sintética por una foto real (no se versiona ninguna imagen en el repositorio).
+//! - If the model is not in Hasami's cache it is downloaded (and its SHA-256 verified).
+//! - `HASAMI_HOME=/path` changes the cache; `HASAMI_TEST_IMAGE=/path/photo.jpg` replaces the
+//!   synthetic image with a real photo (no image is versioned in the repository).
 //!
-//! Qué comprueban: que el modelo real carga y cumple el contrato de `models.json` (tipos y forma
-//! de E/S), y que la máscara es **suave**: hay valores de alfa intermedios, no solo 0/255.
+//! What they check: that the real model loads and meets the `models.json` contract (I/O types and
+//! shape), and that the mask is **soft**: there are intermediate alpha values, not only 0/255.
 
 use hasami_core::{
     Config, Device, FsModelManager, ModelManager,
@@ -19,11 +19,11 @@ use hasami_core::{
 };
 use image::{DynamicImage, Rgb, RgbImage};
 
-/// Lado de la entrada de los modelos: con una imagen de este tamaño la máscara no se reescala,
-/// así que cualquier alfa intermedio lo produce el propio modelo, no la interpolación.
+/// Side of the model input: with an image of this size the mask is not rescaled,
+/// so any intermediate alpha is produced by the model itself, not by interpolation.
 const MODEL_SIDE: u32 = 1024;
 
-/// Escena sintética: fondo con degradado y ruido, y un sujeto redondeado con sombreado.
+/// Synthetic scene: gradient-and-noise background, and a rounded shaded subject.
 fn synthetic_scene() -> DynamicImage {
     let c = f32::from(u16::try_from(MODEL_SIDE).unwrap()) / 2.0;
     DynamicImage::ImageRgb8(RgbImage::from_fn(MODEL_SIDE, MODEL_SIDE, |x, y| {
@@ -31,7 +31,7 @@ fn synthetic_scene() -> DynamicImage {
         let (dx, dy) = (x as f32 - c, y as f32 - c * 1.1);
         let r = (dx * dx + dy * dy).sqrt();
         if r < 300.0 {
-            // Esfera con sombreado y un poco de textura.
+            // Shaded sphere with a bit of texture.
             let shade = 1.0 - r / 420.0;
             Rgb([
                 (230.0 * shade + noise) as u8,
@@ -55,20 +55,20 @@ fn test_image() -> DynamicImage {
     }
 }
 
-/// Recorta con el modelo `id` en CPU y comprueba que el alfa es suave.
+/// Cuts out with model `id` on the CPU and checks that the alpha is soft.
 fn assert_soft_alpha(id: &str) {
     let config = Config::discover().expect("directorios de usuario");
     let manager = FsModelManager::from_config(config).expect("catálogo");
     let entry = manager.catalog().get(id).expect("modelo en el catálogo");
     let spec = entry.segmentation_spec().expect("contrato de E/S");
 
-    // Descarga (con verificación SHA-256) si no está en la caché.
+    // Downloads (with SHA-256 verification) if it is not in the cache.
     let model_path = tokio::runtime::Runtime::new()
         .unwrap()
         .block_on(manager.ensure_model(id))
         .expect("no se pudo obtener el modelo");
 
-    // `open` compara los tipos y la forma reales del ONNX con models.json.
+    // `open` compares the real ONNX types and shape with models.json.
     let mut session = CutSession::open(&model_path, Device::Cpu, &spec)
         .unwrap_or_else(|e| panic!("{id}: el ONNX real no cumple models.json: {e}"));
 
@@ -88,7 +88,7 @@ fn assert_soft_alpha(id: &str) {
         100.0 * intermediate as f64 / total as f64
     );
 
-    // La máscara separa de verdad fondo y sujeto...
+    // The mask really separates background and subject...
     assert!(
         count(|a| a < 16) > total / 100,
         "{id}: casi nada de fondo transparente"
@@ -97,7 +97,7 @@ fn assert_soft_alpha(id: &str) {
         count(|a| a > 239) > total / 100,
         "{id}: casi nada de sujeto opaco"
     );
-    // ...y no es una máscara binaria: hay alfa intermedio (bordes suaves).
+    // ...and it is not a binary mask: there is intermediate alpha (soft edges).
     assert!(
         intermediate > 0,
         "{id}: el alfa solo contiene 0 y 255 (máscara binaria)"

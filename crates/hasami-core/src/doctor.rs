@@ -1,7 +1,7 @@
-//! Diagnóstico de backends (`hasami doctor`): cuánto tarda de verdad cada uno.
+//! Backend diagnostics (`hasami doctor`): how long each one really takes.
 //!
-//! Se separa la **primera ejecución** (en WebGPU incluye la compilación de shaders y la subida
-//! de pesos) del **tiempo estable** (media de las siguientes ejecuciones).
+//! The **first run** (on WebGPU it includes shader compilation and weight upload) is kept
+//! apart from the **steady time** (mean of the following runs).
 
 use std::{path::Path, time::Duration, time::Instant};
 
@@ -15,23 +15,23 @@ use crate::{
     runtime::Backend,
 };
 
-/// Ejecuciones medidas tras la de calentamiento.
+/// Runs measured after the warm-up one.
 pub const STEADY_RUNS: usize = 3;
 
-/// Tiempos de un backend con un modelo concreto.
+/// Timings of a backend with a specific model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackendTiming {
     pub backend: Backend,
-    /// Carga del ONNX y registro del proveedor de ejecución.
+    /// ONNX load and execution provider registration.
     pub session_create: Duration,
-    /// Primera inferencia (en GPU, incluye compilación de shaders).
+    /// First inference (on GPU, includes shader compilation).
     pub first_run: Duration,
-    /// Las [`STEADY_RUNS`] siguientes.
+    /// The next [`STEADY_RUNS`].
     pub steady: Vec<Duration>,
 }
 
 impl BackendTiming {
-    /// Media de las ejecuciones estables.
+    /// Mean of the steady runs.
     pub fn steady_mean(&self) -> Duration {
         if self.steady.is_empty() {
             return Duration::ZERO;
@@ -40,7 +40,7 @@ impl BackendTiming {
     }
 }
 
-/// Imagen sintética determinista (degradado con un círculo y algo de textura).
+/// Deterministic synthetic image (gradient with a circle and some texture).
 pub fn synthetic_image(width: u32, height: u32) -> DynamicImage {
     let (cx, cy) = (width as f32 / 2.0, height as f32 / 2.0);
     let radius = width.min(height) as f32 * 0.3;
@@ -59,8 +59,8 @@ pub fn synthetic_image(width: u32, height: u32) -> DynamicImage {
     }))
 }
 
-/// Mide un backend concreto (`Device::Gpu` o `Device::Cpu`; nunca `Auto`, que ocultaría el
-/// fallback). Cada ejecución es el recorte completo: preproceso + inferencia + postproceso.
+/// Measures a specific backend (`Device::Gpu` or `Device::Cpu`; never `Auto`, which would hide the
+/// fallback). Each run is the full cut: preprocessing + inference + postprocessing.
 pub fn benchmark(
     model_path: &Path,
     spec: &SegmentationSpec,
@@ -75,7 +75,7 @@ pub fn benchmark(
     }
 
     let started = Instant::now();
-    // `CutSession` con Gpu/Cpu no hace fallback: el error de WebGPU se propaga tal cual.
+    // `CutSession` with Gpu/Cpu does not fall back: the WebGPU error is propagated as is.
     let mut session = CutSession::open(model_path, device, spec)?;
     let session_create = started.elapsed();
 

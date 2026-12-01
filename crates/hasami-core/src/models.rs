@@ -1,11 +1,11 @@
-//! Catálogo de modelos (`models.json`) y gestor de descargas con verificación SHA-256.
+//! Model catalog (`models.json`) and download manager with SHA-256 verification.
 //!
-//! Principio de licencias: el repositorio solo contiene **código MIT**. Los pesos de los
-//! modelos jamás se versionan; se descargan bajo demanda a la caché del usuario y se
-//! verifican contra el `sha256` declarado en `models.json`.
+//! Licensing principle: the repository only contains **MIT code**. Model weights are never
+//! versioned; they are downloaded on demand into the user's cache and verified against the
+//! `sha256` declared in `models.json`.
 //!
-//! El catálogo por defecto va embebido en el binario; si existe un `models.json` en el
-//! directorio de configuración del usuario ([`Config::catalog_override_path`]) lo reemplaza.
+//! The default catalog is embedded in the binary; if a `models.json` exists in the user's
+//! configuration directory ([`Config::catalog_override_path`]) it replaces it.
 
 use std::{
     collections::HashSet,
@@ -24,19 +24,19 @@ use crate::{
     error::{HasamiError, Result},
 };
 
-/// Versión del esquema de `models.json` soportada por este build.
+/// `models.json` schema version supported by this build.
 pub const SUPPORTED_SCHEMA_VERSION: u32 = 2;
 
-/// Valor marcador: el hash aún no se ha verificado contra el artefacto real.
+/// Placeholder value: the hash has not been verified against the real artifact yet.
 pub const PLACEHOLDER_SHA256: &str = "TODO_VERIFY_SHA256";
-/// Valor marcador: la URL de descarga aún no se ha verificado.
+/// Placeholder value: the download URL has not been verified yet.
 pub const PLACEHOLDER_URL: &str = "TODO_VERIFY_URL";
 
-/// Comprueba que una URL de descarga apunta a una revisión inmutable.
+/// Checks that a download URL points to an immutable revision.
 ///
-/// En Hugging Face debe ser `/<owner>/<repo>/resolve/<revision>/<archivo>` con `<revision>` igual
-/// al `revision` del catálogo y siendo un commit completo (40 hex); `main`/`master` no valen
-/// porque el contenido cambiaría bajo los pies del SHA-256.
+/// On Hugging Face it must be `/<owner>/<repo>/resolve/<revision>/<file>` with `<revision>` equal
+/// to the catalog `revision` and being a full commit (40 hex); `main`/`master` do not count
+/// because the content would change underneath the SHA-256.
 fn check_pinned_url(url: &str, revision: &str) -> std::result::Result<(), String> {
     if ["main", "master"].iter().any(|branch| {
         url.contains(&format!("/resolve/{branch}/")) || url.contains(&format!("/raw/{branch}/"))
@@ -44,7 +44,7 @@ fn check_pinned_url(url: &str, revision: &str) -> std::result::Result<(), String
         return Err("points to a branch (`main`/`master`); use `/resolve/<commit>/`".into());
     }
     let Some(path) = url.strip_prefix("https://huggingface.co/") else {
-        return Ok(()); // Otros orígenes: solo se descartan las ramas obvias.
+        return Ok(()); // Other origins: only the obvious branches are rejected.
     };
     let segments: Vec<&str> = path.split('/').collect();
     let [_owner, _repo, "resolve", url_revision, _file, ..] = segments.as_slice() else {
@@ -65,7 +65,7 @@ fn check_pinned_url(url: &str, revision: &str) -> std::result::Result<(), String
     Ok(())
 }
 
-/// `schema_version` declarado en un JSON, sin exigir que el resto sea válido.
+/// `schema_version` declared in a JSON, without requiring the rest to be valid.
 fn declared_schema_version(json: &str) -> Option<u32> {
     serde_json::from_str::<serde_json::Value>(json)
         .ok()?
@@ -74,10 +74,10 @@ fn declared_schema_version(json: &str) -> Option<u32> {
         .and_then(|v| u32::try_from(v).ok())
 }
 
-/// Catálogo oficial embebido en el binario (copia de `models.json` en la raíz).
+/// Official catalog embedded in the binary (copy of the `models.json` at the repository root).
 const EMBEDDED_CATALOG: &str = include_str!("../../../models.json");
 
-/// Tarea que resuelve un modelo.
+/// Task a model solves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelTask {
@@ -100,7 +100,7 @@ impl fmt::Display for ModelTask {
     }
 }
 
-/// Tipo de dato de un tensor del modelo.
+/// Data type of a model tensor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Dtype {
@@ -123,9 +123,9 @@ impl fmt::Display for Dtype {
     }
 }
 
-/// Tipos de dato de entrada y salida del grafo ONNX.
+/// Input and output data types of the ONNX graph.
 ///
-/// Pueden diferir: el ONNX oficial de BEN2 recibe `fp32` pero devuelve `fp16`.
+/// They can differ: the official BEN2 ONNX takes `fp32` but returns `fp16`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelDtypes {
@@ -133,34 +133,34 @@ pub struct ModelDtypes {
     pub output: Dtype,
 }
 
-/// Qué representa la salida del modelo.
+/// What the model output represents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OutputKind {
-    /// Valores sin acotar: hay que aplicar sigmoide para obtener la probabilidad.
+    /// Unbounded values: a sigmoid must be applied to get the probability.
     Logits,
-    /// Ya es una probabilidad en `[0, 1]`.
+    /// Already a probability in `[0, 1]`.
     Probability,
 }
 
-/// Contrato de E/S de un modelo de segmentación, tal como lo declara el catálogo.
+/// I/O contract of a segmentation model, as declared by the catalog.
 ///
-/// Es la **única** fuente de verdad del pre/postprocesado: no hay constantes en el código.
+/// It is the **only** source of truth for pre/postprocessing: there are no constants in the code.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SegmentationSpec {
-    /// `[alto, ancho]` de la entrada del modelo.
+    /// `[height, width]` of the model input.
     pub input_size: [u32; 2],
     /// Media por canal RGB aplicada tras escalar a `[0, 1]`.
     pub mean: [f32; 3],
-    /// Desviación por canal RGB.
+    /// Per-channel RGB standard deviation.
     pub std: [f32; 3],
     pub output: OutputKind,
     pub dtype: ModelDtypes,
-    /// Reescala la máscara para que su mínimo sea 0 y su máximo 1.
+    /// Rescales the mask so its minimum is 0 and its maximum is 1.
     pub min_max_normalize: bool,
 }
 
-/// Entrada del catálogo.
+/// Catalog entry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelEntry {
@@ -168,47 +168,47 @@ pub struct ModelEntry {
     #[serde(default)]
     pub name: Option<String>,
     pub task: ModelTask,
-    /// Identificador SPDX de la licencia de los **pesos** (no del código de Hasami).
+    /// SPDX identifier of the license of the **weights** (not of the Hasami code).
     pub license: String,
     pub commercial_use: bool,
     #[serde(default)]
     pub default: bool,
-    /// Repositorio origen (p. ej. `PramaLLC/BEN2`).
+    /// Origin repository (e.g. `PramaLLC/BEN2`).
     #[serde(default)]
     pub repo: Option<String>,
-    /// Fuente alternativa (p. ej. `OpenModelDB/...`).
+    /// Alternative source (e.g. `OpenModelDB/...`).
     #[serde(default)]
     pub source: Option<String>,
-    /// Nombre de archivo local dentro del directorio de modelos.
+    /// Local file name inside the models directory.
     pub file_name: String,
-    /// Commit (o etiqueta) inmutable del artefacto en su origen (p. ej. commit de Hugging Face).
+    /// Immutable commit (or tag) of the artifact at its origin (e.g. a Hugging Face commit).
     pub revision: String,
     pub download_url: String,
     pub sha256: String,
     #[serde(default)]
     pub size_bytes: Option<u64>,
-    /// Factor de escala (solo `upscale`).
+    /// Scale factor (`upscale` only).
     #[serde(default)]
     pub scale: Option<u32>,
-    /// `[alto, ancho]` de entrada (obligatorio en `background_removal`).
+    /// Input `[height, width]` (required for `background_removal`).
     #[serde(default)]
     pub input_size: Option<[u32; 2]>,
-    /// Media RGB (obligatorio en `background_removal`).
+    /// RGB mean (required for `background_removal`).
     #[serde(default)]
     pub mean: Option<[f32; 3]>,
-    /// Desviación RGB (obligatorio en `background_removal`).
+    /// RGB standard deviation (required for `background_removal`).
     #[serde(default)]
     pub std: Option<[f32; 3]>,
-    /// `logits` o `probability` (obligatorio en `background_removal`).
+    /// `logits` or `probability` (required for `background_removal`).
     #[serde(default)]
     pub output: Option<OutputKind>,
-    /// Tipos de entrada/salida del ONNX (obligatorio en `background_removal`).
+    /// ONNX input/output types (required for `background_removal`).
     #[serde(default)]
     pub dtype: Option<ModelDtypes>,
-    /// Normalización min-max de la máscara (BEN2 la aplica en su script de referencia).
+    /// Min-max normalization of the mask (BEN2 applies it in its reference script).
     #[serde(default)]
     pub min_max_normalize: bool,
-    /// Texto de atribución requerido por la licencia (p. ej. CC-BY-4.0).
+    /// Attribution text required by the license (e.g. CC-BY-4.0).
     #[serde(default)]
     pub attribution: Option<String>,
     #[serde(default)]
@@ -216,29 +216,29 @@ pub struct ModelEntry {
 }
 
 impl ModelEntry {
-    /// Nombre legible (cae al `id` si no hay `name`).
+    /// Human-readable name (falls back to the `id` if there is no `name`).
     pub fn display_name(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.id)
     }
 
-    /// `true` si el hash ya no es el placeholder.
+    /// `true` if the hash is no longer the placeholder.
     pub fn has_verified_sha256(&self) -> bool {
         is_hex_sha256(&self.sha256)
     }
 
-    /// `true` si la URL ya no es el placeholder.
+    /// `true` if the URL is no longer the placeholder.
     pub fn has_verified_url(&self) -> bool {
         self.download_url != PLACEHOLDER_URL && !self.download_url.is_empty()
     }
 
-    /// `true` si hay una URL real desde la que descargar.
+    /// `true` if there is a real URL to download from.
     pub fn is_downloadable(&self) -> bool {
         self.has_verified_url()
     }
 
-    /// Contrato de E/S de un modelo `background_removal`.
+    /// I/O contract of a `background_removal` model.
     ///
-    /// Falla si falta algún campo obligatorio o tiene un valor inválido.
+    /// Fails if a required field is missing or has an invalid value.
     pub fn segmentation_spec(&self) -> Result<SegmentationSpec> {
         let bad = |msg: &str| HasamiError::InvalidCatalog(format!("`{}`: {msg}", self.id));
         let missing = |field: &str| {
@@ -271,16 +271,16 @@ impl ModelEntry {
     }
 }
 
-/// Origen del catálogo cargado.
+/// Origin of the loaded catalog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CatalogSource {
-    /// Catálogo embebido en el binario.
+    /// Catalog embedded in the binary.
     Embedded,
-    /// `models.json` del usuario.
+    /// The user's `models.json`.
     UserOverride(PathBuf),
 }
 
-/// Catálogo completo (`schema_version` + `models[]`).
+/// Full catalog (`schema_version` + `models[]`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelCatalog {
@@ -289,16 +289,16 @@ pub struct ModelCatalog {
 }
 
 impl ModelCatalog {
-    /// Catálogo oficial embebido en el binario.
+    /// Official catalog embedded in the binary.
     pub fn embedded() -> Result<Self> {
         Self::from_json(EMBEDDED_CATALOG)
     }
 
-    /// Carga el catálogo del usuario si existe; si no, el embebido.
+    /// Loads the user's catalog if it exists; otherwise the embedded one.
     ///
-    /// Un `models.json` de usuario con un `schema_version` **anterior** (p. ej. el v1 de la
-    /// Fase 1) se ignora con un aviso y se usa el embebido, porque no tiene los campos que el
-    /// motor necesita ahora. Uno inválido o de una versión **posterior** es un error.
+    /// A user `models.json` with an **older** `schema_version` (e.g. the v1 from
+    /// Phase 1) is ignored with a warning and the embedded one is used, because it lacks the fields
+    /// the engine needs now. An invalid one, or one from a **newer** version, is an error.
     pub fn load(config: &Config) -> Result<(Self, CatalogSource)> {
         let path = config.catalog_override_path();
         if !path.is_file() {
@@ -323,7 +323,7 @@ impl ModelCatalog {
         Ok((catalog, CatalogSource::UserOverride(path)))
     }
 
-    /// Parsea y valida un catálogo desde JSON.
+    /// Parses and validates a catalog from JSON.
     pub fn from_json(json: &str) -> Result<Self> {
         let catalog: Self = serde_json::from_str(json)
             .map_err(|e| HasamiError::InvalidCatalog(format!("invalid JSON: {e}")))?;
@@ -331,16 +331,16 @@ impl ModelCatalog {
         Ok(catalog)
     }
 
-    /// Carga y valida un catálogo desde un archivo.
+    /// Loads and validates a catalog from a file.
     pub fn from_file(path: &Path) -> Result<Self> {
         let json = std::fs::read_to_string(path).map_err(|e| HasamiError::io(path, e))?;
         Self::from_json(&json)
             .map_err(|e| HasamiError::InvalidCatalog(format!("{}: {e}", path.display())))
     }
 
-    /// Campos que aún son placeholder (`sha256`, `download_url`, `revision`), como `id.campo`.
+    /// Fields that are still placeholders (`sha256`, `download_url`, `revision`), as `id.field`.
     ///
-    /// Un catálogo así no está listo para publicar una versión (ver el test de release).
+    /// Such a catalog is not ready to publish a release (see the release test).
     pub fn unpinned_fields(&self) -> Vec<String> {
         let mut missing = Vec::new();
         for m in &self.models {
@@ -364,7 +364,7 @@ impl ModelCatalog {
             .ok_or_else(|| HasamiError::UnknownModel(id.to_owned()))
     }
 
-    /// Modelo por defecto de una tarea.
+    /// Default model of a task.
     pub fn default_for(&self, task: ModelTask) -> Result<&ModelEntry> {
         self.models
             .iter()
@@ -376,7 +376,7 @@ impl ModelCatalog {
         self.models.iter().filter(move |m| m.task == task)
     }
 
-    /// Reglas de integridad del catálogo.
+    /// Catalog integrity rules.
     pub fn validate(&self) -> Result<()> {
         let bad = |msg: String| Err(HasamiError::InvalidCatalog(msg));
 
@@ -407,7 +407,7 @@ impl ModelCatalog {
             if m.repo.is_none() && m.source.is_none() {
                 return bad(format!("`{}`: requires `repo` or `source`", m.id));
             }
-            // Evita path traversal al construir la ruta local.
+            // Prevents path traversal when building the local path.
             if m.file_name.is_empty()
                 || m.file_name.contains(['/', '\\'])
                 || m.file_name == "."
@@ -450,76 +450,76 @@ impl ModelCatalog {
     }
 }
 
-/// Estado local de un modelo.
+/// Local state of a model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelStatus {
-    /// No existe el archivo en la caché.
+    /// The file does not exist in the cache.
     NotInstalled,
-    /// Existe en disco (no se ha re-hasheado; ver [`ModelManager::verify`]).
+    /// It exists on disk (it has not been re-hashed; see [`ModelManager::verify`]).
     Installed { path: PathBuf, size_bytes: u64 },
 }
 
-/// Progreso de una descarga.
+/// Progress of a download.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadProgress {
     pub id: String,
-    /// Bytes descargados hasta ahora.
+    /// Bytes downloaded so far.
     pub downloaded: u64,
-    /// Tamaño total si el servidor lo informa.
+    /// Total size if the server reports it.
     pub total: Option<u64>,
-    /// `true` en la última notificación (descarga completa, antes de verificar).
+    /// `true` in the last notification (download complete, before verifying).
     pub finished: bool,
 }
 
 impl DownloadProgress {
-    /// Porcentaje 0-100 si se conoce el total.
+    /// Percentage 0-100 if the total is known.
     pub fn percent(&self) -> Option<u8> {
         let total = self.total.filter(|t| *t > 0)?;
         Some((self.downloaded.saturating_mul(100) / total).min(100) as u8)
     }
 }
 
-/// Callback de progreso de descarga.
+/// Download progress callback.
 pub type ProgressCallback = Arc<dyn Fn(&DownloadProgress) + Send + Sync>;
 
-/// Resultado de [`ModelManager::download_model`].
+/// Result of [`ModelManager::download_model`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadReport {
     pub id: String,
     pub path: PathBuf,
-    /// SHA-256 calculado del archivo en disco.
+    /// Computed SHA-256 of the file on disk.
     pub sha256: String,
     pub bytes: u64,
-    /// El archivo ya estaba en disco y no se descargó.
+    /// The file was already on disk and was not downloaded.
     pub already_present: bool,
-    /// Hash declarado en el catálogo (`None` si es placeholder).
+    /// Hash declared in the catalog (`None` if it is a placeholder).
     pub expected_sha256: Option<String>,
 }
 
 impl DownloadReport {
-    /// `true` solo si el catálogo tiene hash real y coincide.
+    /// `true` only if the catalog has a real hash and it matches.
     pub fn verified(&self) -> bool {
         self.expected_sha256.as_deref() == Some(self.sha256.as_str())
     }
 }
 
-/// Contrato del gestor de modelos (descarga bajo demanda + verificación).
+/// Model manager contract (on-demand download + verification).
 pub trait ModelManager: Send + Sync {
     fn catalog(&self) -> &ModelCatalog;
 
-    /// Ruta local esperada del modelo (exista o no).
+    /// Expected local path of the model (whether or not it exists).
     fn local_path(&self, id: &str) -> Result<PathBuf>;
 
-    /// Estado en disco, sin tocar la red.
+    /// State on disk, without touching the network.
     fn status(&self, id: &str) -> Result<ModelStatus>;
 
-    /// Re-calcula el SHA-256 del archivo instalado y lo compara con el catálogo.
+    /// Recomputes the SHA-256 of the installed file and compares it with the catalog.
     fn verify(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
 
-    /// Si el `.onnx` existe devuelve su ruta (sin re-hashear); si no, lo descarga.
+    /// If the `.onnx` exists returns its path (without re-hashing); otherwise downloads it.
     fn ensure_model(&self, id: &str) -> impl Future<Output = Result<PathBuf>> + Send;
 
-    /// Descarga el modelo (o, si ya existe y `force` es `false`, solo calcula su hash).
+    /// Downloads the model (or, if it already exists and `force` is `false`, only computes its hash).
     fn download_model(
         &self,
         id: &str,
@@ -527,7 +527,7 @@ pub trait ModelManager: Send + Sync {
     ) -> impl Future<Output = Result<DownloadReport>> + Send;
 }
 
-/// Implementación sobre el sistema de archivos local.
+/// Implementation on top of the local file system.
 #[derive(Clone)]
 pub struct FsModelManager {
     config: Config,
@@ -558,7 +558,7 @@ impl FsModelManager {
         }
     }
 
-    /// Cambia timeouts y política de reintentos de las descargas.
+    /// Changes the timeouts and retry policy of the downloads.
     #[must_use]
     pub fn with_policy(mut self, policy: DownloadPolicy) -> Self {
         self.client = policy.client();
@@ -566,18 +566,18 @@ impl FsModelManager {
         self
     }
 
-    /// Carga el catálogo (override de usuario o embebido) a partir de la configuración.
+    /// Loads the catalog (user override or embedded) from the configuration.
     pub fn from_config(config: Config) -> Result<Self> {
         let (catalog, _source) = ModelCatalog::load(&config)?;
         Ok(Self::new(config, catalog))
     }
 
-    /// Atajo con el catálogo embebido.
+    /// Shortcut with the embedded catalog.
     pub fn with_embedded_catalog(config: Config) -> Result<Self> {
         Ok(Self::new(config, ModelCatalog::embedded()?))
     }
 
-    /// Registra un callback de progreso (además del log de `tracing`).
+    /// Registers a progress callback (in addition to the `tracing` log).
     #[must_use]
     pub fn with_progress(mut self, callback: ProgressCallback) -> Self {
         self.progress = Some(callback);
@@ -701,7 +701,7 @@ impl ModelManager for FsModelManager {
     }
 }
 
-/// SHA-256 (hex minúsculas) de un archivo, leído en streaming.
+/// SHA-256 (lowercase hex) of a file, read in streaming fashion.
 pub async fn sha256_file(path: &Path) -> Result<String> {
     use tokio::io::AsyncReadExt;
 
@@ -723,7 +723,7 @@ pub async fn sha256_file(path: &Path) -> Result<String> {
     Ok(to_hex(&hasher.finalize()))
 }
 
-/// SHA-256 (hex minúsculas) de un buffer en memoria.
+/// SHA-256 (lowercase hex) of an in-memory buffer.
 pub fn sha256_bytes(bytes: &[u8]) -> String {
     to_hex(&Sha256::digest(bytes))
 }
@@ -821,8 +821,8 @@ mod tests {
         assert!(!lite.min_max_normalize);
     }
 
-    /// Lee el JSON crudo para comprobar el esquema tal como está escrito en `models.json`
-    /// (no solo lo que serde acepta con valores por defecto).
+    /// Reads the raw JSON to check the schema as written in `models.json`
+    /// (not only what serde accepts with default values).
     #[test]
     fn schema_v2_mandatory_fields_are_present_in_the_raw_json() {
         let raw: serde_json::Value = serde_json::from_str(EMBEDDED_CATALOG).unwrap();
@@ -914,7 +914,7 @@ mod tests {
         let mut c = base.clone();
         c.models[0].mean = Some([f32::NAN, 0.0, 0.0]);
         assert!(c.validate().is_err(), "mean NaN");
-        // Rectangular es válido.
+        // A rectangle is valid.
         let mut c = base;
         c.models[0].input_size = Some([512, 768]);
         c.validate().unwrap();
@@ -982,7 +982,7 @@ mod tests {
         assert_eq!(catalog.models.len(), 1);
         assert!(matches!(source, CatalogSource::UserOverride(_)));
 
-        // Un override inválido es un error explícito, no un fallback silencioso.
+        // An invalid override is an explicit error, not a silent fallback.
         std::fs::write(config.catalog_override_path(), "{ not json").unwrap();
         assert!(matches!(
             ModelCatalog::load(&config),
@@ -998,19 +998,19 @@ mod tests {
         };
 
         assert!(check_pinned_url(&hf(COMMIT), COMMIT).is_ok());
-        // Ramas: nunca.
+        // Branches: never.
         for branch in ["main", "master"] {
             assert!(check_pinned_url(&hf(branch), branch).is_err(), "{branch}");
         }
-        // La URL y `revision` deben coincidir.
+        // The URL and `revision` must match.
         assert!(check_pinned_url(&hf(COMMIT), "otro").is_err());
-        // Un commit abreviado o una etiqueta no son suficientes.
+        // An abbreviated commit or a tag is not enough.
         assert!(check_pinned_url(&hf("e48a207"), "e48a207").is_err());
         assert!(check_pinned_url(&hf("v1.0"), "v1.0").is_err());
-        // Forma inesperada.
+        // Unexpected shape.
         assert!(check_pinned_url("https://huggingface.co/PramaLLC/BEN2", COMMIT).is_err());
         assert!(check_pinned_url("https://huggingface.co/a/b/blob/x/f.onnx", COMMIT).is_err());
-        // Otros orígenes: solo se rechazan las ramas obvias.
+        // Other origins: only the obvious branches are rejected.
         assert!(check_pinned_url("https://example.com/m.onnx", "r1").is_ok());
         assert!(check_pinned_url("https://example.com/resolve/main/m.onnx", "r1").is_err());
     }
@@ -1056,7 +1056,7 @@ mod tests {
         assert!(missing[0].starts_with("ben2-base.sha256"));
     }
 
-    /// `true` si el workflow corre sobre una etiqueta de versión (`refs/tags/*`).
+    /// `true` if the workflow runs on a version tag (`refs/tags/*`).
     fn is_release_ref(github_ref: Option<&str>) -> bool {
         github_ref.is_some_and(|r| r.starts_with("refs/tags/"))
     }
@@ -1069,10 +1069,10 @@ mod tests {
         assert!(!is_release_ref(None));
     }
 
-    /// Bloquea publicar una versión con modelos sin fijar (`TODO_VERIFY_*`).
+    /// Blocks publishing a release with unpinned models (`TODO_VERIFY_*`).
     ///
-    /// Solo actúa cuando el workflow corre sobre una etiqueta (`GITHUB_REF=refs/tags/...`);
-    /// en ramas y PRs los placeholders están permitidos.
+    /// Only acts when the workflow runs on a tag (`GITHUB_REF=refs/tags/...`);
+    /// on branches and PRs the placeholders are allowed.
     #[test]
     fn release_tags_require_a_fully_pinned_catalog() {
         let github_ref = std::env::var("GITHUB_REF").ok();
@@ -1091,7 +1091,7 @@ mod tests {
     fn outdated_user_catalog_is_ignored_in_favor_of_the_embedded_one() {
         let tmp = tempfile::tempdir().unwrap();
         let config = Config::with_data_dir(tmp.path());
-        // Catálogo v1 de la Fase 1 (campos `filename`, `preprocess`...).
+        // Phase 1 v1 catalog (`filename`, `preprocess`... fields).
         std::fs::write(
             config.catalog_override_path(),
             r#"{"schema_version":1,"models":[{"id":"viejo","filename":"x.onnx"}]}"#,
@@ -1101,10 +1101,10 @@ mod tests {
         assert_eq!(source, CatalogSource::Embedded);
         assert!(catalog.get("ben2-base").is_ok());
         assert!(catalog.get("viejo").is_err());
-        // Como catálogo directo, un v1 no se acepta.
+        // As a direct catalog, a v1 is not accepted.
         assert!(ModelCatalog::from_json(r#"{"schema_version":1,"models":[]}"#).is_err());
 
-        // Uno de una versión posterior no se ignora: es un error explícito.
+        // One from a newer version is not ignored: it is an explicit error.
         std::fs::write(
             config.catalog_override_path(),
             r#"{"schema_version":99,"models":[]}"#,
@@ -1150,18 +1150,18 @@ mod tests {
         let path = mgr.local_path("ben2-base").unwrap();
         std::fs::write(&path, b"fake weights").unwrap();
 
-        // No re-hashea ni descarga aunque el contenido no coincida con el catálogo.
+        // It does not re-hash or download even if the content does not match the catalog.
         assert_eq!(mgr.ensure_model("ben2-base").await.unwrap(), path);
         assert!(matches!(
             mgr.status("ben2-base").unwrap(),
             ModelStatus::Installed { size_bytes: 12, .. }
         ));
-        // `verify` sí detecta la discrepancia.
+        // `verify` does detect the mismatch.
         assert!(matches!(
             mgr.verify("ben2-base").await,
             Err(HasamiError::ChecksumMismatch { .. })
         ));
-        // `download_model` sin force reporta el hash calculado sin tocar la red.
+        // `download_model` without force reports the computed hash without touching the network.
         let report = mgr.download_model("ben2-base", false).await.unwrap();
         assert!(report.already_present && !report.verified());
         assert_eq!(report.sha256, sha256_bytes(b"fake weights"));
@@ -1187,7 +1187,7 @@ mod tests {
         ));
     }
 
-    /// Servidor HTTP mínimo (una conexión por petición) que sirve `body` en `127.0.0.1`.
+    /// Minimal HTTP server (one connection per request) that serves `body` on `127.0.0.1`.
     async fn serve_once(body: Vec<u8>, requests: usize) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1202,7 +1202,7 @@ mod tests {
                     body.len()
                 );
                 sock.write_all(head.as_bytes()).await.unwrap();
-                // En trozos, para ejercitar el streaming y el progreso.
+                // In chunks, to exercise streaming and progress.
                 for chunk in body.chunks(100_000) {
                     sock.write_all(chunk).await.unwrap();
                 }
@@ -1221,7 +1221,7 @@ mod tests {
         std::sync::Arc<std::sync::Mutex<Vec<DownloadProgress>>>,
     ) {
         let mut catalog = ModelCatalog::embedded().unwrap();
-        // Se modifica tras validar: el gestor no exige https, solo el catálogo cargado.
+        // Modified after validation: the manager does not require https, only the loaded catalog does.
         catalog.models[0].download_url = url;
         catalog.models[0].sha256 = sha256.to_owned();
         let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1287,7 +1287,7 @@ mod tests {
 
     #[tokio::test]
     async fn http_errors_do_not_leave_partial_files() {
-        // Puerto sin servidor: la conexión falla.
+        // Port without a server: the connection fails.
         let tmp = tempfile::tempdir().unwrap();
         let (mgr, _) = local_manager(
             tmp.path(),

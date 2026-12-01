@@ -2,11 +2,11 @@
 target/
 **/*.rs.bk
 
-# Node / frontend (apps/desktop, Fase 4)
+# Node / frontend (apps/desktop, Phase 4)
 node_modules/
 dist/
 
-# Pesos de modelos IA: NUNCA van al repositorio (licencias separadas, ver models.json)
+# AI model weights: NEVER go into the repository (separate licenses, see models.json)
 *.onnx
 *.onnx_data
 *.ort
@@ -14,13 +14,13 @@ dist/
 *.pth
 cache/
 
-# Binarios de ONNX Runtime descargados por `ort`
+# ONNX Runtime binaries downloaded by `ort`
 *.so
 *.so.*
 *.dylib
 *.dll
 
-# Editor / SO
+# Editor / OS
 .idea/
 .vscode/
 .DS_Store

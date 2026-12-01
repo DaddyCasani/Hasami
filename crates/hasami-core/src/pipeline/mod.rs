@@ -1,9 +1,9 @@
-//! Etapas del pipeline de assets. Cada módulo define un **contrato** (trait + opciones)
-//! que se implementará en fases posteriores; por ahora las implementaciones por defecto
-//! devuelven [`HasamiError::NotImplemented`](crate::error::HasamiError::NotImplemented).
+//! Stages of the asset pipeline. Each module defines a **contract** (trait + options)
+//! that is filled in as the phases land; stages that are not implemented yet
+//! return [`HasamiError::NotImplemented`](crate::error::HasamiError::NotImplemented).
 //!
 //! ```text
-//! imagen ──► cut ──► upscale ──► vectorize ──► export
+//! image ──► cut ──► upscale ──► vectorize ──► export
 //!            (RGBA)   (RGB + α)    (SVG)        (PNG/WebP/AVIF/SVG)
 //! ```
 
@@ -14,7 +14,7 @@ pub mod vectorize;
 
 use serde::{Deserialize, Serialize};
 
-/// Rectángulo en píxeles (origen arriba-izquierda).
+/// Rectangle in pixels (origin top-left).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rect {
     pub x: u32,
