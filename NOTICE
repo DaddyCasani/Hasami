@@ -1,0 +1,66 @@
+Hasami
+Copyright 2026 <NOMBRE_TITULAR>
+TODO: replace <NOMBRE_TITULAR> with the copyright holder's name before publishing.
+
+The source code of Hasami is distributed under the MIT License (see LICENSE).
+
+MODEL WEIGHTS ARE NOT PART OF THIS REPOSITORY
+---------------------------------------------
+Hasami does not include or redistribute any model weights. When you ask it to
+use a model, the weights are downloaded on demand, from the original host, to
+your own machine (user cache directory) and verified against a SHA-256 recorded
+in models.json. Each model is a separate work that keeps its own license, which
+is NOT replaced by the license of Hasami's source code. If you redistribute a
+model, or something built on it, you must comply with that model's license.
+
+The models that Hasami can download are credited below.
+
+--------------------------------------------------------------------------------
+BEN2 Base  (model id: ben2-base)
+
+  Author:        Prama LLC
+  License:       MIT
+  Project:       https://github.com/PramaLLC/BEN2
+  Weights:       https://huggingface.co/PramaLLC/BEN2
+  Used file:     BEN2_Base.onnx (official ONNX export of the open source Base model)
+  Used for:      background removal
+
+  Hasami uses ONLY the open source BEN2 Base model, which is released under the
+  MIT License. Prama LLC also offers a larger BEN2 model as a commercial
+  product (through its API and web demo). That commercial model is a different,
+  proprietary product; it is not included in, downloaded by, or supported by
+  Hasami.
+
+--------------------------------------------------------------------------------
+BiRefNet Lite  (model id: birefnet-lite)
+
+  Author:        ZhengPeng7 (BiRefNet authors)
+  License:       MIT
+  Project:       https://github.com/ZhengPeng7/BiRefNet
+  Weights:       https://huggingface.co/ZhengPeng7/BiRefNet
+  ONNX export:   https://huggingface.co/onnx-community/BiRefNet_lite-ONNX (MIT)
+  Used file:     onnx/model.onnx of the ONNX export above
+  Used for:      background removal
+
+--------------------------------------------------------------------------------
+4xNomosUni_span_multijpg  (model id: span-4x-nomos)
+
+  Author:        Helaman (as credited on OpenModelDB)
+  License:       Creative Commons Attribution 4.0 International (CC-BY-4.0)
+                 https://creativecommons.org/licenses/by/4.0/
+  Source:        https://openmodeldb.info/models/4x-NomosUni-span-multijpg
+  Architecture:  SPAN, 4x, trained on the nomos_uni dataset
+  Used for:      image upscaling (planned; this model is listed in models.json
+                 but cannot be downloaded yet)
+
+  CC-BY-4.0 requires that you give appropriate credit to the author, provide a
+  link to the license, and indicate if changes were made. If you redistribute
+  this model, or publish results where the attribution requirement applies,
+  keep this notice (or an equivalent credit) with them.
+
+--------------------------------------------------------------------------------
+Third-party software
+
+Hasami is built on open source libraries (ONNX Runtime and Dawn, libwebp,
+the Rust `image` crate, and others) that are distributed under their own
+licenses. See the dependency manifests (Cargo.lock) for the full list.

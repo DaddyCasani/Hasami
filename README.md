@@ -128,7 +128,21 @@ Prints the ONNX Runtime build, the compiled features, whether the WebGPU and CPU
 
 ## Models and licenses
 
-The source code is MIT. **Model weights are never stored in this repository** (`*.onnx` is git-ignored). They are downloaded on demand to the user cache from the URLs in [`models.json`](models.json), pinned to a specific revision, and checked against the SHA-256 recorded there.
+The source code of Hasami is MIT. The models are separate works with their own authors and licenses; see [NOTICE](NOTICE) for the full credits.
+
+| Model (`id`)             | Task                 | License   | Commercial use        | Origin |
+|--------------------------|----------------------|-----------|-----------------------|--------|
+| BEN2 Base (`ben2-base`)  | `background_removal` | MIT       | Yes                   | [PramaLLC/BEN2](https://huggingface.co/PramaLLC/BEN2) by Prama LLC ([GitHub](https://github.com/PramaLLC/BEN2)) |
+| BiRefNet Lite (`birefnet-lite`) | `background_removal` | MIT | Yes                   | [ZhengPeng7/BiRefNet](https://github.com/ZhengPeng7/BiRefNet) by ZhengPeng7; ONNX export from [onnx-community/BiRefNet_lite-ONNX](https://huggingface.co/onnx-community/BiRefNet_lite-ONNX) |
+| 4xNomosUni_span_multijpg (`span-4x-nomos`) | `upscale` (planned) | CC-BY-4.0 | Yes, **with attribution** | [OpenModelDB](https://openmodeldb.info/models/4x-NomosUni-span-multijpg) by Helaman |
+
+Please note:
+
+- **Only BEN2 Base is used, and only the open source MIT release.** Prama LLC also offers a larger commercial BEN2 model (BEN2 full, through their API and web demo); it is a different, proprietary product and is **not** included in or supported by Hasami.
+- **Model weights are not part of this repository.** They are downloaded on demand, from the original hosts, to your own cache (see [Download behavior](#download-behavior)). Hasami does not redistribute them.
+- **Each model keeps its own license.** The MIT license of Hasami's source code does not apply to the weights. If you redistribute a model, or build something on it, you must follow that model's license (for CC-BY-4.0: give credit to the author, link the license and indicate changes).
+- `span-4x-nomos` is not downloadable yet: it is listed so the catalog and its license are tracked, and it will be wired up in the upscaling phase.
+- Always check the current license of a model before redistributing it or its outputs.
 
 ### Download behavior
 
@@ -139,14 +153,6 @@ The source code is MIT. **Model weights are never stored in this repository** (`
 - `hasami models download <id>` always prints the computed SHA-256.
 - Hugging Face URLs must be of the form `/resolve/<commit>/<file>` and match the entry's `revision` (a full 40-character commit, never `main`). `models.json` is rejected otherwise.
 - CI runs on `v*` tags too. On a tag (`GITHUB_REF=refs/tags/*`) a test fails if any catalog entry still contains a `TODO_VERIFY_*` placeholder, so a release cannot ship with unpinned models.
-
-| ID              | Task                 | License   | Commercial use       | Default | Source                                                  |
-|-----------------|----------------------|-----------|----------------------|---------|---------------------------------------------------------|
-| `ben2-base`     | `background_removal` | MIT       | Yes                  | Yes     | [PramaLLC/BEN2](https://huggingface.co/PramaLLC/BEN2) (`BEN2_Base.onnx`) |
-| `birefnet-lite` | `background_removal` | MIT       | Yes                  | No      | [onnx-community/BiRefNet_lite-ONNX](https://huggingface.co/onnx-community/BiRefNet_lite-ONNX), export of [ZhengPeng7/BiRefNet](https://github.com/ZhengPeng7/BiRefNet) |
-| `span-4x-nomos` | `upscale`            | CC-BY-4.0 | Yes, with attribution | Yes    | OpenModelDB/4xNomosUni_span_multijpg (Phase 2, no artifact pinned yet) |
-
-Always check the current license of a model before redistributing it or its outputs.
 
 ### Model I/O contract (`schema_version` 2)
 
@@ -233,4 +239,4 @@ The test suite needs no network access and no model files. End-to-end inference 
 
 ## License
 
-Source code: [MIT](LICENSE), Copyright 2026 Dylan Casani. Models keep their original licenses.
+Source code: [MIT](LICENSE), Copyright 2026 `<NOMBRE_TITULAR>` (TODO: the copyright holder's name is pending confirmation). Models keep their original licenses; see [NOTICE](NOTICE).

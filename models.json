@@ -62,7 +62,7 @@
       "sha256": "TODO_VERIFY_SHA256",
       "size_bytes": null,
       "scale": 4,
-      "attribution": "4xNomosUni_span_multijpg (OpenModelDB) - CC-BY-4.0. Attribution is required when redistributing results or the model.",
+      "attribution": "4xNomosUni_span_multijpg by Helaman, via OpenModelDB (https://openmodeldb.info/models/4x-NomosUni-span-multijpg), licensed CC-BY-4.0 (https://creativecommons.org/licenses/by/4.0/). Credit is required; indicate any changes.",
       "notes": "Planned for Phase 2. 4x upscaler; CC-BY-4.0 requires attribution."
     }
   ]
