@@ -53,7 +53,7 @@ hasami cut <INPUT> [--out <PATH>] [--format png|webp] [--quality 90]
 | `INPUT`       | A single image, or a folder (every `jpg`, `jpeg`, `png`, `webp` inside; not recursive)   |
 | `--out`       | Output file, or an output folder (existing, or ending in `/`). Created if needed         |
 | `--format`    | `png` (default) or `webp`. If omitted it is deduced from the extension of `--out`        |
-| `--quality`   | 1-100, WebP only. `100` switches to lossless WebP. PNG is always lossless                |
+| `--quality`   | 1-100, WebP only, default 90. `100` switches to lossless WebP. PNG is always lossless    |
 | `--trim`      | Crop the canvas to the bounding box of the non-transparent pixels                        |
 | `--padding`   | Extra margin in pixels around the subject (requires `--trim`)                            |
 | `--bg`        | `transparent` (default) or a hex color (`#ffffff`, `fff`) to composite onto              |
@@ -67,6 +67,7 @@ Output rules:
 - In folder mode a failing image does not stop the batch; the command reports the failures at the end and exits with an error code.
 - Formats are detected from file contents, so a `.jpg` that is really a PNG still loads.
 - **EXIF orientation is applied on load**, before any processing, so photos stored sideways by phones and cameras are segmented (and exported) the way you see them. Supported for JPEG, PNG (`eXIf`) and WebP.
+- WebP keeps the alpha channel (compressed losslessly) at any `--quality`.
 - **No metadata is written to the output.** Files are encoded from raw pixels, so EXIF, GPS location, XMP and ICC profiles from the original are never copied. Pixel colors are written as is, without an ICC profile.
 
 ### Other commands
@@ -210,6 +211,14 @@ The background-removal pipeline (`pipeline::cut::cut_background`):
 5. Optionally crop to the subject's bounding box plus padding, and optionally composite onto a solid color.
 
 `CutSession` wraps a session and implements the `auto` fallback: if WebGPU fails during inference, it rebuilds the session on CPU and retries the same image.
+
+## Build requirements
+
+- A Rust toolchain (edition 2024, Rust 1.92 or newer).
+- A **C compiler** (`gcc`/`clang`, or MSVC on Windows). WebP export uses [libwebp](https://developers.google.com/speed/webp) through the `webp` crate, which compiles the bundled C sources at build time; no system `libwebp` is needed. The pure-Rust WebP encoder in the `image` crate only supports lossless output, so it cannot honor `--quality`.
+  - Ubuntu/Debian: `sudo apt install build-essential` (already present on GitHub's `ubuntu-latest` runners, which is what CI uses).
+  - Fedora: `sudo dnf install gcc`.
+- Network access at build time: `ort` downloads the ONNX Runtime and Dawn (WebGPU) binaries once and caches them.
 
 ## Development
 

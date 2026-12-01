@@ -276,40 +276,89 @@ mod tests {
         }
     }
 
-    #[test]
-    fn webp_lossy_quality_affects_size_and_keeps_alpha() {
-        // Imagen con ruido para que la calidad se note en el tamaño.
-        let img = RgbaImage::from_fn(96, 96, |x, y| {
+    /// 96x96 con ruido (para que la calidad se note en el tamaño) y un alfa con degradado:
+    /// opaco a la izquierda, transparente a la derecha y valores intermedios en medio.
+    fn noisy_with_alpha() -> RgbaImage {
+        RgbaImage::from_fn(96, 96, |x, y| {
             let n = x
                 .wrapping_mul(2_654_435_761)
                 .wrapping_add(y.wrapping_mul(40_503))
                 >> 7;
-            Rgba([
-                n as u8,
-                (n >> 3) as u8,
-                (n >> 5) as u8,
-                if x < 48 { 255 } else { 0 },
-            ])
-        });
-        let size = |quality| {
-            encode_image(
-                &img,
-                &ExportOptions {
-                    format: ExportFormat::Webp,
-                    quality,
-                },
+            let alpha = match x {
+                0..32 => 255,
+                32..64 => (255 - (x - 32) * 8) as u8, // 255 -> 7
+                _ => 0,
+            };
+            Rgba([n as u8, (n >> 3) as u8, (n >> 5) as u8, alpha])
+        })
+    }
+
+    fn webp_at(img: &RgbaImage, quality: u8) -> Vec<u8> {
+        encode_image(
+            img,
+            &ExportOptions {
+                format: ExportFormat::Webp,
+                quality,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn webp_quality_changes_the_file_size() {
+        let img = noisy_with_alpha();
+        let (q50, q95) = (webp_at(&img, 50), webp_at(&img, 95));
+        assert!(
+            q50.len() < q95.len(),
+            "q50 {} !< q95 {}",
+            q50.len(),
+            q95.len()
+        );
+        // Y la calidad por defecto (90) queda entre ambas.
+        let q90 = webp_at(&img, ExportOptions::default().quality);
+        assert!(q50.len() < q90.len() && q90.len() < q95.len());
+    }
+
+    #[test]
+    fn webp_default_quality_is_90() {
+        assert_eq!(ExportOptions::default().quality, 90);
+    }
+
+    #[test]
+    fn webp_keeps_alpha_at_any_quality_including_intermediate_values() {
+        let img = noisy_with_alpha();
+        for quality in [10, 50, 95] {
+            let decoded = image::load_from_memory_with_format(
+                &webp_at(&img, quality),
+                image::ImageFormat::WebP,
             )
             .unwrap()
-        };
-        let (low, high) = (size(20), size(95));
-        assert!(low.len() < high.len(), "{} !< {}", low.len(), high.len());
-
-        let decoded = image::load_from_memory_with_format(&high, image::ImageFormat::WebP)
-            .unwrap()
             .to_rgba8();
-        assert_eq!(decoded.dimensions(), (96, 96));
-        assert_eq!(decoded.get_pixel(10, 10)[3], 255);
-        assert_eq!(decoded.get_pixel(80, 10)[3], 0);
+            assert_eq!(decoded.dimensions(), (96, 96));
+            // libwebp comprime el alfa sin pérdida por defecto: coincide exactamente.
+            for y in [0, 40, 95] {
+                for x in 0..96 {
+                    assert_eq!(
+                        decoded.get_pixel(x, y)[3],
+                        img.get_pixel(x, y)[3],
+                        "calidad {quality}, píxel ({x}, {y})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn webp_is_actually_lossy_below_100() {
+        let img = noisy_with_alpha();
+        let decoded =
+            image::load_from_memory_with_format(&webp_at(&img, 50), image::ImageFormat::WebP)
+                .unwrap()
+                .to_rgba8();
+        // Dentro de la zona opaca el color cambia (compresión con pérdida)...
+        let differs =
+            (0..32).any(|x| decoded.get_pixel(x, 20).0[..3] != img.get_pixel(x, 20).0[..3]);
+        assert!(differs, "q50 debería alterar el RGB");
     }
 
     #[test]
