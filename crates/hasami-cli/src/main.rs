@@ -12,6 +12,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use hasami_core::{
     Backend, Config, Device, FsModelManager, ModelEntry, ModelManager, ModelTask,
     doctor::{self, BackendTiming},
+    download,
     models::{DownloadProgress, ModelStatus},
     pipeline::{
         cut::{Background, CutOptions, CutSession},
@@ -718,6 +719,12 @@ async fn cmd_models(config: Config, cmd: ModelsCommand) -> Result<()> {
                 let downloaded = match manager.status(&m.id)? {
                     ModelStatus::Installed { .. } => "si",
                     ModelStatus::NotInstalled if !m.is_downloadable() => "no (sin URL)",
+                    // Una descarga interrumpida deja un `.part` que `download` reanuda.
+                    ModelStatus::NotInstalled
+                        if download::part_path(&manager.local_path(&m.id)?).exists() =>
+                    {
+                        "parcial (reanudable)"
+                    }
                     ModelStatus::NotInstalled => "no",
                 };
                 rows.push(vec![
@@ -750,9 +757,10 @@ async fn cmd_models(config: Config, cmd: ModelsCommand) -> Result<()> {
                     "el SHA-256 NO coincide con models.json (esperado {expected}); \
                      vuelve a descargarlo con `hasami models download {id} --force`"
                 ),
-                None => println!(
-                    "Verificación: models.json no tiene sha256 para `{id}`; fija el valor \
-                     anterior en el campo `sha256`"
+                None => eprintln!(
+                    "AVISO: modelo SIN VERIFICAR. models.json no tiene un sha256 real para `{id}`, \
+                     así que la integridad no se ha comprobado. Si confías en el origen, fija el \
+                     SHA-256 de arriba en el campo `sha256`."
                 ),
             }
         }

@@ -13,15 +13,14 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
 
 use crate::{
     config::Config,
+    download::{self, DownloadPolicy},
     error::{HasamiError, Result},
 };
 
@@ -32,6 +31,39 @@ pub const SUPPORTED_SCHEMA_VERSION: u32 = 2;
 pub const PLACEHOLDER_SHA256: &str = "TODO_VERIFY_SHA256";
 /// Valor marcador: la URL de descarga aún no se ha verificado.
 pub const PLACEHOLDER_URL: &str = "TODO_VERIFY_URL";
+
+/// Comprueba que una URL de descarga apunta a una revisión inmutable.
+///
+/// En Hugging Face debe ser `/<owner>/<repo>/resolve/<revision>/<archivo>` con `<revision>` igual
+/// al `revision` del catálogo y siendo un commit completo (40 hex); `main`/`master` no valen
+/// porque el contenido cambiaría bajo los pies del SHA-256.
+fn check_pinned_url(url: &str, revision: &str) -> std::result::Result<(), String> {
+    if ["main", "master"].iter().any(|branch| {
+        url.contains(&format!("/resolve/{branch}/")) || url.contains(&format!("/raw/{branch}/"))
+    }) {
+        return Err("apunta a una rama (`main`/`master`), usa `/resolve/<commit>/`".into());
+    }
+    let Some(path) = url.strip_prefix("https://huggingface.co/") else {
+        return Ok(()); // Otros orígenes: solo se descartan las ramas obvias.
+    };
+    let segments: Vec<&str> = path.split('/').collect();
+    let [_owner, _repo, "resolve", url_revision, _file, ..] = segments.as_slice() else {
+        return Err(
+            "en Hugging Face debe ser `/<owner>/<repo>/resolve/<revision>/<archivo>`".into(),
+        );
+    };
+    if *url_revision != revision {
+        return Err(format!(
+            "la revisión de la URL (`{url_revision}`) no coincide con `revision` (`{revision}`)"
+        ));
+    }
+    if url_revision.len() != 40 || !url_revision.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "`{url_revision}` no es un commit completo de 40 caracteres hexadecimales"
+        ));
+    }
+    Ok(())
+}
 
 /// `schema_version` declarado en un JSON, sin exigir que el resto sea válido.
 fn declared_schema_version(json: &str) -> Option<u32> {
@@ -306,6 +338,25 @@ impl ModelCatalog {
             .map_err(|e| HasamiError::InvalidCatalog(format!("{}: {e}", path.display())))
     }
 
+    /// Campos que aún son placeholder (`sha256`, `download_url`, `revision`), como `id.campo`.
+    ///
+    /// Un catálogo así no está listo para publicar una versión (ver el test de release).
+    pub fn unpinned_fields(&self) -> Vec<String> {
+        let mut missing = Vec::new();
+        for m in &self.models {
+            if !m.has_verified_sha256() {
+                missing.push(format!("{}.sha256 = {}", m.id, m.sha256));
+            }
+            if !m.has_verified_url() {
+                missing.push(format!("{}.download_url = {}", m.id, m.download_url));
+            }
+            if m.revision.starts_with("TODO_") {
+                missing.push(format!("{}.revision = {}", m.id, m.revision));
+            }
+        }
+        missing
+    }
+
     pub fn get(&self, id: &str) -> Result<&ModelEntry> {
         self.models
             .iter()
@@ -375,6 +426,11 @@ impl ModelCatalog {
             }
             if m.has_verified_url() && !m.download_url.starts_with("https://") {
                 return bad(format!("`{}`: `download_url` debe usar https", m.id));
+            }
+            if m.has_verified_url()
+                && let Err(why) = check_pinned_url(&m.download_url, &m.revision)
+            {
+                return bad(format!("`{}`: `download_url` no está fijada: {why}", m.id));
             }
             if m.task == ModelTask::Upscale && m.scale.is_none_or(|s| s < 2) {
                 return bad(format!(
@@ -482,6 +538,7 @@ pub struct FsModelManager {
     config: Config,
     catalog: ModelCatalog,
     client: reqwest::Client,
+    policy: DownloadPolicy,
     progress: Option<ProgressCallback>,
 }
 
@@ -496,18 +553,22 @@ impl fmt::Debug for FsModelManager {
 
 impl FsModelManager {
     pub fn new(config: Config, catalog: ModelCatalog) -> Self {
-        let client = reqwest::Client::builder()
-            .user_agent(concat!("hasami/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(30))
-            .read_timeout(Duration::from_secs(60))
-            .build()
-            .unwrap_or_default();
+        let policy = DownloadPolicy::default();
         Self {
             config,
             catalog,
-            client,
+            client: policy.client(),
+            policy,
             progress: None,
         }
+    }
+
+    /// Cambia timeouts y política de reintentos de las descargas.
+    #[must_use]
+    pub fn with_policy(mut self, policy: DownloadPolicy) -> Self {
+        self.client = policy.client();
+        self.policy = policy;
+        self
     }
 
     /// Carga el catálogo (override de usuario o embebido) a partir de la configuración.
@@ -539,99 +600,8 @@ impl FsModelManager {
     }
 
     async fn download_to(&self, entry: &ModelEntry, dest: &Path) -> Result<(String, u64)> {
-        let mk_err = |source| HasamiError::Download {
-            id: entry.id.clone(),
-            source,
-        };
-
-        let mut response = self
-            .client
-            .get(&entry.download_url)
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(mk_err)?;
-        let total = response.content_length().or(entry.size_bytes);
-
-        let part = dest.with_extension("onnx.part");
-        let mut file = tokio::fs::File::create(&part)
-            .await
-            .map_err(|e| HasamiError::io(&part, e))?;
-        let mut hasher = Sha256::new();
-        let mut downloaded = 0u64;
-        let mut last_notified = 0u64;
-        let mut last_logged_decile = 0u8;
-
-        // Hash en streaming: no se carga el modelo completo en memoria.
-        let result: Result<()> = async {
-            while let Some(chunk) = response.chunk().await.map_err(mk_err)? {
-                hasher.update(&chunk);
-                file.write_all(&chunk)
-                    .await
-                    .map_err(|e| HasamiError::io(&part, e))?;
-                downloaded += chunk.len() as u64;
-
-                // Notifica como mucho cada ~256 KiB para no saturar la salida.
-                if downloaded - last_notified >= 256 * 1024 {
-                    last_notified = downloaded;
-                    let progress = DownloadProgress {
-                        id: entry.id.clone(),
-                        downloaded,
-                        total,
-                        finished: false,
-                    };
-                    if let Some(pct) = progress.percent() {
-                        let decile = pct / 10;
-                        if decile > last_logged_decile {
-                            last_logged_decile = decile;
-                            tracing::info!(model = %entry.id, percent = pct, "descargando");
-                        }
-                    }
-                    self.notify(&progress);
-                }
-            }
-            file.flush().await.map_err(|e| HasamiError::io(&part, e))?;
-            Ok(())
-        }
-        .await;
-        drop(file);
-
-        if let Err(e) = result {
-            let _ = tokio::fs::remove_file(&part).await;
-            return Err(e);
-        }
-
-        self.notify(&DownloadProgress {
-            id: entry.id.clone(),
-            downloaded,
-            total,
-            finished: true,
-        });
-
-        let actual = to_hex(&hasher.finalize());
-        if entry.has_verified_sha256() {
-            if actual != entry.sha256 {
-                let _ = tokio::fs::remove_file(&part).await;
-                return Err(HasamiError::ChecksumMismatch {
-                    id: entry.id.clone(),
-                    expected: entry.sha256.clone(),
-                    actual,
-                });
-            }
-            tracing::info!(model = %entry.id, sha256 = %actual, "SHA-256 verificado");
-        } else {
-            // Placeholder: se informa el hash para poder fijarlo en models.json.
-            tracing::warn!(
-                model = %entry.id,
-                sha256 = %actual,
-                "models.json no tiene sha256 verificado; fija este valor en `sha256`"
-            );
-        }
-
-        tokio::fs::rename(&part, dest)
-            .await
-            .map_err(|e| HasamiError::io(dest, e))?;
-        Ok((actual, downloaded))
+        let notify = |progress: &DownloadProgress| self.notify(progress);
+        download::download_file(&self.client, entry, dest, &self.policy, &notify).await
     }
 }
 
@@ -779,6 +749,8 @@ fn is_hex_sha256(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
@@ -1033,6 +1005,104 @@ mod tests {
     }
 
     #[test]
+    fn huggingface_urls_must_be_pinned_to_the_declared_commit() {
+        const COMMIT: &str = "e48a20765fb421d19dcdb0bf3cc61e802ca5ec8f";
+        let hf = |rev: &str| {
+            format!("https://huggingface.co/PramaLLC/BEN2/resolve/{rev}/BEN2_Base.onnx")
+        };
+
+        assert!(check_pinned_url(&hf(COMMIT), COMMIT).is_ok());
+        // Ramas: nunca.
+        for branch in ["main", "master"] {
+            assert!(check_pinned_url(&hf(branch), branch).is_err(), "{branch}");
+        }
+        // La URL y `revision` deben coincidir.
+        assert!(check_pinned_url(&hf(COMMIT), "otro").is_err());
+        // Un commit abreviado o una etiqueta no son suficientes.
+        assert!(check_pinned_url(&hf("e48a207"), "e48a207").is_err());
+        assert!(check_pinned_url(&hf("v1.0"), "v1.0").is_err());
+        // Forma inesperada.
+        assert!(check_pinned_url("https://huggingface.co/PramaLLC/BEN2", COMMIT).is_err());
+        assert!(check_pinned_url("https://huggingface.co/a/b/blob/x/f.onnx", COMMIT).is_err());
+        // Otros orígenes: solo se rechazan las ramas obvias.
+        assert!(check_pinned_url("https://example.com/m.onnx", "r1").is_ok());
+        assert!(check_pinned_url("https://example.com/resolve/main/m.onnx", "r1").is_err());
+    }
+
+    #[test]
+    fn catalog_rejects_unpinned_huggingface_urls() {
+        let base = ModelCatalog::embedded().unwrap();
+        let mut c = base.clone();
+        c.models[0].download_url =
+            "https://huggingface.co/PramaLLC/BEN2/resolve/main/BEN2_Base.onnx".into();
+        assert!(c.validate().is_err(), "/main/");
+
+        let mut c = base;
+        c.models[0].revision = "0000000000000000000000000000000000000000".into();
+        assert!(c.validate().is_err(), "revision distinta de la URL");
+    }
+
+    #[test]
+    fn every_embedded_huggingface_url_is_pinned() {
+        for m in &ModelCatalog::embedded().unwrap().models {
+            if m.download_url.contains("huggingface.co") {
+                assert!(
+                    m.download_url
+                        .contains(&format!("/resolve/{}/", m.revision)),
+                    "{}: URL sin revisión fijada",
+                    m.id
+                );
+                assert!(!m.download_url.contains("/main/"), "{}", m.id);
+            }
+        }
+    }
+
+    #[test]
+    fn unpinned_fields_lists_placeholders() {
+        let mut c = ModelCatalog::embedded().unwrap();
+        c.models.retain(|m| m.id != "span-4x-nomos");
+        assert!(c.unpinned_fields().is_empty(), "{:?}", c.unpinned_fields());
+
+        c.models[0].sha256 = PLACEHOLDER_SHA256.into();
+        c.models[1].download_url = PLACEHOLDER_URL.into();
+        c.models[1].revision = "TODO_VERIFY_REVISION".into();
+        let missing = c.unpinned_fields();
+        assert_eq!(missing.len(), 3, "{missing:?}");
+        assert!(missing[0].starts_with("ben2-base.sha256"));
+    }
+
+    /// `true` si el workflow corre sobre una etiqueta de versión (`refs/tags/*`).
+    fn is_release_ref(github_ref: Option<&str>) -> bool {
+        github_ref.is_some_and(|r| r.starts_with("refs/tags/"))
+    }
+
+    #[test]
+    fn release_ref_detection() {
+        assert!(is_release_ref(Some("refs/tags/v0.2.0")));
+        assert!(!is_release_ref(Some("refs/heads/main")));
+        assert!(!is_release_ref(Some("refs/pull/3/merge")));
+        assert!(!is_release_ref(None));
+    }
+
+    /// Bloquea publicar una versión con modelos sin fijar (`TODO_VERIFY_*`).
+    ///
+    /// Solo actúa cuando el workflow corre sobre una etiqueta (`GITHUB_REF=refs/tags/...`);
+    /// en ramas y PRs los placeholders están permitidos.
+    #[test]
+    fn release_tags_require_a_fully_pinned_catalog() {
+        let github_ref = std::env::var("GITHUB_REF").ok();
+        if !is_release_ref(github_ref.as_deref()) {
+            return;
+        }
+        let missing = ModelCatalog::embedded().unwrap().unpinned_fields();
+        assert!(
+            missing.is_empty(),
+            "no se puede publicar {}: models.json aún tiene placeholders: {missing:#?}",
+            github_ref.unwrap_or_default()
+        );
+    }
+
+    #[test]
     fn outdated_user_catalog_is_ignored_in_favor_of_the_embedded_one() {
         let tmp = tempfile::tempdir().unwrap();
         let config = Config::with_data_dir(tmp.path());
@@ -1183,7 +1253,7 @@ mod tests {
 
         let path = mgr.ensure_model("ben2-base").await.unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), body);
-        assert!(!path.with_extension("onnx.part").exists());
+        assert!(!download::part_path(&path).exists());
 
         let events = events.lock().unwrap();
         assert!(events.len() >= 2, "debe haber notificaciones de progreso");
@@ -1207,7 +1277,7 @@ mod tests {
         assert!(matches!(err, HasamiError::ChecksumMismatch { .. }), "{err}");
         let path = mgr.local_path("ben2-base").unwrap();
         assert!(!path.exists(), "el archivo corrupto se elimina");
-        assert!(!path.with_extension("onnx.part").exists());
+        assert!(!download::part_path(&path).exists());
     }
 
     #[tokio::test]
@@ -1237,12 +1307,16 @@ mod tests {
             "http://127.0.0.1:9/m.onnx".into(),
             PLACEHOLDER_SHA256,
         );
+        let mgr = mgr.with_policy(DownloadPolicy {
+            base_delay: Duration::from_millis(1),
+            ..DownloadPolicy::default()
+        });
         assert!(matches!(
             mgr.ensure_model("ben2-base").await,
             Err(HasamiError::Download { .. })
         ));
         let path = mgr.local_path("ben2-base").unwrap();
-        assert!(!path.exists() && !path.with_extension("onnx.part").exists());
+        assert!(!path.exists() && !download::part_path(&path).exists());
     }
 
     #[tokio::test]

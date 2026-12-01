@@ -124,7 +124,17 @@ Prints the ONNX Runtime build, the compiled features, whether the WebGPU and CPU
 
 ## Models and licenses
 
-The source code is MIT. **Model weights are never stored in this repository** (`*.onnx` is git-ignored). They are downloaded on demand to the user cache from the URLs in [`models.json`](models.json), pinned to a specific revision, and checked against the SHA-256 recorded there. A mismatching download is deleted. If a catalog entry still has the `TODO_VERIFY_SHA256` placeholder, the download is kept and the computed SHA-256 is printed so you can pin it.
+The source code is MIT. **Model weights are never stored in this repository** (`*.onnx` is git-ignored). They are downloaded on demand to the user cache from the URLs in [`models.json`](models.json), pinned to a specific revision, and checked against the SHA-256 recorded there.
+
+### Download behavior
+
+- Bytes are written to `<file>.part`; only after the SHA-256 of the complete file is verified is it renamed atomically to its final name. A `.part` file is never treated as an installed model (`hasami models list` shows it as `parcial (reanudable)`).
+- An interrupted download is resumed with an HTTP `Range` request when the server supports it (and the catalog has a real SHA-256 to validate the result). Otherwise it restarts from zero.
+- Connect and read timeouts are enforced, and transient failures (network errors, `408`, `429`, `5xx`) are retried up to 3 attempts with exponential backoff (1 s, 2 s). Other HTTP errors such as `404` fail immediately.
+- A real SHA-256 that does not match deletes the partial file and fails; the model is never installed. If an entry still has the `TODO_VERIFY_SHA256` placeholder, the file is kept, the computed SHA-256 is printed and a warning says the model is **unverified**.
+- `hasami models download <id>` always prints the computed SHA-256.
+- Hugging Face URLs must be of the form `/resolve/<commit>/<file>` and match the entry's `revision` (a full 40-character commit, never `main`). `models.json` is rejected otherwise.
+- CI runs on `v*` tags too. On a tag (`GITHUB_REF=refs/tags/*`) a test fails if any catalog entry still contains a `TODO_VERIFY_*` placeholder, so a release cannot ship with unpinned models.
 
 | ID              | Task                 | License   | Commercial use       | Default | Source                                                  |
 |-----------------|----------------------|-----------|----------------------|---------|---------------------------------------------------------|

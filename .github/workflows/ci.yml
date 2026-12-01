@@ -3,6 +3,9 @@ name: CI
 on:
   push:
     branches: [main]
+    # Las etiquetas de versión también pasan por CI: ahí el test de release exige que
+    # models.json no tenga placeholders (TODO_VERIFY_*).
+    tags: ["v*"]
   pull_request:
 
 env:

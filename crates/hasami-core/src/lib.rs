@@ -11,6 +11,7 @@
 
 pub mod config;
 pub mod doctor;
+pub mod download;
 pub mod error;
 pub mod models;
 pub mod pipeline;

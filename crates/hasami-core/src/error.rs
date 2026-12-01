@@ -57,6 +57,13 @@ pub enum HasamiError {
         actual: String,
     },
 
+    #[error("descarga de `{id}` incompleta: {received} de {expected} bytes")]
+    DownloadIncomplete {
+        id: String,
+        received: u64,
+        expected: u64,
+    },
+
     #[error("fallo de red al descargar `{id}`: {source}")]
     Download {
         id: String,
