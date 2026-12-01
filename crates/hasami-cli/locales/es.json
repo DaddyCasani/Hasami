@@ -104,5 +104,16 @@
   "models.verification_ok": "Verificación: OK (coincide con models.json)",
   "models.err_sha_mismatch": "El SHA-256 NO coincide con models.json (esperado {expected}); vuelve a descargarlo con `hasami models download {id} --force`",
   "models.warn_unverified": "AVISO: modelo SIN VERIFICAR. models.json no tiene un sha256 real para `{id}`, así que no se ha comprobado su integridad. Si confías en el origen, fija el SHA-256 de arriba en el campo `sha256`.",
-  "models.verify_ok": "{id}: el SHA-256 es correcto"
+  "models.verify_ok": "{id}: el SHA-256 es correcto",
+  "doctor.bench_header_upscale": "Benchmark con `{id}` (imagen sintética de {size}x{size}; cada ejecución = un escalado 4x completo):",
+  "doctor.upscale_missing": "El modelo de escalado `{id}` no está instalado: se omite su benchmark. Indica un archivo local con --upscale-model-path <archivo>.",
+  "doctor.save_hint": "Ejecuta `hasami doctor --save` para recordar el dispositivo más rápido de cada tarea (`--device auto` lo seguirá).",
+  "doctor.save_nothing": "No se midió nada, así que no se guardó ninguna preferencia.",
+  "doctor.saved": "Preferencias de dispositivo guardadas en {path}:",
+  "doctor.saved_task": "  {task}: {device}",
+  "device.using_saved_cpu": "Usando el dispositivo guardado por `hasami doctor --save` para {task}: cpu. Pasa --device gpu para cambiarlo.",
+  "device.using_saved_gpu": "Usando el dispositivo guardado por `hasami doctor --save` para {task}: gpu (si falla, pasa a la CPU). Pasa --device cpu para cambiarlo.",
+  "device.prefs_unreadable": "Aviso: no se pudieron leer las preferencias de dispositivo guardadas en {path}; se ignoran. Ejecuta `hasami doctor --save` para escribirlas de nuevo.",
+  "task.background_removal": "quitafondos",
+  "task.upscale": "escalado"
 }

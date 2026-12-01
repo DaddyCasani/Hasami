@@ -104,5 +104,16 @@
   "models.verification_ok": "Verification: OK (matches models.json)",
   "models.err_sha_mismatch": "The SHA-256 does NOT match models.json (expected {expected}); download it again with `hasami models download {id} --force`",
   "models.warn_unverified": "WARNING: UNVERIFIED model. models.json has no real sha256 for `{id}`, so its integrity has not been checked. If you trust the source, pin the SHA-256 above in the `sha256` field.",
-  "models.verify_ok": "{id}: SHA-256 is correct"
+  "models.verify_ok": "{id}: SHA-256 is correct",
+  "doctor.bench_header_upscale": "Benchmark with `{id}` (synthetic {size}x{size} image; each run = a full 4x upscale):",
+  "doctor.upscale_missing": "Upscaling model `{id}` is not installed: skipping its benchmark. Pass a local file with --upscale-model-path <file>.",
+  "doctor.save_hint": "Run `hasami doctor --save` to remember the faster device for each task (`--device auto` then follows it).",
+  "doctor.save_nothing": "Nothing was measured, so no preference was saved.",
+  "doctor.saved": "Saved device preferences to {path}:",
+  "doctor.saved_task": "  {task}: {device}",
+  "device.using_saved_cpu": "Using the device saved by `hasami doctor --save` for {task}: cpu. Pass --device gpu to override it.",
+  "device.using_saved_gpu": "Using the device saved by `hasami doctor --save` for {task}: gpu (it falls back to the CPU if it fails). Pass --device cpu to override it.",
+  "device.prefs_unreadable": "Warning: the saved device preferences in {path} could not be read; ignoring them. Run `hasami doctor --save` to write them again.",
+  "task.background_removal": "background removal",
+  "task.upscale": "upscaling"
 }

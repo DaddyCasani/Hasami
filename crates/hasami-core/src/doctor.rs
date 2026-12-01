@@ -10,8 +10,11 @@ use image::{DynamicImage, Rgb, RgbImage};
 use crate::{
     config::Device,
     error::{HasamiError, Result},
-    models::SegmentationSpec,
-    pipeline::cut::{CutOptions, CutSession},
+    models::{SegmentationSpec, UpscaleSpec},
+    pipeline::{
+        cut::{CutOptions, CutSession},
+        upscale::{UpscaleOptions, UpscaleSession},
+    },
     runtime::Backend,
 };
 
@@ -37,6 +40,29 @@ impl BackendTiming {
             return Duration::ZERO;
         }
         self.steady.iter().sum::<Duration>() / self.steady.len() as u32
+    }
+}
+
+/// How much faster (as a fraction of the CPU time) the GPU must be to be recommended: below
+/// this a tie goes to the CPU, which has no warm-up, no driver dependency and no buffer limits.
+pub const GPU_MARGIN: f64 = 0.10;
+
+/// The device to save for a task, from the timings measured for it.
+///
+/// Uses the **steady** mean (the first run includes one-off shader compilation). `None` if no
+/// backend produced a timing.
+pub fn recommend(timings: &[BackendTiming]) -> Option<Device> {
+    let steady = |backend: Backend| {
+        timings
+            .iter()
+            .find(|t| t.backend == backend)
+            .map(|t| t.steady_mean().as_secs_f64())
+    };
+    match (steady(Backend::WebGpu), steady(Backend::Cpu)) {
+        (Some(gpu), Some(cpu)) if gpu < cpu * (1.0 - GPU_MARGIN) => Some(Device::Gpu),
+        (Some(_), Some(_)) | (None, Some(_)) => Some(Device::Cpu),
+        (Some(_), None) => Some(Device::Gpu),
+        (None, None) => None,
     }
 }
 
@@ -97,10 +123,121 @@ pub fn benchmark(
     })
 }
 
+/// Like [`benchmark`], for an upscaling model: each run upscales `image` by the model's native
+/// factor (a single tile if the image fits in one), with Lanczos alpha so only the network is
+/// measured.
+pub fn benchmark_upscale(
+    model_path: &Path,
+    spec: &UpscaleSpec,
+    device: Device,
+    image: &DynamicImage,
+) -> Result<BackendTiming> {
+    if device == Device::Auto {
+        return Err(HasamiError::InvalidOptions(
+            "benchmark needs an explicit backend (gpu or cpu)".into(),
+        ));
+    }
+    let started = Instant::now();
+    let mut session = UpscaleSession::open(model_path, device, spec)?;
+    let session_create = started.elapsed();
+
+    let input = image.to_rgba8();
+    let opts = UpscaleOptions {
+        scale: spec.scale,
+        ..UpscaleOptions::default()
+    };
+    let mut run = || -> Result<Duration> {
+        let started = Instant::now();
+        session.upscale(&input, &opts, &mut |_| {})?;
+        Ok(started.elapsed())
+    };
+    let first_run = run()?;
+    let steady = (0..STEADY_RUNS)
+        .map(|_| run())
+        .collect::<Result<Vec<_>>>()?;
+
+    Ok(BackendTiming {
+        backend: session.backend(),
+        session_create,
+        first_run,
+        steady,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{models::Dtype, probe::testing};
+    use crate::{
+        models::{Dtype, ModelDtypes},
+        probe::{UpsampleMode, testing, upsample},
+    };
+
+    fn timing(backend: Backend, steady_ms: u64) -> BackendTiming {
+        BackendTiming {
+            backend,
+            session_create: Duration::ZERO,
+            first_run: Duration::from_secs(5),
+            steady: vec![Duration::from_millis(steady_ms); 3],
+        }
+    }
+
+    #[test]
+    fn the_recommendation_follows_the_steady_time_with_a_margin() {
+        let rec = |gpu: Option<u64>, cpu: Option<u64>| {
+            let mut t = Vec::new();
+            t.extend(gpu.map(|ms| timing(Backend::WebGpu, ms)));
+            t.extend(cpu.map(|ms| timing(Backend::Cpu, ms)));
+            recommend(&t)
+        };
+        assert_eq!(
+            rec(Some(500), Some(1000)),
+            Some(Device::Gpu),
+            "clearly faster"
+        );
+        assert_eq!(
+            rec(Some(950), Some(1000)),
+            Some(Device::Cpu),
+            "within the margin"
+        );
+        assert_eq!(rec(Some(2000), Some(1000)), Some(Device::Cpu), "slower");
+        assert_eq!(rec(None, Some(1000)), Some(Device::Cpu), "no WebGPU");
+        assert_eq!(
+            rec(Some(1000), None),
+            Some(Device::Gpu),
+            "only the GPU worked"
+        );
+        assert_eq!(rec(None, None), None);
+        // The one-off first run is ignored: a slow first GPU run does not count against it.
+        let mut gpu = timing(Backend::WebGpu, 100);
+        gpu.first_run = Duration::from_secs(60);
+        assert_eq!(
+            recommend(&[gpu, timing(Backend::Cpu, 1000)]),
+            Some(Device::Gpu)
+        );
+    }
+
+    #[test]
+    fn benchmark_upscale_measures_cpu_with_a_synthetic_model_and_rejects_auto() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("up.onnx");
+        std::fs::write(
+            &path,
+            upsample(4, UpsampleMode::Nearest, Dtype::Fp32, Dtype::Fp32),
+        )
+        .unwrap();
+        let spec = UpscaleSpec {
+            scale: 4,
+            dtype: ModelDtypes {
+                input: Dtype::Fp32,
+                output: Dtype::Fp32,
+            },
+        };
+        let image = synthetic_image(48, 40);
+        let t = benchmark_upscale(&path, &spec, Device::Cpu, &image).unwrap();
+        assert_eq!(t.backend, Backend::Cpu);
+        assert_eq!(t.steady.len(), STEADY_RUNS);
+        assert!(benchmark_upscale(&path, &spec, Device::Auto, &image).is_err());
+    }
 
     #[test]
     fn steady_mean_is_the_average() {

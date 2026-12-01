@@ -7,11 +7,12 @@ use anyhow::{Result, bail};
 use clap::Args;
 use hasami_core::{
     Config, FsModelManager,
+    config::{TASK_BACKGROUND_REMOVAL, TASK_UPSCALE},
     pipeline::cut::{Background, CutOptions, auto_trim, composite_over},
 };
 
 use crate::{
-    CutFlags, Done, IoArgs, Plan, announce_skipped, cut_options, determine_format,
+    CutFlags, Done, IoArgs, Plan, announce_skipped, cut_options, determine_format, device_for,
     download_progress,
     i18n::t,
     load_image, open_cut_session, plan_jobs, run_batch,
@@ -72,7 +73,6 @@ impl ProcessArgs {
 
 pub async fn run(config: Config, args: ProcessArgs) -> Result<()> {
     args.validate()?;
-    let device = config.device;
     let manager = FsModelManager::from_config(config)?.with_progress(download_progress());
     let up_opts = match args.upscale {
         Some(scale) => {
@@ -91,6 +91,7 @@ pub async fn run(config: Config, args: ProcessArgs) -> Result<()> {
     announce_skipped(skipped_results);
 
     let mut cut_session = if args.cut {
+        let device = device_for(manager.config(), TASK_BACKGROUND_REMOVAL);
         Some(open_cut_session(&manager, device, args.flags.model.as_deref()).await?)
     } else {
         None
@@ -99,7 +100,7 @@ pub async fn run(config: Config, args: ProcessArgs) -> Result<()> {
         Some(_) => Some(
             upscale_cmd::open_session(
                 &manager,
-                device,
+                device_for(manager.config(), TASK_UPSCALE),
                 args.upscale_model.as_deref(),
                 args.tuning.model_path.as_deref(),
             )

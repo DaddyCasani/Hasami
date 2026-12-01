@@ -17,6 +17,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use hasami_core::{
     Backend, Config, Device, FsModelManager, ModelEntry, ModelManager, ModelTask,
+    config::{Preferences, TASK_BACKGROUND_REMOVAL, TASK_UPSCALE},
     doctor::{self, BackendTiming},
     download,
     imageio::IccOutcome,
@@ -119,6 +120,16 @@ struct DoctorArgs {
     /// Model to measure with (must be downloaded). Defaults to the `background_removal` model.
     #[arg(short, long)]
     model: Option<String>,
+
+    /// Also measure an upscaling model from this local ONNX file (by default the catalog's
+    /// upscaling model is measured if it is downloaded).
+    #[arg(long, value_name = "FILE")]
+    upscale_model_path: Option<PathBuf>,
+
+    /// Save the faster device of each measured task to the user's preferences. `--device auto`
+    /// then follows it (an explicit `--device` never does).
+    #[arg(long)]
+    save: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -890,8 +901,51 @@ fn announce_skipped(skipped_results: usize) {
     }
 }
 
+/// The device for `task`: the requested one, or, for `auto`, the one saved by
+/// `hasami doctor --save`. Returns the notice to show when a saved preference decided it.
+fn resolve_device(config: &Config, task: &str) -> (Device, Option<String>) {
+    if config.device != Device::Auto {
+        return (config.device, None);
+    }
+    let prefs = match Preferences::load(&config.preferences_path()) {
+        Ok(prefs) => prefs,
+        Err(_) => {
+            let notice = t!(
+                "device.prefs_unreadable",
+                path = config.preferences_path().display()
+            );
+            return (Device::Auto, Some(notice));
+        }
+    };
+    let (device, saved) = prefs.resolve(Device::Auto, task);
+    let notice = saved.map(|saved| {
+        let task = task_label(task);
+        match saved {
+            Device::Cpu => t!("device.using_saved_cpu", task = task),
+            _ => t!("device.using_saved_gpu", task = task),
+        }
+    });
+    (device, notice)
+}
+
+/// [`resolve_device`] printing its notice on stderr.
+pub(crate) fn device_for(config: &Config, task: &str) -> Device {
+    let (device, notice) = resolve_device(config, task);
+    if let Some(notice) = notice {
+        eprintln!("{notice}");
+    }
+    device
+}
+
+fn task_label(task: &str) -> String {
+    match task {
+        TASK_UPSCALE => t!("task.upscale"),
+        _ => t!("task.background_removal"),
+    }
+}
+
 async fn cmd_cut(config: Config, args: CutArgs) -> Result<()> {
-    let device = config.device;
+    let device = device_for(&config, TASK_BACKGROUND_REMOVAL);
     let manager = FsModelManager::from_config(config)?.with_progress(download_progress());
     // Fail early on a bad model id, before planning or downloading anything.
     select_background_model(&manager, args.flags.model.as_deref())?;
@@ -1106,33 +1160,95 @@ fn cmd_doctor(config: Config, args: DoctorArgs) -> Result<()> {
         }
     }
 
-    // Benchmark with the real model, if installed.
+    // Benchmarks with the real models, if installed.
+    let preferences_path = config.preferences_path();
     let manager = FsModelManager::from_config(config)?;
-    let entry = select_background_model(&manager, args.model.as_deref())?.clone();
-    let ModelStatus::Installed { path, .. } = manager.status(&entry.id)? else {
-        println!("\n{}", t!("doctor.model_missing", id = entry.id));
-        return Ok(());
-    };
-
     const SIZE: u32 = 512;
-    println!(
-        "\n{}",
-        t!("doctor.bench_header", id = entry.id, size = SIZE)
-    );
-    let spec = entry.segmentation_spec()?;
-    // Measure the model only: edge postprocessing would add the same CPU cost to both devices.
-    let opts = CutOptions {
-        decontaminate: false,
-        ..CutOptions::default()
+    const UPSCALE_SIZE: u32 = 256;
+    let mut recommendations: Vec<(&str, Device)> = Vec::new();
+
+    // Background removal.
+    let entry = select_background_model(&manager, args.model.as_deref())?.clone();
+    if let ModelStatus::Installed { path, .. } = manager.status(&entry.id)? {
+        println!(
+            "\n{}",
+            t!("doctor.bench_header", id = entry.id, size = SIZE)
+        );
+        let spec = entry.segmentation_spec()?;
+        // Measure the model only: edge postprocessing would add the same CPU cost to both devices.
+        let opts = CutOptions {
+            decontaminate: false,
+            ..CutOptions::default()
+        };
+        let image = doctor::synthetic_image(SIZE, SIZE);
+        let results = bench_backends(webgpu_ok, |device| {
+            doctor::benchmark(&path, &spec, &opts, device, &image)
+        });
+        print_verdict(&results);
+        if let Some(device) = doctor::recommend(&results) {
+            recommendations.push((TASK_BACKGROUND_REMOVAL, device));
+        }
+    } else {
+        println!("\n{}", t!("doctor.model_missing", id = entry.id));
+    }
+
+    // Upscaling: a local file given by the user, or the catalog model if it is downloaded.
+    let upscale = match &args.upscale_model_path {
+        Some(path) if !path.is_file() => {
+            bail!(t!("upscale.err_model_path_missing", path = path.display()))
+        }
+        Some(path) => {
+            let entry = upscale_cmd::select_upscale_model(&manager, None)?;
+            Some((entry.id.clone(), entry.upscale_spec()?, path.clone()))
+        }
+        None => {
+            let entry = upscale_cmd::select_upscale_model(&manager, None)?;
+            match manager.status(&entry.id)? {
+                ModelStatus::Installed { path, .. } => {
+                    Some((entry.id.clone(), entry.upscale_spec()?, path))
+                }
+                _ => {
+                    println!("\n{}", t!("doctor.upscale_missing", id = entry.id));
+                    None
+                }
+            }
+        }
     };
-    let image = doctor::synthetic_image(SIZE, SIZE);
-    let mut results: Vec<BackendTiming> = Vec::new();
+    if let Some((id, spec, path)) = upscale {
+        println!(
+            "\n{}",
+            t!("doctor.bench_header_upscale", id = id, size = UPSCALE_SIZE)
+        );
+        let image = doctor::synthetic_image(UPSCALE_SIZE, UPSCALE_SIZE);
+        let results = bench_backends(webgpu_ok, |device| {
+            doctor::benchmark_upscale(&path, &spec, device, &image)
+        });
+        print_verdict(&results);
+        if let Some(device) = doctor::recommend(&results) {
+            recommendations.push((TASK_UPSCALE, device));
+        }
+    }
+
+    if args.save {
+        save_recommendations(&preferences_path, &recommendations)?;
+    } else if !recommendations.is_empty() {
+        println!("\n{}", t!("doctor.save_hint"));
+    }
+    Ok(())
+}
+
+/// Runs `measure` on the GPU (if it registered) and the CPU, printing each timing.
+fn bench_backends(
+    webgpu_ok: bool,
+    mut measure: impl FnMut(Device) -> hasami_core::Result<BackendTiming>,
+) -> Vec<BackendTiming> {
+    let mut results = Vec::new();
     for device in [Device::Gpu, Device::Cpu] {
         if device == Device::Gpu && !webgpu_ok {
             println!("{}", t!("doctor.bench_skipped"));
             continue;
         }
-        match doctor::benchmark(&path, &spec, &opts, device, &image) {
+        match measure(device) {
             Ok(t) => {
                 print_timing(&t);
                 results.push(t);
@@ -1147,8 +1263,12 @@ fn cmd_doctor(config: Config, args: DoctorArgs) -> Result<()> {
             ),
         }
     }
+    results
+}
 
-    if let [gpu, cpu] = results.as_slice() {
+/// "The GPU is Nx faster/slower than the CPU", when both were measured.
+fn print_verdict(results: &[BackendTiming]) {
+    if let [gpu, cpu] = results {
         let (g, c) = (
             gpu.steady_mean().as_secs_f64(),
             cpu.steady_mean().as_secs_f64(),
@@ -1164,6 +1284,30 @@ fn cmd_doctor(config: Config, args: DoctorArgs) -> Result<()> {
                 }
             );
         }
+    }
+}
+
+/// Merges the recommended devices into the saved preferences (other tasks are kept).
+fn save_recommendations(path: &Path, recommendations: &[(&str, Device)]) -> Result<()> {
+    if recommendations.is_empty() {
+        println!("\n{}", t!("doctor.save_nothing"));
+        return Ok(());
+    }
+    let mut prefs = Preferences::load(path).unwrap_or_default();
+    for (task, device) in recommendations {
+        prefs.devices.insert((*task).to_owned(), *device);
+    }
+    prefs.save(path)?;
+    println!("\n{}", t!("doctor.saved", path = path.display()));
+    for (task, device) in recommendations {
+        println!(
+            "{}",
+            t!(
+                "doctor.saved_task",
+                task = task_label(task),
+                device = device.as_str()
+            )
+        );
     }
     Ok(())
 }
@@ -1472,6 +1616,82 @@ mod tests {
             f(Some(FormatArg::Webp), Some("salida"), true).unwrap(),
             ExportFormat::Webp
         );
+    }
+
+    #[test]
+    fn auto_follows_the_saved_device_preference_with_a_notice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = Config::with_data_dir(tmp.path().join("data"));
+        config.device = Device::Auto;
+
+        // Nothing saved: today's behavior, no notice.
+        assert_eq!(resolve_device(&config, TASK_UPSCALE), (Device::Auto, None));
+
+        let mut prefs = Preferences::default();
+        prefs
+            .devices
+            .insert(TASK_BACKGROUND_REMOVAL.into(), Device::Cpu);
+        prefs.devices.insert(TASK_UPSCALE.into(), Device::Gpu);
+        prefs.save(&config.preferences_path()).unwrap();
+
+        let (device, notice) = resolve_device(&config, TASK_BACKGROUND_REMOVAL);
+        assert_eq!(device, Device::Cpu);
+        let notice = notice.unwrap();
+        assert!(
+            notice.contains("saved by `hasami doctor --save`"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("background removal") && notice.contains("cpu"),
+            "{notice}"
+        );
+        // A saved gpu keeps the GPU-first behavior (auto) and says so.
+        let (device, notice) = resolve_device(&config, TASK_UPSCALE);
+        assert_eq!(device, Device::Auto);
+        assert!(notice.unwrap().contains("falls back to the CPU"));
+
+        // An explicit device never follows the preference.
+        for explicit in [Device::Gpu, Device::Cpu] {
+            config.device = explicit;
+            assert_eq!(
+                resolve_device(&config, TASK_BACKGROUND_REMOVAL),
+                (explicit, None)
+            );
+        }
+        // A corrupt file is ignored with a warning, never an error.
+        config.device = Device::Auto;
+        std::fs::write(config.preferences_path(), "{ broken").unwrap();
+        let (device, notice) = resolve_device(&config, TASK_UPSCALE);
+        assert_eq!(device, Device::Auto);
+        assert!(notice.unwrap().contains("could not be read"));
+    }
+
+    #[test]
+    fn doctor_save_stores_one_device_per_measured_task() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = probe_config(tmp.path());
+        install_upscale_model(&config);
+
+        // Without --save nothing is written.
+        run_command(&config, &["doctor"]).unwrap();
+        assert!(!config.preferences_path().exists());
+
+        run_command(&config, &["doctor", "--save"]).unwrap();
+        let prefs = Preferences::load(&config.preferences_path()).unwrap();
+        let tasks: Vec<_> = prefs.devices.keys().map(String::as_str).collect();
+        assert_eq!(tasks, [TASK_BACKGROUND_REMOVAL, TASK_UPSCALE]);
+        for device in prefs.devices.values() {
+            assert!(matches!(device, Device::Gpu | Device::Cpu), "{device}");
+        }
+
+        // Saving again keeps the other tasks: remove the upscale model and measure only cut.
+        std::fs::remove_file(config.model_path("up.onnx")).unwrap();
+        let mut prefs = Preferences::load(&config.preferences_path()).unwrap();
+        prefs.devices.insert(TASK_UPSCALE.into(), Device::Cpu);
+        prefs.save(&config.preferences_path()).unwrap();
+        run_command(&config, &["doctor", "--save"]).unwrap();
+        let prefs = Preferences::load(&config.preferences_path()).unwrap();
+        assert_eq!(prefs.devices[TASK_UPSCALE], Device::Cpu, "untouched");
     }
 
     #[test]
@@ -1820,7 +2040,8 @@ mod tests {
             Command::Cut(args) => runtime.block_on(cmd_cut(config.clone(), args)),
             Command::Upscale(args) => runtime.block_on(upscale_cmd::run(config.clone(), args)),
             Command::Process(args) => runtime.block_on(process_cmd::run(config.clone(), args)),
-            _ => unreachable!("only image commands are run in these tests"),
+            Command::Doctor(args) => cmd_doctor(config.clone(), args),
+            _ => unreachable!("only image commands and doctor are run in these tests"),
         }
     }
 

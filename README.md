@@ -260,10 +260,12 @@ If `--device gpu` fails, the error explains what to check (Vulkan driver, access
 ### `hasami doctor`
 
 ```bash
-hasami doctor [--model ben2-base]
+hasami doctor [--model ben2-base] [--upscale-model-path <file>] [--save]
 ```
 
-Prints the ONNX Runtime build, the compiled features, whether the WebGPU and CPU providers register correctly, and (if the model is downloaded) a benchmark on a synthetic image. For each backend it reports the session load time, the **first run** (on WebGPU this includes shader compilation) and the **steady time** (mean of the next 3 runs), so you can tell one-off warm-up cost from steady-state speed.
+Prints the ONNX Runtime build, the compiled features, whether the WebGPU and CPU providers register correctly, and (if the model is downloaded) a benchmark on a synthetic image. For each backend it reports the session load time, the **first run** (on WebGPU this includes shader compilation) and the **steady time** (mean of the next 3 runs), so you can tell one-off warm-up cost from steady-state speed. It benchmarks background removal and, if an upscaling model is downloaded (or given with `--upscale-model-path`), upscaling too.
+
+**`--save`** stores the faster device of each measured task (steady time; the GPU must win by more than 10 %, otherwise the CPU is saved) in `preferences.json` inside the configuration directory (`~/.config/hasami/` on Linux, see [Cache and configuration](#cache-and-configuration)). From then on `--device auto` follows it for that task and prints a notice saying so: a saved `cpu` runs on the CPU, a saved `gpu` keeps the usual WebGPU-first behavior with the CPU fallback. An explicit `--device gpu` or `--device cpu` (or `HASAMI_DEVICE=gpu|cpu`) is never overridden, and without a saved preference nothing changes. Delete the file, or run `--save` again after a driver or hardware change, to reset it. An unreadable file is ignored with a warning.
 
 ## Models and licenses
 
@@ -327,7 +329,7 @@ BEN2 is the exception to ImageNet normalization: its official ONNX reference scr
 | macOS   | `~/Library/Application Support/hasami/models` | `~/Library/Application Support/hasami/models.json` |
 | Windows | `%APPDATA%\hasami\data\models`                | `%APPDATA%\hasami\config\models.json`           |
 
-The catalog embedded in the binary is used unless the override file exists, in which case it replaces it entirely (an invalid override is an error, never silently ignored). An override written for an older `schema_version` (for example version 1 from Phase 1) is ignored with a warning and the embedded catalog is used instead. Setting `HASAMI_HOME` moves both data and configuration under that directory.
+The catalog embedded in the binary is used unless the override file exists, in which case it replaces it entirely (an invalid override is an error, never silently ignored). An override written for an older `schema_version` (for example version 1 from Phase 1) is ignored with a warning and the embedded catalog is used instead. Setting `HASAMI_HOME` moves both data and configuration under that directory. The same configuration directory holds `preferences.json`, written by `hasami doctor --save` (see above).
 
 ## Architecture
 

@@ -260,10 +260,12 @@ Si `--device gpu` falla, el error explica qué revisar (driver de Vulkan, acceso
 ### `hasami doctor`
 
 ```bash
-hasami doctor [--model ben2-base]
+hasami doctor [--model ben2-base] [--upscale-model-path <archivo>] [--save]
 ```
 
-Muestra la versión de ONNX Runtime, las features compiladas, si los proveedores WebGPU y CPU se registran correctamente y (si el modelo está descargado) un benchmark sobre una imagen sintética. Para cada backend informa del tiempo de carga de la sesión, de la **primera ejecución** (en WebGPU incluye la compilación de shaders) y del **tiempo estable** (media de las 3 ejecuciones siguientes), para distinguir el coste puntual de arranque de la velocidad en régimen estable.
+Muestra la versión de ONNX Runtime, las features compiladas, si los proveedores WebGPU y CPU se registran correctamente y (si el modelo está descargado) un benchmark sobre una imagen sintética. Para cada backend informa del tiempo de carga de la sesión, de la **primera ejecución** (en WebGPU incluye la compilación de shaders) y del **tiempo estable** (media de las 3 ejecuciones siguientes), para distinguir el coste puntual de arranque de la velocidad en régimen estable. Mide el quitafondos y, si hay un modelo de upscaling descargado (o indicado con `--upscale-model-path`), también el escalado.
+
+**`--save`** guarda el dispositivo más rápido de cada tarea medida (tiempo estable; la GPU debe ganar por más de un 10 %, si no se guarda la CPU) en `preferences.json`, dentro del directorio de configuración (`~/.config/hasami/` en Linux, ver [Caché y configuración](#caché-y-configuración)). A partir de ahí `--device auto` lo sigue para esa tarea e imprime un aviso: un `cpu` guardado corre en la CPU, un `gpu` guardado mantiene el comportamiento habitual de WebGPU primero con respaldo en la CPU. Un `--device gpu` o `--device cpu` explícito (o `HASAMI_DEVICE=gpu|cpu`) nunca se sobrescribe, y sin preferencia guardada nada cambia. Borra el archivo, o ejecuta `--save` de nuevo tras un cambio de driver o de hardware, para reiniciarlo. Un archivo ilegible se ignora con un aviso.
 
 ## Modelos y licencias
 

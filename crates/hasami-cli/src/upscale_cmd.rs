@@ -119,7 +119,7 @@ impl UpscaleTuning {
     }
 }
 
-fn select_upscale_model<'a>(
+pub(crate) fn select_upscale_model<'a>(
     manager: &'a FsModelManager,
     requested: Option<&str>,
 ) -> Result<&'a ModelEntry> {
@@ -274,7 +274,7 @@ impl EventPrinter {
 }
 
 pub async fn run(config: Config, args: UpscaleArgs) -> Result<()> {
-    let device = config.device;
+    let device = crate::device_for(&config, hasami_core::config::TASK_UPSCALE);
     let manager = FsModelManager::from_config(config)?.with_progress(download_progress());
     check_model(&manager, args.model.as_deref())?;
     let opts = args.tuning.options(args.scale)?;
