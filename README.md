@@ -290,7 +290,7 @@ CI (`.github/workflows/ci.yml`) runs `cargo fmt --all --check`, `cargo clippy --
 
 ## Credits and license
 
-Source code: [MIT](LICENSE), Copyright 2026 `<NOMBRE_TITULAR>` (TODO: the copyright holder's name is pending confirmation).
+Source code: [MIT](LICENSE), Copyright 2026 `<NOMBRE_TITULAR>` (TODO: the copyright holder's name is pending confirmation). The repository URL in `Cargo.toml` is likewise pending (`<REPO_URL>`). The same placeholders appear in `LICENSE`, `NOTICE`, both READMEs and `Cargo.toml`, a test keeps them consistent, and a `v*` tag fails CI while any is left.
 
 Models keep their original licenses and are credited in [NOTICE](NOTICE):
 

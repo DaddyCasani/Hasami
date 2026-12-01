@@ -290,7 +290,7 @@ La CI (`.github/workflows/ci.yml`) ejecuta `cargo fmt --all --check`, `cargo cli
 
 ## Créditos y licencia
 
-Código fuente: [MIT](LICENSE), Copyright 2026 `<NOMBRE_TITULAR>` (TODO: el nombre del titular del copyright está pendiente de confirmar).
+Código fuente: [MIT](LICENSE), Copyright 2026 `<NOMBRE_TITULAR>` (TODO: el nombre del titular del copyright está pendiente de confirmar). La URL del repositorio en `Cargo.toml` también está pendiente (`<REPO_URL>`). Los mismos placeholders aparecen en `LICENSE`, `NOTICE`, ambos README y `Cargo.toml`, un test los mantiene coherentes y un tag `v*` hace fallar la CI mientras quede alguno.
 
 Los modelos conservan sus licencias originales y están acreditados en [NOTICE](NOTICE):
 

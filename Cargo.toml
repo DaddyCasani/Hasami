@@ -11,8 +11,11 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT"
-authors = ["Dylan Casani"]
-repository = "https://github.com/dylancasani/hasami"
+# TODO: replace <NOMBRE_TITULAR> (same value as in LICENSE, NOTICE and the READMEs) and <REPO_URL>
+# before publishing. A test (crates/hasami-core/tests/project_metadata.rs) keeps them consistent
+# and fails on `v*` tags while a placeholder remains.
+authors = ["<NOMBRE_TITULAR>"]
+repository = "<REPO_URL>"
 
 [workspace.dependencies]
 # Crates internos
