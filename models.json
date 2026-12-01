@@ -47,23 +47,6 @@
         "output": "fp32"
       },
       "notes": "ONNX export of ZhengPeng7/BiRefNet_lite hosted at onnx-community/BiRefNet_lite-ONNX (MIT). Lighter alternative for low-VRAM machines."
-    },
-    {
-      "id": "span-4x-nomos",
-      "name": "SPAN 4x NomosUni (multijpg)",
-      "task": "upscale",
-      "license": "CC-BY-4.0",
-      "commercial_use": true,
-      "default": true,
-      "source": "OpenModelDB/4xNomosUni_span_multijpg",
-      "file_name": "span-4x-nomos.onnx",
-      "revision": "TODO_VERIFY_REVISION",
-      "download_url": "TODO_VERIFY_URL",
-      "sha256": "TODO_VERIFY_SHA256",
-      "size_bytes": null,
-      "scale": 4,
-      "attribution": "4xNomosUni_span_multijpg by Helaman, via OpenModelDB (https://openmodeldb.info/models/4x-NomosUni-span-multijpg), licensed CC-BY-4.0 (https://creativecommons.org/licenses/by/4.0/). Credit is required; indicate any changes.",
-      "notes": "Planned for Phase 2. 4x upscaler; CC-BY-4.0 requires attribution."
     }
   ]
 }

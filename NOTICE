@@ -43,20 +43,24 @@ BiRefNet Lite  (model id: birefnet-lite)
   Used for:      background removal
 
 --------------------------------------------------------------------------------
-4xNomosUni_span_multijpg  (model id: span-4x-nomos)
+4xNomosUni_span_multijpg  (PLANNED, not in use)
 
+  Status:        PLANNED for Phase 2 (see ROADMAP.md). It is NOT in models.json,
+                 Hasami does not download it and does not use it today. This
+                 credit is kept here so the attribution is in place the day the
+                 model is added.
   Author:        Helaman (as credited on OpenModelDB)
   License:       Creative Commons Attribution 4.0 International (CC-BY-4.0)
                  https://creativecommons.org/licenses/by/4.0/
   Source:        https://openmodeldb.info/models/4x-NomosUni-span-multijpg
   Architecture:  SPAN, 4x, trained on the nomos_uni dataset
-  Used for:      image upscaling (planned; this model is listed in models.json
-                 but cannot be downloaded yet)
+  Intended use:  image upscaling
 
-  CC-BY-4.0 requires that you give appropriate credit to the author, provide a
-  link to the license, and indicate if changes were made. If you redistribute
-  this model, or publish results where the attribution requirement applies,
-  keep this notice (or an equivalent credit) with them.
+  CC-BY-4.0 will require that you give appropriate credit to the author,
+  provide a link to the license, and indicate if changes were made. If you
+  redistribute this model once it is used, or publish results where the
+  attribution requirement applies, keep this notice (or an equivalent credit)
+  with them.
 
 --------------------------------------------------------------------------------
 Third-party software

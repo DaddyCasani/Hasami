@@ -752,7 +752,7 @@ mod tests {
     fn embedded_models_json_parses_and_validates() {
         let catalog = ModelCatalog::embedded().expect("models.json debe ser válido");
         assert_eq!(catalog.schema_version, SUPPORTED_SCHEMA_VERSION);
-        assert_eq!(catalog.models.len(), 3);
+        assert_eq!(catalog.models.len(), 2);
 
         let ben2 = catalog.get("ben2-base").unwrap();
         assert_eq!(ben2.task, ModelTask::BackgroundRemoval);
@@ -767,18 +767,8 @@ mod tests {
         assert!(lite.commercial_use && !lite.default);
         assert_eq!(lite.repo.as_deref(), Some("ZhengPeng7/BiRefNet"));
         assert!(lite.has_verified_sha256() && lite.is_downloadable());
-
-        let span = catalog.get("span-4x-nomos").unwrap();
-        assert_eq!(span.task, ModelTask::Upscale);
-        assert_eq!(span.license, "CC-BY-4.0");
-        assert!(span.commercial_use && span.default);
-        assert_eq!(
-            span.source.as_deref(),
-            Some("OpenModelDB/4xNomosUni_span_multijpg")
-        );
-        assert_eq!(span.scale, Some(4));
-        // Todavía sin artefacto verificado (Fase 2).
-        assert!(!span.has_verified_sha256() && !span.is_downloadable());
+        // `span-4x-nomos` is planned for Phase 2 and is not in the catalog yet (see ROADMAP.md).
+        assert!(catalog.get("span-4x-nomos").is_err());
     }
 
     #[test]
@@ -791,10 +781,11 @@ mod tests {
                 .id,
             "ben2-base"
         );
-        assert_eq!(
-            catalog.default_for(ModelTask::Upscale).unwrap().id,
-            "span-4x-nomos"
-        );
+        // No upscale model until Phase 2.
+        assert!(matches!(
+            catalog.default_for(ModelTask::Upscale),
+            Err(HasamiError::NoDefaultModel(_))
+        ));
     }
 
     #[test]
@@ -1055,7 +1046,6 @@ mod tests {
     #[test]
     fn unpinned_fields_lists_placeholders() {
         let mut c = ModelCatalog::embedded().unwrap();
-        c.models.retain(|m| m.id != "span-4x-nomos");
         assert!(c.unpinned_fields().is_empty(), "{:?}", c.unpinned_fields());
 
         c.models[0].sha256 = PLACEHOLDER_SHA256.into();
@@ -1180,14 +1170,16 @@ mod tests {
     #[tokio::test]
     async fn unknown_and_undownloadable_models_fail_cleanly() {
         let tmp = tempfile::tempdir().unwrap();
-        let mgr = FsModelManager::with_embedded_catalog(Config::with_data_dir(tmp.path())).unwrap();
+        let mut catalog = ModelCatalog::embedded().unwrap();
+        // An entry whose download URL is still a placeholder.
+        catalog.models[1].download_url = PLACEHOLDER_URL.into();
+        let mgr = FsModelManager::new(Config::with_data_dir(tmp.path()), catalog);
         assert!(matches!(
             mgr.ensure_model("nope").await,
             Err(HasamiError::UnknownModel(_))
         ));
-        // span-4x-nomos aún tiene download_url placeholder.
         assert!(matches!(
-            mgr.ensure_model("span-4x-nomos").await,
+            mgr.ensure_model("birefnet-lite").await,
             Err(HasamiError::UnverifiedModel {
                 field: "download_url",
                 ..
