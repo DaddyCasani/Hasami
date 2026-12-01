@@ -9,6 +9,7 @@
 
 pub mod cut;
 pub mod export;
+pub mod preview;
 pub mod upscale;
 pub mod vectorize;
 
