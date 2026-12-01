@@ -74,7 +74,7 @@ The first `cut` downloads the default model automatically if it is missing.
 
 ```text
 hasami cut <INPUT> [--out <FILE> | --out-dir <DIR>] [--format png|webp|avif] [--quality 90] [--speed 6]
-                   [--decontaminate on|off] [--shrink 0] [--feather 0] [--preview]
+                   [--decontaminate on|off] [--max-memory 1.5GiB] [--shrink 0] [--feather 0] [--preview]
                    [--trim] [--padding 0] [--bg transparent|#ffffff]
                    [--model ben2-base] [--device auto|gpu|cpu] [--lang en|es]
 ```
@@ -88,6 +88,7 @@ hasami cut <INPUT> [--out <FILE> | --out-dir <DIR>] [--format png|webp|avif] [--
 | `--quality`   | 1-100. WebP: default 90, `100` is lossless. AVIF: default 80, always lossy. PNG ignores it |
 | `--speed`     | 1-10, AVIF only, default 6: 1 is slowest and smallest, 10 fastest and largest            |
 | `--decontaminate` | `on` (default) or `off`: repair the colors of the semi-transparent edge ([details](#edge-quality)) |
+| `--max-memory`| Memory budget of the edge repair (default `1.5GiB`); larger images are processed in bands |
 | `--shrink`    | Erode the mask by this many pixels (default 0), before `--feather`                       |
 | `--feather`   | Soften the mask edge over about this many pixels (default 0)                             |
 | `--preview`   | Also write `<name>_preview.png`: the cutout on white, black and a checkerboard           |
@@ -113,7 +114,8 @@ Output rules:
 
 The edge pixels of a cutout are a mix of subject and old background, `a*F + (1-a)*B`, and the RGB stored in the file still contains that old background. On the original photo it is invisible; on a new background it shows as a halo (a green rim on a subject shot over grass).
 
-- **`--decontaminate`** (on by default) replaces the color of semi-transparent pixels with an estimate of the true foreground color `F`. The method is Blur-Fusion (Marco Forte, ["Approximate Fast Foreground Colour Estimation"](https://doi.org/10.1109/ICIP42928.2021.9506164), ICIP 2021): pure Rust, linear in the number of pixels and with no linear solver. It approximates the multilevel estimator of Germer et al. (ICPR 2020), which is more exact but much heavier. Alpha is never changed, fully opaque pixels stay bit-exact, and the file always holds straight (non-premultiplied) alpha. It runs in sRGB, not in linear light, and needs roughly ten `f32` planes of the image in memory.
+- **`--decontaminate`** (on by default) replaces the color of semi-transparent pixels with an estimate of the true foreground color `F`. The method is Blur-Fusion (Marco Forte, ["Approximate Fast Foreground Colour Estimation"](https://doi.org/10.1109/ICIP42928.2021.9506164), ICIP 2021): pure Rust, linear in the number of pixels and with no linear solver. It approximates the multilevel estimator of Germer et al. (ICPR 2020), which is more exact but much heavier. Alpha is never changed, fully opaque pixels stay bit-exact, and the file always holds straight (non-premultiplied) alpha. It runs in sRGB, not in linear light. Working memory is the main cost: measured peak is about 28 `f32` planes of the image (about 2.9 GiB for 24 megapixels), so see `--max-memory` below.
+- **`--max-memory <SIZE>`** (default `1.5GiB`, accepts `512MiB`, `2GiB`, plain bytes) caps that memory. When the estimate (image plus 32 planes) exceeds it, the image is repaired in horizontal bands that overlap by the reach of the filters, and the result equals the whole-image one (at most 1 level of difference in the tests). A 24 MP image under the default limit peaked at about 1.4 GiB in the test suite. A limit too small for even a 16-row band is exceeded with a warning in the log rather than failing.
 - Measured on a synthetic red disc with a soft 4 px edge photographed over green (`cargo test -p hasami-core --release decontaminate_removes -- --nocapture`): the mean error of the edge pixels once composited on white went from **28.8 levels to 1.7** (out of 255).
 - **`--shrink <px>`** erodes the mask, which removes a thin light or dark rim that is part of the mask itself; **`--feather <px>`** softens the edge afterwards. Both default to 0 (off).
 

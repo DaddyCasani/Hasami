@@ -80,3 +80,8 @@ all = { level = "warn", priority = -1 }
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# The engine does per-pixel work over millions of pixels (blurs, tiling, the 24 MP memory
+# test); unoptimized builds make `cargo test` take minutes. Only this crate is optimized.
+[profile.dev.package.hasami-core]
+opt-level = 2

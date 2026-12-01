@@ -74,7 +74,7 @@ El primer `cut` descarga automáticamente el modelo por defecto si falta.
 
 ```text
 hasami cut <INPUT> [--out <ARCHIVO> | --out-dir <CARPETA>] [--format png|webp|avif] [--quality 90] [--speed 6]
-                   [--decontaminate on|off] [--shrink 0] [--feather 0] [--preview]
+                   [--decontaminate on|off] [--max-memory 1.5GiB] [--shrink 0] [--feather 0] [--preview]
                    [--trim] [--padding 0] [--bg transparent|#ffffff]
                    [--model ben2-base] [--device auto|gpu|cpu] [--lang en|es]
 ```
@@ -88,6 +88,7 @@ hasami cut <INPUT> [--out <ARCHIVO> | --out-dir <CARPETA>] [--format png|webp|av
 | `--quality`   | 1-100. WebP: 90 por defecto, `100` es sin pérdida. AVIF: 80 por defecto, siempre con pérdida. PNG la ignora |
 | `--speed`     | 1-10, solo AVIF, 6 por defecto: 1 es lo más lento y pequeño, 10 lo más rápido y grande       |
 | `--decontaminate` | `on` (por defecto) u `off`: repara los colores del borde semitransparente ([detalles](#calidad-de-borde)) |
+| `--max-memory`| Presupuesto de memoria de la reparación del borde (`1.5GiB` por defecto); las imágenes mayores se procesan por bandas |
 | `--shrink`    | Erosiona la máscara este número de píxeles (0 por defecto), antes de `--feather`             |
 | `--feather`   | Suaviza el borde de la máscara en unos píxeles (0 por defecto)                               |
 | `--preview`   | Escribe además `<nombre>_preview.png`: el recorte sobre blanco, negro y ajedrezado           |
@@ -113,7 +114,8 @@ Reglas de salida:
 
 Los píxeles del borde de un recorte mezclan sujeto y fondo antiguo, `a*F + (1-a)*B`, y el RGB guardado en el archivo aún contiene ese fondo. En la foto original no se ve; sobre un fondo nuevo aparece como un halo (un borde verde en un sujeto fotografiado sobre césped).
 
-- **`--decontaminate`** (activo por defecto) sustituye el color de los píxeles semitransparentes por una estimación del color real del primer plano `F`. El método es Blur-Fusion (Marco Forte, ["Approximate Fast Foreground Colour Estimation"](https://doi.org/10.1109/ICIP42928.2021.9506164), ICIP 2021): Rust puro, lineal en el número de píxeles y sin resolver sistemas lineales. Aproxima el estimador multinivel de Germer et al. (ICPR 2020), que es más exacto pero mucho más pesado. El alfa nunca cambia, los píxeles totalmente opacos quedan idénticos bit a bit y el archivo siempre guarda alfa recto (no premultiplicado). Trabaja en sRGB, no en luz lineal, y necesita en memoria unos diez planos `f32` del tamaño de la imagen.
+- **`--decontaminate`** (activo por defecto) sustituye el color de los píxeles semitransparentes por una estimación del color real del primer plano `F`. El método es Blur-Fusion (Marco Forte, ["Approximate Fast Foreground Colour Estimation"](https://doi.org/10.1109/ICIP42928.2021.9506164), ICIP 2021): Rust puro, lineal en el número de píxeles y sin resolver sistemas lineales. Aproxima el estimador multinivel de Germer et al. (ICPR 2020), que es más exacto pero mucho más pesado. El alfa nunca cambia, los píxeles totalmente opacos quedan idénticos bit a bit y el archivo siempre guarda alfa recto (no premultiplicado). Trabaja en sRGB, no en luz lineal. El coste principal es la memoria de trabajo: el pico medido es de unos 28 planos `f32` del tamaño de la imagen (unos 2,9 GiB con 24 megapíxeles), por eso existe `--max-memory`, abajo.
+- **`--max-memory <TAMAÑO>`** (por defecto `1.5GiB`, acepta `512MiB`, `2GiB` o bytes) limita esa memoria. Cuando la estimación (imagen más 32 planos) la supera, la imagen se repara en bandas horizontales que se solapan lo que alcanzan los filtros, y el resultado es igual al de la imagen entera (como mucho 1 nivel de diferencia en los tests). Una imagen de 24 MP con el límite por defecto llegó a unos 1,4 GiB en los tests. Un límite demasiado pequeño incluso para una banda de 16 filas se supera con un aviso en el log en lugar de fallar.
 - Medido en un disco rojo sintético con borde suave de 4 px fotografiado sobre verde (`cargo test -p hasami-core --release decontaminate_removes -- --nocapture`): el error medio de los píxeles del borde, ya compuestos sobre blanco, pasó de **28,8 niveles a 1,7** (sobre 255).
 - **`--shrink <px>`** erosiona la máscara, lo que elimina un borde fino claro u oscuro que forma parte de la propia máscara; **`--feather <px>`** suaviza el borde después. Ambos valen 0 (desactivados) por defecto.
 

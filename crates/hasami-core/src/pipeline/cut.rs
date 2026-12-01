@@ -95,6 +95,9 @@ pub struct CutOptions {
     pub shrink: u32,
     /// Softens the mask edge; the transition is about this many pixels wide (0 = off).
     pub feather: u32,
+    /// Memory budget in bytes for the edge decontamination (image included). Above it the image
+    /// is processed in horizontal bands ([`decontaminate_with_limit`]).
+    pub max_memory: u64,
 }
 
 impl Default for CutOptions {
@@ -107,6 +110,7 @@ impl Default for CutOptions {
             decontaminate: true,
             shrink: 0,
             feather: 0,
+            max_memory: DEFAULT_MAX_MEMORY,
         }
     }
 }
@@ -457,6 +461,29 @@ fn blur_fusion_pass(
     (new_f, new_b)
 }
 
+/// Default budget of [`decontaminate_with_limit`]: 1.5 GiB.
+pub const DEFAULT_MAX_MEMORY: u64 = 3 << 29;
+
+/// Peak number of `f32` image-sized planes alive during [`decontaminate`], measured with the
+/// peak resident memory of the process (3 shared planes for alpha and its two blurs, plus the
+/// working set of three channel threads of about 9 planes each, rounded up).
+pub const DECONTAMINATE_PLANES: u64 = 32;
+
+/// Smallest number of output rows of a band, whatever the budget says.
+const MIN_BAND_ROWS: usize = 16;
+
+/// Filter radii of the two Blur-Fusion passes for an image whose longest side is `max_dim`.
+fn blur_fusion_radii(max_dim: usize) -> (usize, usize) {
+    ((max_dim / 10).clamp(8, 90), (max_dim / 170).clamp(2, 8))
+}
+
+/// Estimated bytes needed by [`decontaminate`] on a `width x height` image: the pixels plus
+/// [`DECONTAMINATE_PLANES`] planes of `f32` (`width * height * 4` bytes each).
+pub fn decontaminate_memory(width: u32, height: u32) -> u64 {
+    let pixels = u64::from(width) * u64::from(height);
+    pixels * 4 + pixels * 4 * DECONTAMINATE_PLANES
+}
+
 /// Estimates the true foreground color of semi-transparent pixels and writes it into `img`,
 /// keeping alpha unchanged (straight, non-premultiplied alpha).
 ///
@@ -470,14 +497,98 @@ fn blur_fusion_pass(
 /// Fully opaque pixels are left bit-exact; fully transparent ones within reach of the wide pass
 /// receive the color of the nearby subject, which avoids dark fringes when the image is later
 /// resampled (beyond that reach they become black, which is invisible at alpha 0).
+///
+/// This processes the whole image at once; see [`decontaminate_with_limit`] for a memory cap.
 pub fn decontaminate(img: &mut RgbaImage) {
+    decontaminate_with_limit(img, u64::MAX);
+}
+
+/// [`decontaminate`] with a memory budget: if [`decontaminate_memory`] exceeds `max_memory`
+/// bytes, the image is processed in horizontal bands.
+///
+/// Every pixel of the result depends only on pixels within `r1 + r2` rows (the reach of the two
+/// passes), so each band is extended by that many rows on both sides (the "overlap") and only
+/// its core is written back. The rows of the overlap are read from the *original* image, never
+/// from already processed bands, so the result equals the whole-image one up to floating-point
+/// summation order. The radii come from the whole image, not from the band.
+///
+/// The budget covers the image and the estimation planes. It cannot go below a band of
+/// [`MIN_BAND_ROWS`] rows plus the overlap; if even that does not fit, that minimum is used and
+/// a warning is logged. Returns the number of bands used (1 = whole image).
+pub fn decontaminate_with_limit(img: &mut RgbaImage, max_memory: u64) -> usize {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if w == 0 || h == 0 {
+        return 1;
+    }
+    let radii = blur_fusion_radii(w.max(h));
+    if decontaminate_memory(img.width(), img.height()) <= max_memory {
+        decontaminate_region(img, radii);
+        return 1;
+    }
+
+    let overlap = radii.0 + radii.1;
+    tracing::info!(
+        needed = decontaminate_memory(img.width(), img.height()),
+        max_memory,
+        "edge decontamination needs more than the memory budget; processing in bands"
+    );
+    let image_bytes = (w * h * 4) as u64;
+    let row_cost = (w * 4) as u64 * DECONTAMINATE_PLANES;
+    let rows_fit = (max_memory.saturating_sub(image_bytes) / row_cost) as usize;
+    let core_rows = match rows_fit.checked_sub(2 * overlap) {
+        Some(rows) if rows >= MIN_BAND_ROWS => rows,
+        _ => {
+            tracing::warn!(
+                max_memory,
+                "the memory limit is below the smallest band; using it anyway"
+            );
+            MIN_BAND_ROWS
+        }
+    };
+    let row_bytes = w * 4;
+
+    // Original rows `[tail_start, done)` of what has been processed, for the next overlap.
+    let (mut tail, mut tail_start, mut done) = (Vec::<u8>::new(), 0usize, 0usize);
+    let mut bands = 0;
+    while done < h {
+        let core_end = (done + core_rows).min(h);
+        let region_start = done.saturating_sub(overlap);
+        let region_end = (core_end + overlap).min(h);
+
+        // Region of the ORIGINAL image: already processed rows come from `tail`.
+        let mut data = Vec::with_capacity((region_end - region_start) * row_bytes);
+        let from_tail = done.saturating_sub(region_start);
+        let tail_offset = (region_start - tail_start) * row_bytes;
+        data.extend_from_slice(&tail[tail_offset..tail_offset + from_tail * row_bytes]);
+        data.extend_from_slice(&img.as_raw()[done * row_bytes..region_end * row_bytes]);
+        // Keep the original rows the next band will need, before overwriting them.
+        let keep_from = core_end.saturating_sub(overlap).max(region_start);
+        let mut next_tail = Vec::with_capacity((core_end - keep_from) * row_bytes);
+        next_tail.extend_from_slice(
+            &data[(keep_from - region_start) * row_bytes..(core_end - region_start) * row_bytes],
+        );
+
+        let mut region = RgbaImage::from_raw(w as u32, (region_end - region_start) as u32, data)
+            .expect("region buffer matches its dimensions");
+        decontaminate_region(&mut region, radii);
+        let core = (done - region_start) * row_bytes..(core_end - region_start) * row_bytes;
+        let raw: &mut [u8] = &mut *img;
+        raw[done * row_bytes..core_end * row_bytes].copy_from_slice(&region.as_raw()[core]);
+
+        tail = next_tail;
+        tail_start = keep_from;
+        done = core_end;
+        bands += 1;
+    }
+    bands
+}
+
+/// Blur-Fusion over a whole buffer with explicit radii.
+fn decontaminate_region(img: &mut RgbaImage, (r1, r2): (usize, usize)) {
     let (w, h) = (img.width() as usize, img.height() as usize);
     if w == 0 || h == 0 {
         return;
     }
-    let max_dim = w.max(h);
-    let r1 = (max_dim / 10).clamp(8, 90);
-    let r2 = (max_dim / 170).clamp(2, 8);
 
     let alpha: Vec<f32> = img.pixels().map(|p| f32::from(p[3]) / 255.0).collect();
     let blurred_a1 = box_blur(&alpha, w, h, r1);
@@ -582,7 +693,7 @@ pub fn cut_background(
     let mask = refine_mask(&fit_mask(&mask, input.width(), input.height()), opts);
     let mut result = apply_mask(input, &mask);
     if opts.decontaminate {
-        decontaminate(&mut result);
+        decontaminate_with_limit(&mut result, opts.max_memory);
     }
     if opts.trim {
         result = auto_trim(&result, opts.padding, opts.trim_alpha_threshold);
@@ -1055,6 +1166,65 @@ mod tests {
         eprintln!("edge error on white: before = {before:.2}, after = {after:.2}");
         assert!(after < 4.0, "after = {after}");
         assert!(after < before / 5.0, "before = {before}, after = {after}");
+    }
+
+    /// A busy synthetic cutout: soft-edged discs of several colors on a noisy contaminated edge.
+    fn busy_cutout(w: u32, h: u32) -> RgbaImage {
+        RgbaImage::from_fn(w, h, |x, y| {
+            let (fx, fy) = (x as f32, y as f32);
+            let wave = ((fx * 0.05).sin() + (fy * 0.04).cos()) * 0.5;
+            let a = (0.5 + wave * 1.4).clamp(0.0, 1.0);
+            let mix = |fg: f32, bg: f32| (a * fg + (1.0 - a) * bg).round() as u8;
+            Rgba([
+                mix(200.0 + 40.0 * (fx * 0.01).sin(), 10.0),
+                mix(60.0 + 50.0 * (fy * 0.013).cos(), 220.0),
+                mix(90.0, 40.0),
+                (a * 255.0).round() as u8,
+            ])
+        })
+    }
+
+    #[test]
+    fn banded_decontamination_matches_the_whole_image() {
+        let original = busy_cutout(173, 611);
+        let mut whole = original.clone();
+        decontaminate(&mut whole);
+        assert_ne!(
+            whole, original,
+            "the test image must have an edge to repair"
+        );
+
+        let (w, h) = original.dimensions();
+        // Budgets that force 2, several and very many bands (the last one hits the minimum).
+        let rows = |n: u64| u64::from(w) * 4 * (1 + DECONTAMINATE_PLANES) * n;
+        for budget in [rows(400), rows(250), rows(60), 1] {
+            let mut banded = original.clone();
+            let bands = decontaminate_with_limit(&mut banded, budget);
+            assert!(bands > 1, "budget {budget} should need bands");
+            let max_diff = whole
+                .pixels()
+                .zip(banded.pixels())
+                .flat_map(|(a, b)| (0..4).map(move |c| a[c].abs_diff(b[c])))
+                .max()
+                .unwrap();
+            assert!(
+                max_diff <= 1,
+                "{bands} bands over {h} rows differ by {max_diff} levels"
+            );
+        }
+    }
+
+    #[test]
+    fn a_generous_budget_uses_a_single_pass_and_the_estimate_scales_with_pixels() {
+        let mut img = busy_cutout(64, 64);
+        let bands = decontaminate_with_limit(&mut img, decontaminate_memory(64, 64));
+        assert_eq!(bands, 1);
+        assert_eq!(
+            decontaminate_memory(1000, 1000),
+            4_000_000 * (1 + DECONTAMINATE_PLANES)
+        );
+        // 24 MP needs far more than the default budget, which is what bands are for.
+        assert!(decontaminate_memory(6000, 4000) > DEFAULT_MAX_MEMORY);
     }
 
     #[test]

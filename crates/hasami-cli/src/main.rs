@@ -239,6 +239,11 @@ struct CutFlags {
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=256))]
     feather: u32,
 
+    /// Memory budget for the edge repair, e.g. `512MiB`, `1.5GiB` (plain numbers are bytes). Larger
+    /// images are processed in horizontal bands instead of all at once.
+    #[arg(long, default_value = "1.5GiB", value_name = "SIZE", value_parser = parse_size)]
+    max_memory: u64,
+
     /// `transparent` (default) or a hex color to composite onto, e.g. `#ffffff`.
     #[arg(long, default_value = "transparent", value_parser = parse_background)]
     bg: Background,
@@ -259,6 +264,39 @@ struct CutArgs {
     /// Also write `<name>_preview.png`: the cutout side by side on white, black and a checkerboard.
     #[arg(long)]
     preview: bool,
+}
+
+/// Parses a size such as `512MiB`, `1.5GiB`, `2G` or `1000000` (bytes). `KiB`/`MiB`/`GiB` and the
+/// short `K`/`M`/`G` are powers of 1024; `KB`/`MB`/`GB` are powers of 1000.
+fn parse_size(s: &str) -> Result<u64, String> {
+    let text = s.trim();
+    let split = text
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let unit = unit.trim().to_ascii_lowercase();
+    let factor: f64 = match unit.as_str() {
+        "" | "b" => 1.0,
+        "k" | "kib" => 1024.0,
+        "m" | "mib" => 1024.0 * 1024.0,
+        "g" | "gib" => 1024.0 * 1024.0 * 1024.0,
+        "kb" => 1e3,
+        "mb" => 1e6,
+        "gb" => 1e9,
+        _ => {
+            return Err(format!(
+                "unknown size unit `{unit}` in `{s}` (use B, KiB, MiB or GiB)"
+            ));
+        }
+    };
+    let value: f64 = number
+        .parse()
+        .map_err(|_| format!("`{s}` is not a size (examples: 512MiB, 1.5GiB)"))?;
+    let bytes = value * factor;
+    if !bytes.is_finite() || bytes < 1.0 || bytes >= u64::MAX as f64 {
+        return Err(format!("`{s}` is out of range"));
+    }
+    Ok(bytes as u64)
 }
 
 fn parse_background(s: &str) -> Result<Background, String> {
@@ -833,6 +871,7 @@ fn cut_options(flags: &CutFlags, trim: bool) -> CutOptions {
         decontaminate: flags.decontaminate == Toggle::On,
         shrink: flags.shrink,
         feather: flags.feather,
+        max_memory: flags.max_memory,
         ..CutOptions::default()
     }
 }
@@ -1433,6 +1472,31 @@ mod tests {
             f(Some(FormatArg::Webp), Some("salida"), true).unwrap(),
             ExportFormat::Webp
         );
+    }
+
+    #[test]
+    fn sizes_parse_with_binary_and_decimal_units() {
+        assert_eq!(parse_size("1000000").unwrap(), 1_000_000);
+        assert_eq!(parse_size("512MiB").unwrap(), 512 << 20);
+        assert_eq!(parse_size("1.5GiB").unwrap(), 3 << 29);
+        assert_eq!(parse_size("2g").unwrap(), 2 << 30);
+        assert_eq!(parse_size(" 64 KiB ").unwrap(), 64 << 10);
+        assert_eq!(parse_size("3MB").unwrap(), 3_000_000);
+        for bad in ["", "MiB", "0", "-1GiB", "1.2.3G", "5 parsecs", "1e9"] {
+            assert!(parse_size(bad).is_err(), "{bad:?}");
+        }
+        // The default of `--max-memory` is the engine's default budget.
+        let a = cut_args(Path::new("x.png"));
+        assert_eq!(
+            a.flags.max_memory,
+            hasami_core::pipeline::cut::DEFAULT_MAX_MEMORY
+        );
+        let cli =
+            Cli::try_parse_from(["hasami", "cut", "x.png", "--max-memory", "256MiB"]).unwrap();
+        let Command::Cut(a) = cli.command else {
+            panic!("expected `cut`")
+        };
+        assert_eq!(cut_options(&a.flags, false).max_memory, 256 << 20);
     }
 
     #[test]
