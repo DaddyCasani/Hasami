@@ -66,6 +66,8 @@ Output rules:
 - When scanning a folder, files whose name already ends in `_cut` are skipped so previous results are not reprocessed.
 - In folder mode a failing image does not stop the batch; the command reports the failures at the end and exits with an error code.
 - Formats are detected from file contents, so a `.jpg` that is really a PNG still loads.
+- **EXIF orientation is applied on load**, before any processing, so photos stored sideways by phones and cameras are segmented (and exported) the way you see them. Supported for JPEG, PNG (`eXIf`) and WebP.
+- **No metadata is written to the output.** Files are encoded from raw pixels, so EXIF, GPS location, XMP and ICC profiles from the original are never copied. Pixel colors are written as is, without an ICC profile.
 
 ### Other commands
 

@@ -4,6 +4,7 @@
 //! `hasami-cli`, `hasami-mcp` y (Fase 4) la app de escritorio Tauri v2.
 //!
 //! - [`config`]: rutas de caché por SO y selección de [`Device`](config::Device).
+//! - [`imageio`]: carga de imágenes con orientación EXIF.
 //! - [`models`]: catálogo `models.json` + descarga bajo demanda con SHA-256.
 //! - [`doctor`]: diagnóstico y benchmark de backends.
 //! - [`runtime`]: sesiones `ort` con WebGPU (Vulkan/D3D12/Metal) y fallback a CPU.
@@ -13,6 +14,7 @@ pub mod config;
 pub mod doctor;
 pub mod download;
 pub mod error;
+pub mod imageio;
 pub mod models;
 pub mod pipeline;
 pub(crate) mod probe;

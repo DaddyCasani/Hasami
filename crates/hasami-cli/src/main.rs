@@ -508,15 +508,10 @@ async fn cmd_cut(config: Config, args: CutArgs) -> Result<()> {
 // upscale / vectorize (stubs hasta sus fases)
 // ---------------------------------------------------------------------------------------
 
-/// Decodifica detectando el formato por el contenido (no por la extensión), de modo que un
-/// `.jpg` que en realidad es PNG o WebP también se lee.
+/// Abre una imagen (formato por contenido) aplicando su orientación EXIF.
 fn load_image(path: &Path) -> Result<image::DynamicImage> {
-    let open = || -> Result<image::DynamicImage, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(image::ImageReader::open(path)?
-            .with_guessed_format()?
-            .decode()?)
-    };
-    open().map_err(|e| anyhow::anyhow!("no se pudo abrir la imagen `{}`: {e}", path.display()))
+    hasami_core::imageio::load_image(path)
+        .map_err(|e| anyhow::anyhow!("no se pudo abrir la imagen `{}`: {e}", path.display()))
 }
 
 fn cmd_upscale(args: UpscaleArgs) -> Result<()> {
