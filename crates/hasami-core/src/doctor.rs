@@ -136,7 +136,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let spec = testing::spec(32, 32, Dtype::Fp32, Dtype::Fp32);
         let path = testing::write_model(dir.path(), &spec);
-        let opts = CutOptions::default();
+        // Measure the model only: edge postprocessing would add the same CPU cost to both devices.
+        let opts = CutOptions {
+            decontaminate: false,
+            ..CutOptions::default()
+        };
         let image = synthetic_image(64, 64);
 
         let t = benchmark(&path, &spec, &opts, Device::Cpu, &image).unwrap();

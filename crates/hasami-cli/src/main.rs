@@ -118,6 +118,13 @@ impl From<FormatArg> for ExportFormat {
     }
 }
 
+/// `on` / `off` switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Toggle {
+    On,
+    Off,
+}
+
 #[derive(Debug, Args)]
 struct CutArgs {
     /// Input image, or a folder (processes every jpg/jpeg/png/webp it contains).
@@ -149,6 +156,19 @@ struct CutArgs {
     /// Margin in pixels around the subject (requires --trim).
     #[arg(long, default_value_t = 0, requires = "trim")]
     padding: u32,
+
+    /// Replace the colors of semi-transparent edge pixels with the estimated true foreground
+    /// color, removing the halo of the original background (straight alpha is always exported).
+    #[arg(long, value_enum, default_value_t = Toggle::On)]
+    decontaminate: Toggle,
+
+    /// Erode the mask by this many pixels (0 = off), applied before --feather.
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=256))]
+    shrink: u32,
+
+    /// Soften the mask edge over about this many pixels (0 = off).
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=256))]
+    feather: u32,
 
     /// `transparent` (default) or a hex color to composite onto, e.g. `#ffffff`.
     #[arg(long, default_value = "transparent", value_parser = parse_background)]
@@ -710,6 +730,9 @@ async fn cmd_cut(config: Config, args: CutArgs) -> Result<()> {
         trim: args.trim,
         padding: args.padding,
         background: args.bg,
+        decontaminate: args.decontaminate == Toggle::On,
+        shrink: args.shrink,
+        feather: args.feather,
         ..CutOptions::default()
     };
     let export_opts = ExportOptions {
@@ -899,7 +922,11 @@ fn cmd_doctor(config: Config, args: DoctorArgs) -> Result<()> {
         t!("doctor.bench_header", id = entry.id, size = SIZE)
     );
     let spec = entry.segmentation_spec()?;
-    let opts = CutOptions::default();
+    // Measure the model only: edge postprocessing would add the same CPU cost to both devices.
+    let opts = CutOptions {
+        decontaminate: false,
+        ..CutOptions::default()
+    };
     let image = doctor::synthetic_image(SIZE, SIZE);
     let mut results: Vec<BackendTiming> = Vec::new();
     for device in [Device::Gpu, Device::Cpu] {
@@ -1509,6 +1536,39 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn cut_edge_flags_are_parsed_and_change_the_result() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = probe_config(tmp.path());
+        let input = tmp.path().join("s.png");
+        write_subject(&input);
+        let a = tmp.path().join("default.png");
+        let b = tmp.path().join("edge.png");
+        run_cut(&config, &input, &["--out", a.to_str().unwrap()]).unwrap();
+        run_cut(
+            &config,
+            &input,
+            &[
+                "--out",
+                b.to_str().unwrap(),
+                "--decontaminate",
+                "off",
+                "--shrink",
+                "2",
+                "--feather",
+                "3",
+            ],
+        )
+        .unwrap();
+        let (a, b) = (image::open(a).unwrap(), image::open(b).unwrap());
+        assert_ne!(a.to_rgba8().as_raw(), b.to_rgba8().as_raw());
+        // Invalid values are rejected by the parser.
+        assert!(
+            Cli::try_parse_from(["hasami", "cut", "x.png", "--decontaminate", "maybe"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["hasami", "cut", "x.png", "--shrink", "-1"]).is_err());
     }
 
     #[test]

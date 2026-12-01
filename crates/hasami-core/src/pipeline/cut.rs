@@ -12,8 +12,10 @@
 //! 2. **Inference** with `ort`; the first output is taken as the mask.
 //! 3. **Postprocessing**: sigmoid if logits, optional min-max normalization, conversion to `u8` and
 //!    resize of the mask to the original size ([`postprocess_mask`]).
-//! 4. The mask becomes the alpha channel of the original image ([`apply_mask`]).
-//! 5. **Auto-trim** to the subject's bounding box ([`auto_trim`]) and optional solid **background**
+//! 4. Optional **shrink** and **feather** of the mask ([`refine_mask`]); the mask becomes the alpha
+//!    channel of the original image ([`apply_mask`]).
+//! 5. **Edge decontamination** of semi-transparent pixels ([`decontaminate`]).
+//! 6. **Auto-trim** to the subject's bounding box ([`auto_trim`]) and optional solid **background**
 //!    ([`composite_over`]).
 
 use std::str::FromStr;
@@ -76,7 +78,7 @@ impl FromStr for Background {
 }
 
 /// Background-removal options (independent of the model).
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CutOptions {
     /// Crops the canvas to the subject's bounding box.
     pub trim: bool,
@@ -86,6 +88,27 @@ pub struct CutOptions {
     pub trim_alpha_threshold: u8,
     /// Transparent or composited over a solid color.
     pub background: Background,
+    /// Replaces the colors of semi-transparent pixels with an estimate of the true foreground
+    /// color, removing the halo of the original background ([`decontaminate`]).
+    pub decontaminate: bool,
+    /// Erodes the mask by this many pixels (0 = off), before feathering.
+    pub shrink: u32,
+    /// Softens the mask edge; the transition is about this many pixels wide (0 = off).
+    pub feather: u32,
+}
+
+impl Default for CutOptions {
+    fn default() -> Self {
+        Self {
+            trim: false,
+            padding: 0,
+            trim_alpha_threshold: 0,
+            background: Background::Transparent,
+            decontaminate: true,
+            shrink: 0,
+            feather: 0,
+        }
+    }
 }
 
 /// Human-readable name of a tensor type for error messages.
@@ -303,6 +326,197 @@ pub fn apply_mask(original: &DynamicImage, mask: &GrayImage) -> RgbaImage {
     rgba
 }
 
+// ---------------------------------------------------------------------------------------
+// Edge quality: mask refinement and foreground color estimation
+// ---------------------------------------------------------------------------------------
+
+/// Resizes `mask` to `w x h` (a no-op if it already has that size).
+fn fit_mask(mask: &GrayImage, w: u32, h: u32) -> GrayImage {
+    if mask.dimensions() == (w, h) {
+        mask.clone()
+    } else {
+        image::imageops::resize(mask, w, h, FilterType::Triangle)
+    }
+}
+
+/// Applies `opts.shrink` (erosion) and then `opts.feather` (soft edge) to the mask.
+pub fn refine_mask(mask: &GrayImage, opts: &CutOptions) -> GrayImage {
+    let mut out = if opts.shrink > 0 {
+        erode(mask, opts.shrink)
+    } else {
+        mask.clone()
+    };
+    if opts.feather > 0 {
+        // The visible transition spans roughly +/- 2 sigma.
+        out = image::imageops::blur(&out, opts.feather as f32 / 2.0);
+    }
+    out
+}
+
+/// Grayscale erosion by `px` pixels. It alternates a 3x3 cross and a 3x3 square, which gives a
+/// near-circular (octagonal) structuring element. The image border does not erode the mask.
+pub fn erode(mask: &GrayImage, px: u32) -> GrayImage {
+    let (w, h) = (mask.width() as usize, mask.height() as usize);
+    let mut cur = mask.as_raw().clone();
+    let mut next = vec![0u8; cur.len()];
+    for step in 0..px {
+        let square = step % 2 == 1;
+        for y in 0..h {
+            let (y0, y1) = (y.saturating_sub(1), (y + 1).min(h - 1));
+            for x in 0..w {
+                let (x0, x1) = (x.saturating_sub(1), (x + 1).min(w - 1));
+                let mut m = cur[y * w + x]
+                    .min(cur[y * w + x0])
+                    .min(cur[y * w + x1])
+                    .min(cur[y0 * w + x])
+                    .min(cur[y1 * w + x]);
+                if square {
+                    m = m
+                        .min(cur[y0 * w + x0])
+                        .min(cur[y0 * w + x1])
+                        .min(cur[y1 * w + x0])
+                        .min(cur[y1 * w + x1]);
+                }
+                next[y * w + x] = m;
+            }
+        }
+        std::mem::swap(&mut cur, &mut next);
+        if cur == next {
+            break;
+        }
+    }
+    GrayImage::from_raw(mask.width(), mask.height(), cur).expect("same dimensions")
+}
+
+/// Normalized box blur (mean over a `(2r+1)^2` window, clamped at the borders), separable and
+/// independent of `r` in cost.
+fn box_blur(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    let mut tmp = vec![0f32; w * h];
+    let mut prefix = vec![0f64; w + 1];
+    for y in 0..h {
+        let row = &src[y * w..(y + 1) * w];
+        for x in 0..w {
+            prefix[x + 1] = prefix[x] + f64::from(row[x]);
+        }
+        for x in 0..w {
+            let (lo, hi) = (x.saturating_sub(r), (x + r + 1).min(w));
+            tmp[y * w + x] = ((prefix[hi] - prefix[lo]) / (hi - lo) as f64) as f32;
+        }
+    }
+    let mut out = vec![0f32; w * h];
+    let mut col = vec![0f64; w];
+    for y in 0..=r.min(h - 1) {
+        for x in 0..w {
+            col[x] += f64::from(tmp[y * w + x]);
+        }
+    }
+    for y in 0..h {
+        let (lo, hi) = (y.saturating_sub(r), (y + r + 1).min(h));
+        let n = (hi - lo) as f64;
+        for x in 0..w {
+            out[y * w + x] = (col[x] / n) as f32;
+        }
+        if y + r + 1 < h {
+            for x in 0..w {
+                col[x] += f64::from(tmp[(y + r + 1) * w + x]);
+            }
+        }
+        if y >= r {
+            for x in 0..w {
+                col[x] -= f64::from(tmp[(y - r) * w + x]);
+            }
+        }
+    }
+    out
+}
+
+/// One Blur-Fusion pass on a single channel. Returns the new foreground estimate (clamped to
+/// `[0, 1]`) and the blurred background estimate.
+fn blur_fusion_pass(
+    img: &[f32],
+    fg: &[f32],
+    bg: &[f32],
+    alpha: &[f32],
+    blurred_alpha: &[f32],
+    (w, h, r): (usize, usize, usize),
+) -> (Vec<f32>, Vec<f32>) {
+    const EPS: f32 = 1e-5;
+    let fa: Vec<f32> = fg.iter().zip(alpha).map(|(f, a)| f * a).collect();
+    let b1a: Vec<f32> = bg.iter().zip(alpha).map(|(b, a)| b * (1.0 - a)).collect();
+    let blurred_fa = box_blur(&fa, w, h, r);
+    let blurred_b1a = box_blur(&b1a, w, h, r);
+    let mut new_f = vec![0f32; img.len()];
+    let mut new_b = vec![0f32; img.len()];
+    for i in 0..img.len() {
+        let a = alpha[i];
+        let bf = blurred_fa[i] / (blurred_alpha[i] + EPS);
+        let bb = blurred_b1a[i] / (1.0 - blurred_alpha[i] + EPS);
+        new_b[i] = bb;
+        new_f[i] = (bf + a * (img[i] - a * bf - (1.0 - a) * bb)).clamp(0.0, 1.0);
+    }
+    (new_f, new_b)
+}
+
+/// Estimates the true foreground color of semi-transparent pixels and writes it into `img`,
+/// keeping alpha unchanged (straight, non-premultiplied alpha).
+///
+/// A pixel on the subject's edge is `a*F + (1-a)*B`, with `B` the old background; the RGB of the
+/// cutout still carries that `B`, which shows as a halo on any new background. The method is
+/// Blur-Fusion (Forte & Pitie, "Approximate Fast Foreground Colour Estimation", ICIP 2021): it
+/// is pure Rust, linear in the number of pixels and needs no linear solver, unlike the
+/// multilevel estimator of Germer et al. (ICPR 2020), which is more exact but much heavier.
+/// Two passes, a wide one (r1) and a narrow one (r2), refine `F` and the blurred background.
+///
+/// Fully opaque pixels are left bit-exact; fully transparent ones within reach of the wide pass
+/// receive the color of the nearby subject, which avoids dark fringes when the image is later
+/// resampled (beyond that reach they become black, which is invisible at alpha 0).
+pub fn decontaminate(img: &mut RgbaImage) {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if w == 0 || h == 0 {
+        return;
+    }
+    let max_dim = w.max(h);
+    let r1 = (max_dim / 10).clamp(8, 90);
+    let r2 = (max_dim / 170).clamp(2, 8);
+
+    let alpha: Vec<f32> = img.pixels().map(|p| f32::from(p[3]) / 255.0).collect();
+    let blurred_a1 = box_blur(&alpha, w, h, r1);
+    let blurred_a2 = box_blur(&alpha, w, h, r2);
+
+    let channels: Vec<Vec<f32>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..3)
+            .map(|c| {
+                let (alpha, a1, a2) = (&alpha, &blurred_a1, &blurred_a2);
+                let src: Vec<f32> = img.pixels().map(|p| f32::from(p[c]) / 255.0).collect();
+                scope.spawn(move || {
+                    let (f1, b1) = blur_fusion_pass(&src, &src, &src, alpha, a1, (w, h, r1));
+                    let (f2, _) = blur_fusion_pass(&src, &f1, &b1, alpha, a2, (w, h, r2));
+                    // The narrow pass knows nothing about pixels with no subject in reach
+                    // (it would return black there): use the wide estimate instead.
+                    f2.iter()
+                        .zip(&f1)
+                        .zip(a2)
+                        .map(|((n, wide), reach)| if *reach < 1e-3 { *wide } else { *n })
+                        .collect::<Vec<f32>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("blur-fusion worker panicked"))
+            .collect()
+    });
+
+    for (i, p) in img.pixels_mut().enumerate() {
+        if p[3] == 255 {
+            continue;
+        }
+        for (c, plane) in channels.iter().enumerate() {
+            p[c] = (plane[i] * 255.0).round() as u8;
+        }
+    }
+}
+
 /// Bounding box `(x, y, w, h)` of the pixels with alpha `> threshold`, if there is any.
 pub fn subject_bounds(img: &RgbaImage, threshold: u8) -> Option<(u32, u32, u32, u32)> {
     let (mut min_x, mut min_y) = (u32::MAX, u32::MAX);
@@ -365,7 +579,11 @@ pub fn cut_background(
     opts: &CutOptions,
 ) -> Result<RgbaImage> {
     let mask = infer_mask(input, session, spec)?;
+    let mask = refine_mask(&fit_mask(&mask, input.width(), input.height()), opts);
     let mut result = apply_mask(input, &mask);
+    if opts.decontaminate {
+        decontaminate(&mut result);
+    }
     if opts.trim {
         result = auto_trim(&result, opts.padding, opts.trim_alpha_threshold);
     }
@@ -673,10 +891,52 @@ mod tests {
 
         // Same resolution as the original, transparent background and opaque subject.
         assert_eq!(out.dimensions(), (64, 48));
-        assert!(out.get_pixel(32, 18)[3] > 250, "centro del rectángulo");
-        assert!(out.get_pixel(2, 2)[3] < 5, "esquina de fondo");
+        assert!(out.get_pixel(32, 18)[3] > 250, "rectangle center");
+        assert!(out.get_pixel(2, 2)[3] < 5, "background corner");
         // The original RGB is preserved.
         assert_eq!(out.get_pixel(32, 18).0[..3], [255, 255, 255]);
+    }
+
+    #[test]
+    fn end_to_end_edge_options_reach_the_result() {
+        let spec = fp32_spec();
+        let (mut session, _dir) = synthetic_session(&spec);
+        let input = white_rect_on_black();
+        let mut run =
+            |opts: CutOptions| cut_background(&input, &mut session, &spec, &opts).unwrap();
+        let raw = run(CutOptions {
+            decontaminate: false,
+            ..CutOptions::default()
+        });
+        let clean = run(CutOptions::default());
+        let shrunk = run(CutOptions {
+            shrink: 2,
+            ..CutOptions::default()
+        });
+        let soft = run(CutOptions {
+            feather: 4,
+            ..CutOptions::default()
+        });
+
+        // Without decontamination the RGB is exactly the original one (alpha aside).
+        let rgb = |img: &RgbaImage| img.pixels().map(|p| [p[0], p[1], p[2]]).collect::<Vec<_>>();
+        let original: Vec<[u8; 3]> = input.to_rgb8().pixels().map(|p| p.0).collect();
+        assert_eq!(rgb(&raw), original);
+        // With it (the default), the soft edge of a white subject over black gets white colors.
+        assert_ne!(rgb(&clean), original);
+        let edge_is_whiter = raw
+            .pixels()
+            .zip(clean.pixels())
+            .any(|(r, c)| r[3] > 0 && r[3] < 255 && c[0] > r[0]);
+        assert!(edge_is_whiter);
+        // Alpha is identical with and without decontamination.
+        let alpha = |img: &RgbaImage| img.pixels().map(|p| p[3]).collect::<Vec<_>>();
+        assert_eq!(alpha(&raw), alpha(&clean));
+        // Shrink removes opaque area; feather adds intermediate alpha values.
+        let opaque = |img: &RgbaImage| img.pixels().filter(|p| p[3] > 250).count();
+        assert!(opaque(&shrunk) < opaque(&clean));
+        let partial = |img: &RgbaImage| img.pixels().filter(|p| p[3] > 5 && p[3] < 250).count();
+        assert!(partial(&soft) > partial(&clean));
     }
 
     #[test]
@@ -740,6 +1000,179 @@ mod tests {
         assert_eq!(solid.get_pixel(0, 0).0, [255, 0, 0, 255], "margen rojo");
         let (w, h) = solid.dimensions();
         assert_eq!(solid.get_pixel(w / 2, h / 2).0, [255, 255, 255, 255]);
+    }
+
+    // --- Edge quality: decontamination, shrink, feather --------------------------------
+
+    const RED: [f32; 3] = [255.0, 0.0, 0.0];
+    const GREEN: [f32; 3] = [0.0, 255.0, 0.0];
+
+    /// A red disk with a 4 px soft edge photographed over a green background: the RGB of every
+    /// edge pixel is the mix `a*red + (1-a)*green`, exactly what a real photo contains.
+    /// Returns the straight RGBA cutout (contaminated) and the per-pixel alpha.
+    fn contaminated_disk(size: u32) -> RgbaImage {
+        let c = size as f32 / 2.0;
+        let radius = size as f32 * 0.3;
+        let mut img = RgbaImage::new(size, size);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            let d = ((x as f32 + 0.5 - c).powi(2) + (y as f32 + 0.5 - c).powi(2)).sqrt();
+            let a = (0.5 - (d - radius) / 4.0).clamp(0.0, 1.0);
+            let mix = |i: usize| (a * RED[i] + (1.0 - a) * GREEN[i]).round() as u8;
+            *p = Rgba([mix(0), mix(1), mix(2), (a * 255.0).round() as u8]);
+        }
+        img
+    }
+
+    /// Mean absolute error, over the edge pixels, between the cutout composited on white and
+    /// the ideal result (pure red subject with the same alpha on white).
+    fn edge_error_on_white(cutout: &RgbaImage) -> f32 {
+        let on_white = composite_over(cutout, [255, 255, 255]);
+        let (mut sum, mut n) = (0.0f32, 0u32);
+        for (p, q) in cutout.pixels().zip(on_white.pixels()) {
+            if p[3] == 0 || p[3] == 255 {
+                continue;
+            }
+            let a = f32::from(p[3]) / 255.0;
+            for c in 0..3 {
+                let ideal = a * RED[c] + (1.0 - a) * 255.0;
+                sum += (f32::from(q[c]) - ideal).abs();
+                n += 1;
+            }
+        }
+        assert!(n > 100, "the test image needs plenty of edge pixels");
+        sum / n as f32
+    }
+
+    #[test]
+    fn decontaminate_removes_the_background_tint_from_the_edge() {
+        let mut cutout = contaminated_disk(160);
+        let before = edge_error_on_white(&cutout);
+        decontaminate(&mut cutout);
+        let after = edge_error_on_white(&cutout);
+        // Before: the green of the old background leaks into the edge (tens of levels).
+        assert!(before > 15.0, "before = {before}");
+        // After: practically the ideal red-on-white edge.
+        eprintln!("edge error on white: before = {before:.2}, after = {after:.2}");
+        assert!(after < 4.0, "after = {after}");
+        assert!(after < before / 5.0, "before = {before}, after = {after}");
+    }
+
+    #[test]
+    fn decontaminate_keeps_alpha_and_opaque_pixels_exactly() {
+        let original = contaminated_disk(96);
+        let mut cutout = original.clone();
+        decontaminate(&mut cutout);
+        for (a, b) in original.pixels().zip(cutout.pixels()) {
+            assert_eq!(a[3], b[3], "alpha is never touched");
+            if a[3] == 255 {
+                assert_eq!(a, b, "opaque pixels stay bit-exact");
+            }
+        }
+    }
+
+    #[test]
+    fn decontaminate_gives_transparent_pixels_the_subject_color() {
+        let mut cutout = contaminated_disk(160);
+        decontaminate(&mut cutout);
+        // Just outside the 4 px edge: alpha 0 but the color is red, not green or black.
+        let (cx, cy) = (80u32, 80u32);
+        let r = (160.0f32 * 0.3) as u32;
+        let p = cutout.get_pixel(cx + r + 5, cy);
+        assert_eq!(p[3], 0);
+        assert!(p[0] > 200 && p[1] < 60, "{p:?}");
+    }
+
+    #[test]
+    fn decontaminate_handles_degenerate_images() {
+        let mut empty = RgbaImage::new(0, 0);
+        decontaminate(&mut empty);
+        let mut one = RgbaImage::from_pixel(1, 1, Rgba([10, 20, 30, 128]));
+        decontaminate(&mut one);
+        let mut transparent = RgbaImage::from_pixel(5, 3, Rgba([0, 0, 0, 0]));
+        decontaminate(&mut transparent);
+        assert!(transparent.pixels().all(|p| p[3] == 0));
+    }
+
+    #[test]
+    fn box_blur_matches_a_naive_mean() {
+        let (w, h, r) = (7usize, 5usize, 2usize);
+        let src: Vec<f32> = (0..w * h).map(|i| ((i * 37) % 11) as f32).collect();
+        let fast = box_blur(&src, w, h, r);
+        for y in 0..h {
+            for x in 0..w {
+                let (mut sum, mut n) = (0.0, 0.0);
+                for yy in y.saturating_sub(r)..=(y + r).min(h - 1) {
+                    for xx in x.saturating_sub(r)..=(x + r).min(w - 1) {
+                        sum += src[yy * w + xx];
+                        n += 1.0;
+                    }
+                }
+                assert!((fast[y * w + x] - sum / n).abs() < 1e-4, "({x}, {y})");
+            }
+        }
+    }
+
+    fn square_mask() -> GrayImage {
+        // 40x40: a 20x20 square (rows/cols 10..30) of 255.
+        let mut m = GrayImage::new(40, 40);
+        for y in 10..30 {
+            for x in 10..30 {
+                m.put_pixel(x, y, image::Luma([255]));
+            }
+        }
+        m
+    }
+
+    fn opaque_count(m: &GrayImage) -> usize {
+        m.pixels().filter(|p| p[0] == 255).count()
+    }
+
+    #[test]
+    fn shrink_erodes_by_the_requested_number_of_pixels() {
+        let m = square_mask();
+        let opts = |shrink| CutOptions {
+            shrink,
+            ..CutOptions::default()
+        };
+        assert_eq!(refine_mask(&m, &opts(0)), m);
+        let eroded = refine_mask(&m, &opts(3));
+        // A square loses exactly 3 px per side: 14 x 14.
+        assert_eq!(opaque_count(&eroded), 14 * 14);
+        assert_eq!(eroded.get_pixel(13, 20)[0], 255);
+        assert_eq!(eroded.get_pixel(12, 20)[0], 0);
+        assert_eq!(eroded.get_pixel(26, 20)[0], 255);
+        assert_eq!(eroded.get_pixel(27, 20)[0], 0);
+        // More than half of the square: it vanishes, no panic.
+        assert_eq!(opaque_count(&refine_mask(&m, &opts(50))), 0);
+    }
+
+    #[test]
+    fn shrink_does_not_erode_from_the_image_border() {
+        let m = GrayImage::from_pixel(10, 10, image::Luma([255]));
+        let opts = CutOptions {
+            shrink: 4,
+            ..CutOptions::default()
+        };
+        assert_eq!(refine_mask(&m, &opts), m);
+    }
+
+    #[test]
+    fn feather_softens_the_edge_without_moving_the_core() {
+        let m = square_mask();
+        let opts = CutOptions {
+            feather: 6,
+            ..CutOptions::default()
+        };
+        let soft = refine_mask(&m, &opts);
+        // Intermediate values appear around the edge...
+        let mid = soft.pixels().filter(|p| p[0] > 10 && p[0] < 245).count();
+        assert!(mid > 40, "{mid}");
+        // ...the middle stays solid and the far background stays empty.
+        assert_eq!(soft.get_pixel(20, 20)[0], 255);
+        assert_eq!(soft.get_pixel(0, 0)[0], 0);
+        // The edge midpoint sits where the original edge was (50 % at the border pixel line).
+        let edge = soft.get_pixel(10, 20)[0];
+        assert!((60..200).contains(&edge), "{edge}");
     }
 
     // --- I/O verification against the catalog ------------------------------------------
