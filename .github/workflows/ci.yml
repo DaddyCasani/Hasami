@@ -3,8 +3,8 @@ name: CI
 on:
   push:
     branches: [main]
-    # Las etiquetas de versión también pasan por CI: ahí el test de release exige que
-    # models.json no tenga placeholders (TODO_VERIFY_*).
+    # Release tags also go through CI: there the release tests require that models.json has no
+    # TODO_VERIFY_* placeholders and that <NOMBRE_TITULAR> / <REPO_URL> have been replaced.
     tags: ["v*"]
   pull_request:
 
@@ -37,5 +37,45 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # Fails if a message exists in one language and not in the other, if a catalog key is
+      # unused, or if a user-facing message is hardcoded. Also part of `cargo test --workspace`;
+      # it is repeated here so a missing translation is easy to spot in the CI log.
+      - name: translations (EN/ES catalogs)
+        run: cargo test -p hasami-cli i18n
+
       - name: cargo test
         run: cargo test --workspace
+
+  # WebP export needs libwebp. The `webp` crate compiles the bundled C sources, so the only system
+  # requirement is a C toolchain. This job installs it explicitly (it is already present on
+  # `ubuntu-latest`, but the requirement is then documented and checked), builds libwebp, makes
+  # sure no system libwebp is linked, and runs the WebP and metadata tests.
+  webp:
+    name: libwebp build + WebP tests (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install system packages (C toolchain for the bundled libwebp)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential
+
+      - name: Build hasami (compiles libwebp)
+        run: cargo build -p hasami-cli --locked
+
+      - name: Check libwebp is statically bundled
+        run: |
+          if ldd target/debug/hasami | grep -i webp; then
+            echo "hasami links a system libwebp; it should use the bundled one" >&2
+            exit 1
+          fi
+
+      - name: WebP and image metadata tests
+        run: "cargo test -p hasami-core --lib --locked -- pipeline::export imageio::"

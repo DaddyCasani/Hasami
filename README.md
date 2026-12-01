@@ -286,7 +286,12 @@ cargo test -p hasami-core --release --test real_model -- --ignored --nocapture
 
 They check that each real ONNX file matches its `models.json` contract and that the alpha mask is soft (contains intermediate values, not only 0 and 255). Set `HASAMI_TEST_IMAGE=/path/photo.jpg` to use a real photo instead of the built-in synthetic scene, and `HASAMI_HOME` to use another model cache.
 
-CI (`.github/workflows/ci.yml`) runs `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` on pushes to `main`, pull requests and `v*` tags.
+CI (`.github/workflows/ci.yml`) runs on pushes to `main`, pull requests and `v*` tags, with two jobs on `ubuntu-latest`:
+
+- `check`: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, a dedicated step for the EN/ES translation tests (`cargo test -p hasami-cli i18n`, which fails on a missing or orphan key or a hardcoded message), and `cargo test --workspace`.
+- `webp`: installs the system packages libwebp needs (`build-essential`, i.e. a C compiler; no system `libwebp` or `pkg-config`), compiles the bundled libwebp, checks that the binary does not link a system libwebp, and runs the WebP export and metadata tests. This is the same requirement listed under [Build requirements](#build-requirements).
+
+On `v*` tags, extra tests fail the run while `models.json` has `TODO_VERIFY_*` placeholders or the `<NOMBRE_TITULAR>` / `<REPO_URL>` placeholders have not been replaced.
 
 ## Credits and license
 
