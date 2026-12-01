@@ -85,7 +85,7 @@ Add `-v` for Hasami logs, `-vv` to also see ONNX Runtime/WebGPU details.
 
 | `--device` | Behavior                                                                                       |
 |------------|------------------------------------------------------------------------------------------------|
-| `auto`     | Try WebGPU. If it cannot be registered, or fails during inference, silently fall back to CPU   |
+| `auto`     | Try WebGPU. If it cannot be registered, or fails during inference, fall back to CPU. The reason is logged (`-v`) and the CPU fallback is announced |
 | `gpu`      | Require WebGPU. Fails with a clear error instead of falling back                               |
 | `cpu`      | CPU only                                                                                       |
 
@@ -99,7 +99,28 @@ Notes:
 
 - Some GPUs have lower limits than some models need. For example, BiRefNet Lite fails on WebGPU on an Intel Iris Xe (a shader needs 17 storage buffers, the limit is 16). With `--device auto` Hasami detects the failure and finishes on CPU; with `--device gpu` it reports the error. BEN2 runs fine on the same GPU.
 - On Linux the binary loads `libwebgpu_dawn.so` at runtime. The build adds `$ORIGIN` and `$ORIGIN/../lib` to the rpath, so keep that library next to the `hasami` executable (Cargo already places it in `target/<profile>/`) or in `../lib` when installing the binary elsewhere. On Windows put the DLL next to the `.exe`.
-- A working Vulkan driver is required for the GPU path (`vulkaninfo --summary` should list your GPU).
+- A working Vulkan driver is required for the GPU path (see below).
+
+### Checking Vulkan and forcing CPU
+
+```bash
+# Linux: the GPU must appear here (package vulkan-tools / vulkan-utils)
+vulkaninfo --summary
+
+# Force CPU for one run, or for the whole shell session
+hasami cut photo.jpg --device cpu
+export HASAMI_DEVICE=cpu
+```
+
+If `--device gpu` fails, the error explains what to check (Vulkan driver, access to `/dev/dri`) and suggests `--device cpu`. With `--device auto` you never get that error: Hasami uses the CPU and logs why (run with `-v`).
+
+### `hasami doctor`
+
+```bash
+hasami doctor [--model ben2-base]
+```
+
+Prints the ONNX Runtime build, the compiled features, whether the WebGPU and CPU providers register correctly, and (if the model is downloaded) a benchmark on a synthetic image. For each backend it reports the session load time, the **first run** (on WebGPU this includes shader compilation) and the **stable time** (mean of the next 3 runs), so you can tell one-off warm-up cost from steady-state speed.
 
 ## Models and licenses
 

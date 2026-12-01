@@ -5,13 +5,16 @@
 //!
 //! - [`config`]: rutas de caché por SO y selección de [`Device`](config::Device).
 //! - [`models`]: catálogo `models.json` + descarga bajo demanda con SHA-256.
+//! - [`doctor`]: diagnóstico y benchmark de backends.
 //! - [`runtime`]: sesiones `ort` con WebGPU (Vulkan/D3D12/Metal) y fallback a CPU.
 //! - [`pipeline`]: contratos de `cut`, `upscale`, `vectorize` y `export`.
 
 pub mod config;
+pub mod doctor;
 pub mod error;
 pub mod models;
 pub mod pipeline;
+pub(crate) mod probe;
 pub mod runtime;
 
 pub use config::{Config, Device};

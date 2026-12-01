@@ -4,13 +4,14 @@ use std::{
     io::{IsTerminal, Write},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use hasami_core::{
     Backend, Config, Device, FsModelManager, ModelEntry, ModelManager, ModelTask,
+    doctor::{self, BackendTiming},
     models::{DownloadProgress, ModelStatus},
     pipeline::{
         cut::{Background, CutOptions, CutSession},
@@ -75,8 +76,17 @@ enum Command {
     /// Gestiona el catálogo y la caché de modelos.
     #[command(subcommand)]
     Models(ModelsCommand),
+    /// Diagnostica el runtime: ONNX Runtime, registro de WebGPU y tiempos reales GPU vs CPU.
+    Doctor(DoctorArgs),
     /// Arranca el servidor MCP por stdio.
     Mcp,
+}
+
+#[derive(Debug, Args)]
+struct DoctorArgs {
+    /// Modelo con el que medir (debe estar descargado). Por defecto, el de `background_removal`.
+    #[arg(short, long)]
+    model: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -244,6 +254,7 @@ async fn main() -> Result<()> {
         Command::Upscale(args) => cmd_upscale(args),
         Command::Vectorize(args) => cmd_vectorize(args),
         Command::Models(cmd) => cmd_models(config, cmd).await,
+        Command::Doctor(args) => cmd_doctor(config, args),
         Command::Mcp => hasami_mcp::serve_stdio(config).await,
     }
 }
@@ -527,6 +538,140 @@ fn cmd_vectorize(args: VectorizeArgs) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------------------
+// doctor
+// ---------------------------------------------------------------------------------------
+
+fn fmt_duration(d: Duration) -> String {
+    if d.as_secs() >= 1 {
+        format!("{:.2} s", d.as_secs_f64())
+    } else {
+        format!("{} ms", d.as_millis())
+    }
+}
+
+fn print_timing(t: &BackendTiming) {
+    let note = if t.backend == Backend::WebGpu {
+        " (incluye compilación de shaders)"
+    } else {
+        ""
+    };
+    println!(
+        "  {:<7} sesión {:>9} | 1ª ejecución {:>9}{note} | estable {:>9} (media de {})",
+        t.backend.as_str(),
+        fmt_duration(t.session_create),
+        fmt_duration(t.first_run),
+        fmt_duration(t.steady_mean()),
+        t.steady.len()
+    );
+}
+
+/// Extrae `rel-1.31.0 (402979a)` de la cadena de build de ONNX Runtime.
+fn ort_version_label(build_info: &str) -> String {
+    let field = |key: &str| {
+        build_info
+            .split([',', ' '])
+            .find_map(|part| part.strip_prefix(key))
+    };
+    match (field("git-branch="), field("git-commit-id=")) {
+        (Some(branch), Some(commit)) => format!("{branch} ({commit})"),
+        (Some(branch), None) => branch.to_owned(),
+        _ => build_info.to_owned(),
+    }
+}
+
+fn cmd_doctor(config: Config, args: DoctorArgs) -> Result<()> {
+    use hasami_core::runtime::{probe_backend, runtime_info};
+
+    let info = runtime_info();
+    println!("Hasami doctor (hasami {})", hasami_core::VERSION);
+    println!("Sistema:        {} {}", info.os, info.arch);
+    println!(
+        "ONNX Runtime:   {} (API 1.{})",
+        ort_version_label(&info.ort_build_info),
+        info.ort_api_version
+    );
+    println!(
+        "Compilado con:  WebGPU: {} | CPU: si",
+        if info.webgpu_compiled { "si" } else { "no" }
+    );
+    println!("API gráfica:    {} (vía Dawn)", info.graphics_api);
+
+    println!("\nRegistro de proveedores (modelo mínimo en memoria):");
+    let mut webgpu_ok = false;
+    for backend in [Backend::WebGpu, Backend::Cpu] {
+        match probe_backend(backend) {
+            Ok(d) => {
+                println!(
+                    "  {:<7} OK, registrado en {}",
+                    backend.as_str(),
+                    fmt_duration(d)
+                );
+                webgpu_ok |= backend == Backend::WebGpu;
+            }
+            Err(e) => {
+                println!("  {:<7} FALLO: {e}", backend.as_str());
+                if backend == Backend::WebGpu {
+                    println!(
+                        "          Prueba `vulkaninfo --summary` o fuerza CPU con --device cpu."
+                    );
+                }
+            }
+        }
+    }
+
+    // Benchmark con el modelo real, si está instalado.
+    let manager = FsModelManager::from_config(config)?;
+    let entry = select_background_model(&manager, args.model.as_deref())?.clone();
+    let ModelStatus::Installed { path, .. } = manager.status(&entry.id)? else {
+        println!(
+            "\nModelo `{}` no instalado: se omite el benchmark. Descárgalo con `hasami models download {}`.",
+            entry.id, entry.id
+        );
+        return Ok(());
+    };
+
+    const SIZE: u32 = 512;
+    println!(
+        "\nBenchmark con `{}` (imagen sintética {SIZE}x{SIZE}; cada ejecución = preproceso + inferencia + postproceso):",
+        entry.id
+    );
+    let opts = CutOptions::for_model(&entry);
+    let image = doctor::synthetic_image(SIZE, SIZE);
+    let mut results: Vec<BackendTiming> = Vec::new();
+    for device in [Device::Gpu, Device::Cpu] {
+        if device == Device::Gpu && !webgpu_ok {
+            println!("  webgpu  omitido (no se registró en el paso anterior)");
+            continue;
+        }
+        match doctor::benchmark(&path, &opts, device, &image) {
+            Ok(t) => {
+                print_timing(&t);
+                results.push(t);
+            }
+            Err(e) => println!(
+                "  {:<7} FALLO: {e}",
+                device.as_str().replace("gpu", "webgpu")
+            ),
+        }
+    }
+
+    if let [gpu, cpu] = results.as_slice() {
+        let (g, c) = (
+            gpu.steady_mean().as_secs_f64(),
+            cpu.steady_mean().as_secs_f64(),
+        );
+        if g > 0.0 {
+            let verdict = if c > g { "más rápida" } else { "más lenta" };
+            println!(
+                "\nEn régimen estable la GPU (WebGPU) es {:.1}x {verdict} que la CPU para este modelo.",
+                if c > g { c / g } else { g / c }
+            );
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
 // models
 // ---------------------------------------------------------------------------------------
 
@@ -621,6 +766,17 @@ async fn cmd_models(config: Config, cmd: ModelsCommand) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ort_version_label_is_extracted() {
+        assert_eq!(
+            ort_version_label(
+                "ORT Build Info: git-branch=rel-1.31.0, git-commit-id=402979a, build type=Release"
+            ),
+            "rel-1.31.0 (402979a)"
+        );
+        assert_eq!(ort_version_label("desconocido"), "desconocido");
+    }
 
     fn cut_args(input: &Path) -> CutArgs {
         let Cli {
