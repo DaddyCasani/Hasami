@@ -235,7 +235,18 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-The test suite needs no network access and no model files. End-to-end inference is covered with a tiny ONNX graph generated in memory (FP32 and FP16 variants), and the downloader is tested against a local HTTP server.
+The default test suite needs no network access and no model files. End-to-end inference is covered with a tiny ONNX graph generated in memory (FP32 and FP16 variants), and the downloader is tested against a local HTTP server.
+
+Tests that run the **real models** are marked `#[ignore]` and are not part of CI. Run them by hand (they download the models into your cache if missing, ~200 MiB each, and take a minute):
+
+```bash
+cargo test -p hasami-core --release --test real_model -- --ignored --nocapture
+# or: cargo test --workspace --release -- --ignored
+```
+
+They check that each real ONNX file matches its `models.json` contract and that the alpha mask is soft (contains intermediate values, not only 0 and 255). Set `HASAMI_TEST_IMAGE=/path/photo.jpg` to use a real photo instead of the built-in synthetic scene, and `HASAMI_HOME` to use another model cache.
+
+CI (`.github/workflows/ci.yml`) runs `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` on pushes to `main`, pull requests and `v*` tags.
 
 ## License
 
