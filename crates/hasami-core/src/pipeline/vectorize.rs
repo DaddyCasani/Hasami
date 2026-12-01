@@ -17,18 +17,32 @@ pub enum VectorizePreset {
     Logo,
     /// Flat illustration: more colors, medium detail.
     Flat,
+    /// Line art: black-and-white strokes, adaptive threshold.
+    #[serde(rename = "lineart")]
+    LineArt,
     /// Pixel art: no smoothing, straight corners (each pixel is a square).
+    #[serde(rename = "pixelart")]
     PixelArt,
+    /// Photo posterization: limited palette, heavy output. Explicit opt-in only.
+    PhotoPoster,
 }
 
 impl VectorizePreset {
-    pub const ALL: [VectorizePreset; 3] = [Self::Logo, Self::Flat, Self::PixelArt];
+    pub const ALL: [VectorizePreset; 5] = [
+        Self::Logo,
+        Self::Flat,
+        Self::LineArt,
+        Self::PixelArt,
+        Self::PhotoPoster,
+    ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Logo => "logo",
             Self::Flat => "flat",
-            Self::PixelArt => "pixel-art",
+            Self::LineArt => "lineart",
+            Self::PixelArt => "pixelart",
+            Self::PhotoPoster => "photo-poster",
         }
     }
 }
@@ -111,6 +125,32 @@ impl VectorizeOptions {
                 },
                 2,
             ),
+            VectorizePreset::LineArt => (
+                TraceParams {
+                    mode: CurveMode::Spline,
+                    filter_speckle: 4,
+                    color_precision: 1,
+                    layer_difference: 32,
+                    corner_threshold: 60,
+                    length_threshold_x10: 40,
+                    splice_threshold: 45,
+                    hierarchical_stacked: true,
+                },
+                2,
+            ),
+            VectorizePreset::PhotoPoster => (
+                TraceParams {
+                    mode: CurveMode::Spline,
+                    filter_speckle: 16,
+                    color_precision: 4,
+                    layer_difference: 32,
+                    corner_threshold: 60,
+                    length_threshold_x10: 40,
+                    splice_threshold: 45,
+                    hierarchical_stacked: true,
+                },
+                1,
+            ),
             VectorizePreset::PixelArt => (
                 TraceParams {
                     mode: CurveMode::Polygon,
@@ -190,10 +230,14 @@ mod tests {
     }
 
     #[test]
-    fn preset_names_are_kebab_case() {
+    fn preset_names_match_the_cli() {
         assert_eq!(
             serde_json::to_string(&VectorizePreset::PixelArt).unwrap(),
-            "\"pixel-art\""
+            "\"pixelart\""
+        );
+        assert_eq!(
+            serde_json::to_string(&VectorizePreset::PhotoPoster).unwrap(),
+            "\"photo-poster\""
         );
         for p in VectorizePreset::ALL {
             assert_eq!(

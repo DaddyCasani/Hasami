@@ -1,0 +1,345 @@
+//! `hasami analyze`: measures an image and says whether (and how) it is worth vectorizing.
+
+use std::path::PathBuf;
+
+use anyhow::{Result, bail};
+use clap::Args;
+use hasami_core::pipeline::analyze::{Analysis, ImageKind, Reason, analyze};
+
+use crate::{i18n::t, load_image};
+
+#[derive(Debug, Args)]
+pub struct AnalyzeArgs {
+    /// Image to analyze (a single file).
+    pub input: PathBuf,
+
+    /// Print the result as JSON (keys are always in English) instead of text.
+    #[arg(long)]
+    pub json: bool,
+}
+
+pub fn run(args: AnalyzeArgs) -> Result<()> {
+    if args.input.is_dir() {
+        bail!(t!("analyze.err_not_file", path = args.input.display()));
+    }
+    let img = load_image(&args.input)?.to_rgba8();
+    let analysis = analyze(&img);
+    if args.json {
+        println!("{}", to_json(&args.input, &analysis)?);
+    } else {
+        print_report(&args.input, &analysis);
+    }
+    Ok(())
+}
+
+/// The analysis plus the input path, as pretty JSON.
+pub fn to_json(path: &std::path::Path, analysis: &Analysis) -> Result<String> {
+    let mut value = serde_json::to_value(analysis)?;
+    if let Some(map) = value.as_object_mut() {
+        map.insert(
+            "path".to_owned(),
+            serde_json::Value::String(path.display().to_string()),
+        );
+    }
+    Ok(serde_json::to_string_pretty(&value)?)
+}
+
+pub fn kind_label(kind: ImageKind) -> String {
+    match kind {
+        ImageKind::Logo => t!("analyze.kind.logo"),
+        ImageKind::FlatIllustration => t!("analyze.kind.flat_illustration"),
+        ImageKind::LineArt => t!("analyze.kind.line_art"),
+        ImageKind::PixelArt => t!("analyze.kind.pixel_art"),
+        ImageKind::Photo => t!("analyze.kind.photo"),
+    }
+}
+
+/// Number for display: integers without decimals, the rest with one.
+fn num(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-9 {
+        format!("{v:.0}")
+    } else {
+        format!("{v:.1}")
+    }
+}
+
+/// The reason in the current language, from its stable code and values.
+pub fn reason_text(reason: &Reason) -> String {
+    let v = |name: &str| num(reason.values.get(name).copied().unwrap_or(0.0));
+    match reason.code.as_str() {
+        "empty" => t!("analyze.reason.empty"),
+        "single_color" => t!("analyze.reason.single_color"),
+        "tiny" => t!(
+            "analyze.reason.tiny",
+            width = v("width"),
+            height = v("height")
+        ),
+        "pixel_blocks" => t!(
+            "analyze.reason.pixel_blocks",
+            block_size = v("block_size"),
+            exact_colors = v("exact_colors")
+        ),
+        "native_pixel_art" => t!(
+            "analyze.reason.native_pixel_art",
+            width = v("width"),
+            height = v("height"),
+            exact_colors = v("exact_colors")
+        ),
+        "smooth_gradients" => t!(
+            "analyze.reason.smooth_gradients",
+            smooth_block_ratio = v("smooth_block_ratio")
+        ),
+        "many_colors" => t!(
+            "analyze.reason.many_colors",
+            palette_colors = v("palette_colors")
+        ),
+        "high_entropy" => t!(
+            "analyze.reason.high_entropy",
+            color_entropy = v("color_entropy")
+        ),
+        "noise" => t!("analyze.reason.noise", noise_level = v("noise_level")),
+        "photo_not_vectorizable" => t!("analyze.reason.photo_not_vectorizable"),
+        "thin_strokes" => t!(
+            "analyze.reason.thin_strokes",
+            ink_ratio = v("ink_ratio"),
+            stroke_width = v("stroke_width")
+        ),
+        "few_flat_colors" => t!(
+            "analyze.reason.few_flat_colors",
+            palette_colors = v("palette_colors"),
+            flat_block_ratio = v("flat_block_ratio")
+        ),
+        "plain_background" => t!(
+            "analyze.reason.plain_background",
+            dominant_color_ratio = v("dominant_color_ratio"),
+            transparent_ratio = v("transparent_ratio")
+        ),
+        "flat_areas" => t!(
+            "analyze.reason.flat_areas",
+            palette_colors = v("palette_colors"),
+            flat_block_ratio = v("flat_block_ratio")
+        ),
+        "not_flat_enough" => t!(
+            "analyze.reason.not_flat_enough",
+            flat_block_ratio = v("flat_block_ratio"),
+            palette_colors = v("palette_colors")
+        ),
+        // A code from a newer core: show its English sentence rather than nothing.
+        _ => reason.message.clone(),
+    }
+}
+
+fn yes_no(b: bool) -> String {
+    if b { t!("common.yes") } else { t!("common.no") }
+}
+
+fn pct(v: f64) -> String {
+    format!("{:.1}", v * 100.0)
+}
+
+fn print_report(path: &std::path::Path, a: &Analysis) {
+    let s = &a.stats;
+    println!(
+        "{}",
+        t!(
+            "analyze.header",
+            path = path.display(),
+            width = s.width,
+            height = s.height
+        )
+    );
+    println!(
+        "{}",
+        t!(
+            "analyze.kind",
+            kind = kind_label(a.kind),
+            confidence = format!("{:.0}", a.confidence * 100.0)
+        )
+    );
+    match a.recommended_preset {
+        Some(preset) if a.vectorizable => println!(
+            "{}",
+            t!("analyze.vectorizable_yes", preset = preset.as_str())
+        ),
+        _ => {
+            println!("{}", t!("analyze.vectorizable_no"));
+            println!("{}", t!("analyze.alternative"));
+        }
+    }
+
+    println!();
+    println!("{}", t!("analyze.reasons_title"));
+    for reason in &a.reasons {
+        println!("  - {}", reason_text(reason));
+    }
+
+    println!();
+    println!("{}", t!("analyze.stats_title"));
+    println!(
+        "  {}",
+        t!(
+            "analyze.stat.alpha",
+            alpha = yes_no(s.has_alpha),
+            transparent = pct(s.transparent_ratio)
+        )
+    );
+    let exact = if s.exact_colors_capped {
+        format!("{}+", s.exact_colors)
+    } else {
+        s.exact_colors.to_string()
+    };
+    println!(
+        "  {}",
+        t!(
+            "analyze.stat.colors",
+            palette = s.palette_colors,
+            exact = exact
+        )
+    );
+    println!(
+        "  {}",
+        t!(
+            "analyze.stat.entropy",
+            value = format!("{:.1}", s.color_entropy)
+        )
+    );
+    println!(
+        "  {}",
+        t!("analyze.stat.dominant", value = pct(s.dominant_color_ratio))
+    );
+    println!(
+        "  {}",
+        t!(
+            "analyze.stat.edges",
+            density = pct(s.edge_density),
+            sharpness = pct(s.edge_sharpness)
+        )
+    );
+    println!(
+        "  {}",
+        t!(
+            "analyze.stat.areas",
+            flat = pct(s.flat_block_ratio),
+            smooth = pct(s.smooth_block_ratio),
+            busy = pct(s.busy_block_ratio)
+        )
+    );
+    println!(
+        "  {}",
+        t!(
+            "analyze.stat.noise",
+            value = format!("{:.1}", s.noise_level)
+        )
+    );
+    let stroke = s
+        .stroke_width
+        .map_or_else(|| t!("analyze.na"), |w| format!("{w:.1}"));
+    println!(
+        "  {}",
+        t!(
+            "analyze.stat.ink",
+            ink = pct(s.ink_ratio),
+            two_tone = pct(s.two_tone_ratio),
+            stroke = stroke
+        )
+    );
+    println!(
+        "  {}",
+        t!(
+            "analyze.stat.blocks",
+            size = s.block_size,
+            change = pct(s.block_change_ratio)
+        )
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use hasami_core::pipeline::analyze::REASON_CODES;
+    use image::{Rgba, RgbaImage};
+
+    use super::*;
+    use crate::i18n::{Lang, tr};
+
+    #[test]
+    fn every_reason_code_has_a_localized_text() {
+        for code in REASON_CODES {
+            let reason = Reason {
+                code: code.to_owned(),
+                message: "SENTINEL".to_owned(),
+                values: std::collections::BTreeMap::new(),
+            };
+            let text = reason_text(&reason);
+            assert_ne!(
+                text, "SENTINEL",
+                "`{code}` falls through to the English message"
+            );
+            assert!(
+                !text.contains('{'),
+                "`{code}`: unfilled placeholder in {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn spanish_catalog_covers_the_kind_labels_and_reasons() {
+        for key in [
+            "analyze.kind.logo",
+            "analyze.kind.flat_illustration",
+            "analyze.kind.line_art",
+            "analyze.kind.pixel_art",
+            "analyze.kind.photo",
+        ] {
+            assert_ne!(tr(Lang::Es, key, &[]), key);
+        }
+        assert_eq!(
+            tr(
+                Lang::Es,
+                "analyze.kind",
+                &[("kind", "x".into()), ("confidence", "9".into())]
+            ),
+            "Tipo: x (confianza 9 %)"
+        );
+        assert_eq!(
+            tr(
+                Lang::En,
+                "analyze.kind",
+                &[("kind", "x".into()), ("confidence", "9".into())]
+            ),
+            "Type: x (confidence 9 %)"
+        );
+    }
+
+    #[test]
+    fn json_keys_are_english_and_include_the_path() {
+        let img = RgbaImage::from_pixel(32, 32, Rgba([255, 0, 0, 255]));
+        let analysis = analyze(&img);
+        let json = to_json(std::path::Path::new("in.png"), &analysis).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        for key in [
+            "path",
+            "kind",
+            "vectorizable",
+            "confidence",
+            "recommended_preset",
+            "reasons",
+            "stats",
+        ] {
+            assert!(v.get(key).is_some(), "missing key {key}");
+        }
+        assert_eq!(v["path"], "in.png");
+        assert_eq!(v["kind"], "logo");
+        assert_eq!(v["recommended_preset"], "logo");
+    }
+
+    #[test]
+    fn rejects_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = run(AnalyzeArgs {
+            input: dir.path().to_path_buf(),
+            json: false,
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("not a file"));
+    }
+}

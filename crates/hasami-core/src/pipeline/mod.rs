@@ -7,6 +7,7 @@
 //!            (RGBA)   (RGB + α)    (SVG)        (PNG/WebP/AVIF/SVG)
 //! ```
 
+pub mod analyze;
 pub mod cut;
 pub mod export;
 pub mod preview;

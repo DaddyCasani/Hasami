@@ -1,5 +1,6 @@
 //! `hasami` binary: CLI on top of `hasami-core` and `hasami-mcp`.
 
+mod analyze_cmd;
 mod errors;
 mod i18n;
 mod process_cmd;
@@ -104,6 +105,8 @@ enum Command {
     Upscale(upscale_cmd::UpscaleArgs),
     /// Chain steps in one go: cut, then upscale, then trim and export.
     Process(process_cmd::ProcessArgs),
+    /// Measure an image and say whether (and with which preset) it is worth vectorizing.
+    Analyze(analyze_cmd::AnalyzeArgs),
     /// Vectorize an image to SVG (Phase 3; not implemented yet).
     Vectorize(VectorizeArgs),
     /// Manage the model catalog and cache.
@@ -445,6 +448,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Cut(args) => cmd_cut(config, args).await,
         Command::Upscale(args) => upscale_cmd::run(config, args).await,
         Command::Process(args) => process_cmd::run(config, args).await,
+        Command::Analyze(args) => analyze_cmd::run(args),
         Command::Vectorize(args) => cmd_vectorize(args),
         Command::Models(cmd) => cmd_models(config, cmd).await,
         Command::Doctor(args) => cmd_doctor(config, args),
