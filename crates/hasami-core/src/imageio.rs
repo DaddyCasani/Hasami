@@ -317,7 +317,7 @@ pub(crate) mod testing {
         for (tag, ty, count, value) in &entries {
             entry(&mut out, *tag, *ty, *count, *value);
         }
-        put32(&mut out, 0); // sin IFD siguiente
+        put32(&mut out, 0); // no next IFD
         out.extend_from_slice(description.as_bytes());
         if with_gps {
             out.resize(gps_offset, 0);
@@ -472,7 +472,7 @@ pub(crate) mod testing {
             .unwrap();
         assert!(&plain[..4] == b"RIFF" && &plain[8..12] == b"WEBP");
         let image_chunks = &plain[12..];
-        assert_ne!(&image_chunks[..4], b"VP8X", "se esperaba un WebP simple");
+        assert_ne!(&image_chunks[..4], b"VP8X", "a simple WebP was expected");
 
         let flags = u8::from(exif.is_some()) << 3 | u8::from(icc.is_some()) << 5;
         let mut vp8x = vec![flags, 0, 0, 0];
@@ -511,13 +511,13 @@ mod tests {
     fn expected(orientation: u16) -> ((u32, u32), [[u8; 3]; 4]) {
         match orientation {
             1 => ((32, 16), [RED, GREEN, BLUE, YELLOW]),
-            2 => ((32, 16), [GREEN, RED, YELLOW, BLUE]), // espejo horizontal
+            2 => ((32, 16), [GREEN, RED, YELLOW, BLUE]), // horizontal mirror
             3 => ((32, 16), [YELLOW, BLUE, GREEN, RED]), // 180 grados
-            4 => ((32, 16), [BLUE, YELLOW, RED, GREEN]), // espejo vertical
-            5 => ((16, 32), [RED, BLUE, GREEN, YELLOW]), // transpuesta
-            6 => ((16, 32), [BLUE, RED, YELLOW, GREEN]), // 90 grados horario
-            7 => ((16, 32), [YELLOW, GREEN, BLUE, RED]), // transversa
-            8 => ((16, 32), [GREEN, YELLOW, RED, BLUE]), // 90 grados antihorario
+            4 => ((32, 16), [BLUE, YELLOW, RED, GREEN]), // vertical mirror
+            5 => ((16, 32), [RED, BLUE, GREEN, YELLOW]), // transpose
+            6 => ((16, 32), [BLUE, RED, YELLOW, GREEN]), // 90 degrees clockwise
+            7 => ((16, 32), [YELLOW, GREEN, BLUE, RED]), // transverse
+            8 => ((16, 32), [GREEN, YELLOW, RED, BLUE]), // 90 degrees counter-clockwise
             _ => unreachable!(),
         }
     }
@@ -546,7 +546,7 @@ mod tests {
                 dims,
                 "EXIF {orientation}: dimensiones"
             );
-            assert_eq!(corners(&img), colors, "EXIF {orientation}: contenido");
+            assert_eq!(corners(&img), colors, "EXIF {orientation}: content");
         }
     }
 
@@ -572,7 +572,7 @@ mod tests {
         for invalid in [0u16, 9, 200] {
             let bytes = jpeg_with_exif(&quadrants(), Some(invalid), false);
             let img = load_from_memory(&bytes).unwrap();
-            assert_eq!((img.width(), img.height()), (32, 16), "valor {invalid}");
+            assert_eq!((img.width(), img.height()), (32, 16), "value {invalid}");
         }
     }
 
@@ -809,7 +809,7 @@ mod tests {
         }
         assert!(
             out.get_pixel(2, 0).0[0] > 170,
-            "la conversión debe aclarar el gris medio"
+            "the conversion must lighten the mid grey"
         );
     }
 
@@ -817,7 +817,7 @@ mod tests {
     fn load_image_sniffs_content_and_applies_orientation_from_disk() {
         let dir = tempfile::tempdir().unwrap();
         // A PNG with a .jpg extension and orientation 6.
-        let path = dir.path().join("foto.jpg");
+        let path = dir.path().join("photo.jpg");
         std::fs::write(&path, png_with_exif(&quadrants(), Some(6), false)).unwrap();
         let img = load_image(&path).unwrap();
         assert_eq!((img.width(), img.height()), (16, 32));
@@ -826,7 +826,7 @@ mod tests {
             load_image(&dir.path().join("nope.png")),
             Err(HasamiError::Io { .. })
         ));
-        std::fs::write(dir.path().join("roto.png"), b"no es una imagen").unwrap();
+        std::fs::write(dir.path().join("roto.png"), b"not an image").unwrap();
         assert!(load_image(&dir.path().join("roto.png")).is_err());
     }
 }

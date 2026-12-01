@@ -47,7 +47,7 @@ pub enum CurveMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TraceParams {
     pub mode: CurveMode,
-    /// Descarta manchas menores a N px.
+    /// Discards specks smaller than N px.
     pub filter_speckle: u32,
     /// Significant bits per color channel (1-8).
     pub color_precision: u32,

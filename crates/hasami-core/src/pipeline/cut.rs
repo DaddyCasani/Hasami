@@ -832,7 +832,7 @@ mod tests {
     #[test]
     fn auto_trim_respects_alpha_threshold() {
         let mut img = block_image();
-        img.put_pixel(15, 15, Rgba([1, 1, 1, 10])); // ruido casi transparente
+        img.put_pixel(15, 15, Rgba([1, 1, 1, 10])); // almost transparent noise
         assert_eq!(auto_trim(&img, 0, 0).dimensions(), (11, 12));
         assert_eq!(auto_trim(&img, 0, 10).dimensions(), (3, 2));
     }
@@ -846,9 +846,9 @@ mod tests {
     #[test]
     fn composite_over_white() {
         let mut img = RgbaImage::new(3, 1);
-        img.put_pixel(0, 0, Rgba([255, 0, 0, 255])); // opaco: no cambia
+        img.put_pixel(0, 0, Rgba([255, 0, 0, 255])); // opaque: unchanged
         img.put_pixel(1, 0, Rgba([255, 0, 0, 128])); // semitransparente
-        img.put_pixel(2, 0, Rgba([9, 9, 9, 0])); // transparente: fondo puro
+        img.put_pixel(2, 0, Rgba([9, 9, 9, 0])); // transparent: pure background
         let out = composite_over(&img, [255, 255, 255]);
         assert_eq!(*out.get_pixel(0, 0), Rgba([255, 0, 0, 255]));
         assert_eq!(*out.get_pixel(1, 0), Rgba([255, 127, 127, 255]));
@@ -885,7 +885,7 @@ mod tests {
             Background::Solid([255, 136, 0])
         );
         for bad in ["", "#", "#ff", "#fffff", "#gggggg", "blue", "#ffffffff"] {
-            assert!(bad.parse::<Background>().is_err(), "{bad:?} debería fallar");
+            assert!(bad.parse::<Background>().is_err(), "{bad:?} should fail");
         }
     }
 
@@ -974,7 +974,7 @@ mod tests {
     fn synthetic_session(spec: &SegmentationSpec) -> (Session, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let path = testing::write_model(dir.path(), spec);
-        let session = create_session(&path, Device::Cpu).expect("el ONNX sintético debe cargar");
+        let session = create_session(&path, Device::Cpu).expect("the synthetic ONNX must load");
         (session, dir)
     }
 
@@ -1101,14 +1101,14 @@ mod tests {
         let trimmed = cut_background(&input, &mut session, &spec, &opts).unwrap();
         let (w, h) = trimmed.dimensions();
         // 24x16 rectangle (+/- 2 px from the resize smoothing) plus 4 px of margin.
-        assert!((w as i32 - (24 + 8)).abs() <= 4, "ancho {w}");
+        assert!((w as i32 - (24 + 8)).abs() <= 4, "width {w}");
         assert!((h as i32 - (16 + 8)).abs() <= 4, "alto {h}");
-        assert_eq!(trimmed.get_pixel(0, 0)[3], 0, "el margen es transparente");
+        assert_eq!(trimmed.get_pixel(0, 0)[3], 0, "the margin is transparent");
 
         opts.background = Background::Solid([255, 0, 0]);
         let solid = cut_background(&input, &mut session, &spec, &opts).unwrap();
-        assert!(solid.pixels().all(|p| p[3] == 255), "fondo opaco");
-        assert_eq!(solid.get_pixel(0, 0).0, [255, 0, 0, 255], "margen rojo");
+        assert!(solid.pixels().all(|p| p[3] == 255), "opaque background");
+        assert_eq!(solid.get_pixel(0, 0).0, [255, 0, 0, 255], "red margin");
         let (w, h) = solid.dimensions();
         assert_eq!(solid.get_pixel(w / 2, h / 2).0, [255, 255, 255, 255]);
     }

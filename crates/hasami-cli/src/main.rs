@@ -1452,7 +1452,7 @@ mod tests {
             ),
             "rel-1.31.0 (402979a)"
         );
-        assert_eq!(ort_version_label("desconocido"), "desconocido");
+        assert_eq!(ort_version_label("unknown"), "unknown");
     }
 
     fn cut_args(input: &Path) -> CutArgs {
@@ -1487,7 +1487,7 @@ mod tests {
         let cli = Cli::try_parse_from([
             "hasami",
             "cut",
-            "foto.jpg",
+            "photo.jpg",
             "--out",
             "o.webp",
             "--format",
@@ -1507,7 +1507,7 @@ mod tests {
         .unwrap();
         assert!(matches!(cli.device, DeviceArg::Gpu));
         let Command::Cut(a) = cli.command else {
-            panic!("se esperaba `cut`")
+            panic!("expected `cut`")
         };
         assert_eq!(a.io.quality, Some(75));
         assert!(a.flags.trim);
@@ -1525,7 +1525,7 @@ mod tests {
         assert_eq!(a.flags.bg, Background::Transparent);
         assert!(Cli::try_parse_from(["hasami", "cut", "x.png", "--quality", "0"]).is_err());
         assert!(Cli::try_parse_from(["hasami", "cut", "x.png", "--quality", "101"]).is_err());
-        assert!(Cli::try_parse_from(["hasami", "cut", "x.png", "--bg", "rojo"]).is_err());
+        assert!(Cli::try_parse_from(["hasami", "cut", "x.png", "--bg", "red"]).is_err());
         assert!(Cli::try_parse_from(["hasami", "cut", "x.png", "--padding", "4"]).is_err());
         assert!(Cli::try_parse_from(["hasami", "cut", "x.png", "--format", "gif"]).is_err());
     }
@@ -1586,9 +1586,9 @@ mod tests {
     fn output_folder_contents_are_never_inputs() {
         let tmp = tempfile::tempdir().unwrap();
         touch(tmp.path(), "a.png");
-        let out = tmp.path().join("salida");
+        let out = tmp.path().join("out");
         std::fs::create_dir(&out).unwrap();
-        touch(&out, "previo.png");
+        touch(&out, "previous.png");
 
         let names = |inputs: Inputs| -> Vec<String> {
             inputs
@@ -1607,7 +1607,7 @@ mod tests {
             names(collect_inputs(tmp.path(), Some(tmp.path())).unwrap()),
             ["a.png"]
         );
-        assert!(is_inside(&out.join("previo.png"), &out));
+        assert!(is_inside(&out.join("previous.png"), &out));
         assert!(!is_inside(&tmp.path().join("a.png"), &out));
     }
 
@@ -1631,10 +1631,10 @@ mod tests {
         assert!(f(Some(FormatArg::Png), Some("o.webp"), false).is_err());
         assert!(f(None, Some("o.jpg"), false).is_err());
         // Folders (batch or trailing slash): the extension does not count.
-        assert_eq!(f(None, Some("salida"), true).unwrap(), ExportFormat::Png);
-        assert_eq!(f(None, Some("salida/"), false).unwrap(), ExportFormat::Png);
+        assert_eq!(f(None, Some("out"), true).unwrap(), ExportFormat::Png);
+        assert_eq!(f(None, Some("out/"), false).unwrap(), ExportFormat::Png);
         assert_eq!(
-            f(Some(FormatArg::Webp), Some("salida"), true).unwrap(),
+            f(Some(FormatArg::Webp), Some("out"), true).unwrap(),
             ExportFormat::Webp
         );
     }
@@ -1869,11 +1869,11 @@ mod tests {
     fn plans_jobs_into_out_dir_and_never_onto_originals() {
         let tmp = tempfile::tempdir().unwrap();
         touch(tmp.path(), "a.png");
-        let dir = tmp.path().join("resultados");
+        let dir = tmp.path().join("results");
         let args = cut_args_with(tmp.path(), &["--out-dir", dir.to_str().unwrap()]);
         let plan = plan_jobs(&args.io, CUT_SUFFIX, ExportFormat::Png).unwrap();
         assert_eq!(plan.jobs[0].output, dir.join("a_cut.png"));
-        assert!(dir.is_dir(), "--out-dir se crea");
+        assert!(dir.is_dir(), "--out-dir is created");
 
         // --out pointing to the original itself: error.
         let input = tmp.path().join("a.png");
@@ -1914,7 +1914,7 @@ mod tests {
         );
     }
 
-    // --- run_batch: progreso, continuar tras errores, resumen ---------------------------------
+    // --- run_batch: progress, continuing after errors, summary ---------------------------------
 
     fn job(name: &str) -> Job {
         Job {
@@ -2733,13 +2733,13 @@ mod tests {
     fn batch_ignores_previous_results_and_never_overwrites() {
         let tmp = tempfile::tempdir().unwrap();
         let config = probe_config(tmp.path());
-        let photos = tmp.path().join("fotos");
+        let photos = tmp.path().join("photos");
         std::fs::create_dir(&photos).unwrap();
         write_subject(&photos.join("a.png"));
         write_subject(&photos.join("b.jpg"));
-        std::fs::write(photos.join("notas.txt"), b"no es imagen").unwrap();
+        std::fs::write(photos.join("notes.txt"), b"not an image").unwrap();
         // A previous result from another time: it must not be processed or touched.
-        std::fs::write(photos.join("vieja_cut.png"), b"resultado anterior").unwrap();
+        std::fs::write(photos.join("old_cut.png"), b"previous result").unwrap();
 
         run_cut(&config, &photos, &[]).unwrap();
         assert_eq!(
@@ -2749,13 +2749,13 @@ mod tests {
                 "a_cut.png",
                 "b.jpg",
                 "b_cut.png",
-                "notas.txt",
-                "vieja_cut.png"
+                "notes.txt",
+                "old_cut.png"
             ]
         );
         assert_eq!(
-            std::fs::read(photos.join("vieja_cut.png")).unwrap(),
-            b"resultado anterior"
+            std::fs::read(photos.join("old_cut.png")).unwrap(),
+            b"previous result"
         );
         let first = std::fs::read(photos.join("a_cut.png")).unwrap();
         assert!(first.starts_with(b"\x89PNG"));
@@ -2772,14 +2772,14 @@ mod tests {
                 "b.jpg",
                 "b_cut.png",
                 "b_cut_1.png",
-                "notas.txt",
-                "vieja_cut.png"
+                "notes.txt",
+                "old_cut.png"
             ]
         );
         assert_eq!(std::fs::read(photos.join("a_cut.png")).unwrap(), first);
         assert_eq!(
-            std::fs::read(photos.join("vieja_cut.png")).unwrap(),
-            b"resultado anterior"
+            std::fs::read(photos.join("old_cut.png")).unwrap(),
+            b"previous result"
         );
     }
 
@@ -2787,10 +2787,10 @@ mod tests {
     fn batch_with_out_dir_writes_there_and_does_not_overwrite_between_runs() {
         let tmp = tempfile::tempdir().unwrap();
         let config = probe_config(tmp.path());
-        let photos = tmp.path().join("fotos");
+        let photos = tmp.path().join("photos");
         std::fs::create_dir(&photos).unwrap();
         write_subject(&photos.join("a.png"));
-        let out = photos.join("recortes"); // inside the input folder
+        let out = photos.join("cutouts"); // inside the input folder
         let out_arg = out.to_str().unwrap();
 
         run_cut(&config, &photos, &["--out-dir", out_arg]).unwrap();
@@ -2798,7 +2798,7 @@ mod tests {
         assert_eq!(
             file_names(&photos),
             ["a.png"],
-            "nada junto a los originales"
+            "nothing next to the originals"
         );
         assert_eq!(file_names(&out), ["a_cut.png", "a_cut_1.png"]);
     }
@@ -2807,10 +2807,10 @@ mod tests {
     fn batch_continues_after_a_failure_and_exits_with_an_error() {
         let tmp = tempfile::tempdir().unwrap();
         let config = probe_config(tmp.path());
-        let photos = tmp.path().join("fotos");
+        let photos = tmp.path().join("photos");
         std::fs::create_dir(&photos).unwrap();
         write_subject(&photos.join("a.png"));
-        std::fs::write(photos.join("b_rota.png"), b"esto no es un png").unwrap();
+        std::fs::write(photos.join("b_rota.png"), b"this is not a png").unwrap();
         write_subject(&photos.join("c.png"));
 
         let err = run_cut(&config, &photos, &[]).unwrap_err();
@@ -2828,12 +2828,12 @@ mod tests {
         let config = probe_config(tmp.path());
         let input = tmp.path().join("x.png");
         write_subject(&input);
-        let out = tmp.path().join("resultado.png");
+        let out = tmp.path().join("result.png");
         std::fs::write(&out, b"importante").unwrap();
 
         run_cut(&config, &input, &["--out", out.to_str().unwrap()]).unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), b"importante");
-        assert!(tmp.path().join("resultado_1.png").is_file());
+        assert!(tmp.path().join("result_1.png").is_file());
     }
 
     #[test]

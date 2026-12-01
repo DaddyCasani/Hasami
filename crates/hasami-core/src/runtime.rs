@@ -111,9 +111,9 @@ fn gpu_hint() -> &'static str {
     } else if cfg!(target_os = "macos") {
         "WebGPU uses Metal: check that macOS supports your GPU, or use --device cpu"
     } else {
-        "Comprueba que Vulkan funciona (`vulkaninfo --summary` debe listar tu GPU), que el \
-         driver Mesa/NVIDIA/AMD está instalado y que tu usuario puede acceder a /dev/dri; \
-         o usa --device cpu"
+        "Check that Vulkan works (`vulkaninfo --summary` must list your GPU), that the \
+         Mesa/NVIDIA/AMD driver is installed and that your user can access /dev/dri; \
+         or use --device cpu"
     }
 }
 
@@ -258,7 +258,7 @@ mod tests {
     #[test]
     fn cpu_probe_always_registers() {
         // Probe without real weights: the minimal session is created on the CPU.
-        probe_backend(Backend::Cpu).expect("el CPU EP siempre se registra");
+        probe_backend(Backend::Cpu).expect("the CPU EP is always registered");
     }
 
     #[test]

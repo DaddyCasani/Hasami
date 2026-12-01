@@ -2,7 +2,7 @@
 //!
 //! Default model paths (via `directories`, without `qualifier` or `organization`):
 //!
-//! | SO      | Ruta                                                  |
+//! | OS      | Path                                                  |
 //! |---------|-------------------------------------------------------|
 //! | Linux   | `~/.local/share/hasami/models` (honors `XDG_DATA_HOME`) |
 //! | macOS   | `~/Library/Application Support/hasami/models`         |

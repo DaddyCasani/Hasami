@@ -150,7 +150,7 @@ pub enum OutputKind {
 pub struct SegmentationSpec {
     /// `[height, width]` of the model input.
     pub input_size: [u32; 2],
-    /// Media por canal RGB aplicada tras escalar a `[0, 1]`.
+    /// Per-channel RGB mean applied after scaling to `[0, 1]`.
     pub mean: [f32; 3],
     /// Per-channel RGB standard deviation.
     pub std: [f32; 3],
@@ -338,8 +338,8 @@ impl ModelCatalog {
                 path = %path.display(),
                 found = version,
                 expected = SUPPORTED_SCHEMA_VERSION,
-                "models.json del usuario usa un esquema antiguo y se ignora; se usa el catálogo \
-                 embebido. Actualízalo o bórralo"
+                "the user's models.json uses an old schema and is ignored; the embedded catalog is \
+                 used instead. Update or delete it"
             );
             return Ok((Self::embedded()?, CatalogSource::Embedded));
         }
@@ -779,7 +779,7 @@ mod tests {
 
     #[test]
     fn embedded_models_json_parses_and_validates() {
-        let catalog = ModelCatalog::embedded().expect("models.json debe ser válido");
+        let catalog = ModelCatalog::embedded().expect("models.json must be valid");
         assert_eq!(catalog.schema_version, SUPPORTED_SCHEMA_VERSION);
         assert_eq!(catalog.models.len(), 3);
 
@@ -888,16 +888,16 @@ mod tests {
                 "download_url",
                 "sha256",
             ] {
-                assert!(!model[field].is_null(), "{id}: falta `{field}`");
+                assert!(!model[field].is_null(), "{id}: missing `{field}`");
             }
             if model["task"] != "background_removal" {
                 continue;
             }
             for field in ["input_size", "mean", "std", "output", "dtype"] {
-                assert!(!model[field].is_null(), "{id}: falta `{field}`");
+                assert!(!model[field].is_null(), "{id}: missing `{field}`");
             }
             let input_size = model["input_size"].as_array().unwrap();
-            assert_eq!(input_size.len(), 2, "{id}: input_size es [alto, ancho]");
+            assert_eq!(input_size.len(), 2, "{id}: input_size is [height, width]");
             assert!(
                 input_size
                     .iter()
@@ -905,7 +905,7 @@ mod tests {
             );
             for field in ["mean", "std"] {
                 let values = model[field].as_array().unwrap();
-                assert_eq!(values.len(), 3, "{id}: `{field}` necesita 3 valores (RGB)");
+                assert_eq!(values.len(), 3, "{id}: `{field}` needs 3 values (RGB)");
                 assert!(values.iter().all(|v| v.is_number()));
             }
             assert!(
@@ -986,7 +986,7 @@ mod tests {
 
         let mut c = base.clone();
         c.models[1].id = c.models[0].id.clone();
-        assert!(c.validate().is_err(), "ids duplicados");
+        assert!(c.validate().is_err(), "duplicate ids");
 
         let mut c = base.clone();
         c.models[0].file_name = "../evil.onnx".into();
@@ -994,19 +994,19 @@ mod tests {
 
         let mut c = base.clone();
         c.models[0].sha256 = "abc".into();
-        assert!(c.validate().is_err(), "sha256 mal formado");
+        assert!(c.validate().is_err(), "malformed sha256");
 
         let mut c = base.clone();
         c.models[1].default = true;
-        assert!(c.validate().is_err(), "dos defaults para la misma tarea");
+        assert!(c.validate().is_err(), "two defaults for the same task");
 
         let mut c = base.clone();
         c.models[0].revision = " ".into();
-        assert!(c.validate().is_err(), "revision vacía");
+        assert!(c.validate().is_err(), "empty revision");
 
         let mut c = base.clone();
         c.models[0].download_url = "http://example.com/m.onnx".into();
-        assert!(c.validate().is_err(), "solo https");
+        assert!(c.validate().is_err(), "https only");
 
         assert!(ModelCatalog::from_json(r#"{"schema_version":1,"models":[],"x":1}"#).is_err());
     }
@@ -1051,7 +1051,7 @@ mod tests {
             assert!(check_pinned_url(&hf(branch), branch).is_err(), "{branch}");
         }
         // The URL and `revision` must match.
-        assert!(check_pinned_url(&hf(COMMIT), "otro").is_err());
+        assert!(check_pinned_url(&hf(COMMIT), "other").is_err());
         // An abbreviated commit or a tag is not enough.
         assert!(check_pinned_url(&hf("e48a207"), "e48a207").is_err());
         assert!(check_pinned_url(&hf("v1.0"), "v1.0").is_err());
@@ -1073,7 +1073,7 @@ mod tests {
 
         let mut c = base;
         c.models[0].revision = "0000000000000000000000000000000000000000".into();
-        assert!(c.validate().is_err(), "revision distinta de la URL");
+        assert!(c.validate().is_err(), "revision different from the URL");
     }
 
     #[test]
@@ -1083,7 +1083,7 @@ mod tests {
                 assert!(
                     m.download_url
                         .contains(&format!("/resolve/{}/", m.revision)),
-                    "{}: URL sin revisión fijada",
+                    "{}: URL without a pinned revision",
                     m.id
                 );
                 assert!(!m.download_url.contains("/main/"), "{}", m.id);
@@ -1133,7 +1133,7 @@ mod tests {
         let missing = ModelCatalog::embedded().unwrap().unpinned_fields();
         assert!(
             missing.is_empty(),
-            "no se puede publicar {}: models.json aún tiene placeholders: {missing:#?}",
+            "cannot release {}: models.json still has placeholders: {missing:#?}",
             github_ref.unwrap_or_default()
         );
     }
@@ -1151,7 +1151,7 @@ mod tests {
         let (catalog, source) = ModelCatalog::load(&config).unwrap();
         assert_eq!(source, CatalogSource::Embedded);
         assert!(catalog.get("ben2-base").is_ok());
-        assert!(catalog.get("viejo").is_err());
+        assert!(catalog.get("old").is_err());
         // As a direct catalog, a v1 is not accepted.
         assert!(ModelCatalog::from_json(r#"{"schema_version":1,"models":[]}"#).is_err());
 
@@ -1294,7 +1294,7 @@ mod tests {
         assert!(!download::part_path(&path).exists());
 
         let events = events.lock().unwrap();
-        assert!(events.len() >= 2, "debe haber notificaciones de progreso");
+        assert!(events.len() >= 2, "there must be progress notifications");
         let last = events.last().unwrap();
         assert!(last.finished && last.downloaded == body.len() as u64);
         assert_eq!(last.percent(), Some(100));
@@ -1307,20 +1307,20 @@ mod tests {
 
     #[tokio::test]
     async fn checksum_mismatch_deletes_the_download() {
-        let url = serve_once(b"contenido inesperado".to_vec(), 1).await;
+        let url = serve_once(b"unexpected content".to_vec(), 1).await;
         let tmp = tempfile::tempdir().unwrap();
-        let (mgr, _) = local_manager(tmp.path(), url, &sha256_bytes(b"otra cosa"));
+        let (mgr, _) = local_manager(tmp.path(), url, &sha256_bytes(b"something else"));
 
         let err = mgr.ensure_model("ben2-base").await.unwrap_err();
         assert!(matches!(err, HasamiError::ChecksumMismatch { .. }), "{err}");
         let path = mgr.local_path("ben2-base").unwrap();
-        assert!(!path.exists(), "el archivo corrupto se elimina");
+        assert!(!path.exists(), "the corrupt file is deleted");
         assert!(!download::part_path(&path).exists());
     }
 
     #[tokio::test]
     async fn placeholder_sha256_reports_the_computed_hash() {
-        let body = b"pesos de prueba".to_vec();
+        let body = b"test weights".to_vec();
         let url = serve_once(body.clone(), 1).await;
         let tmp = tempfile::tempdir().unwrap();
         let (mgr, _) = local_manager(tmp.path(), url, PLACEHOLDER_SHA256);
@@ -1330,10 +1330,7 @@ mod tests {
         assert_eq!(report.sha256, sha256_bytes(&body));
         assert_eq!(report.expected_sha256, None);
         assert!(!report.verified());
-        assert!(
-            report.path.is_file(),
-            "con placeholder el archivo se conserva"
-        );
+        assert!(report.path.is_file(), "with a placeholder the file is kept");
     }
 
     #[tokio::test]
@@ -1362,18 +1359,18 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let config = Config::with_data_dir(tmp.path());
         let mut catalog = ModelCatalog::embedded().unwrap();
-        catalog.models[0].sha256 = sha256_bytes(b"pesos-falsos");
+        catalog.models[0].sha256 = sha256_bytes(b"fake-weights");
         let filename = catalog.models[0].file_name.clone();
         let id = catalog.models[0].id.clone();
 
         let mgr = FsModelManager::new(config.clone(), catalog);
         std::fs::create_dir_all(&config.models_dir).unwrap();
-        std::fs::write(config.model_path(&filename), b"pesos-falsos").unwrap();
-        mgr.verify(&id).await.expect("hash correcto");
+        std::fs::write(config.model_path(&filename), b"fake-weights").unwrap();
+        mgr.verify(&id).await.expect("correct hash");
         let report = mgr.download_model(&id, false).await.unwrap();
         assert!(report.verified());
 
-        std::fs::write(config.model_path(&filename), b"corrupto").unwrap();
+        std::fs::write(config.model_path(&filename), b"corrupt").unwrap();
         assert!(matches!(
             mgr.verify(&id).await,
             Err(HasamiError::ChecksumMismatch { .. })

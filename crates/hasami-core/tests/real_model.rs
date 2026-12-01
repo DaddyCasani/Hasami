@@ -50,32 +50,32 @@ fn synthetic_scene() -> DynamicImage {
 
 fn test_image() -> DynamicImage {
     match std::env::var_os("HASAMI_TEST_IMAGE") {
-        Some(path) => load_image(path.as_ref()).expect("no se pudo abrir HASAMI_TEST_IMAGE"),
+        Some(path) => load_image(path.as_ref()).expect("could not open HASAMI_TEST_IMAGE"),
         None => synthetic_scene(),
     }
 }
 
 /// Cuts out with model `id` on the CPU and checks that the alpha is soft.
 fn assert_soft_alpha(id: &str) {
-    let config = Config::discover().expect("directorios de usuario");
-    let manager = FsModelManager::from_config(config).expect("catálogo");
-    let entry = manager.catalog().get(id).expect("modelo en el catálogo");
-    let spec = entry.segmentation_spec().expect("contrato de E/S");
+    let config = Config::discover().expect("user directories");
+    let manager = FsModelManager::from_config(config).expect("catalog");
+    let entry = manager.catalog().get(id).expect("model in the catalog");
+    let spec = entry.segmentation_spec().expect("I/O contract");
 
     // Downloads (with SHA-256 verification) if it is not in the cache.
     let model_path = tokio::runtime::Runtime::new()
         .unwrap()
         .block_on(manager.ensure_model(id))
-        .expect("no se pudo obtener el modelo");
+        .expect("could not get the model");
 
     // `open` compares the real ONNX types and shape with models.json.
     let mut session = CutSession::open(&model_path, Device::Cpu, &spec)
-        .unwrap_or_else(|e| panic!("{id}: el ONNX real no cumple models.json: {e}"));
+        .unwrap_or_else(|e| panic!("{id}: the real ONNX does not match models.json: {e}"));
 
     let input = test_image();
     let out = session
         .cut(&input, &CutOptions::default())
-        .unwrap_or_else(|e| panic!("{id}: fallo al recortar: {e}"));
+        .unwrap_or_else(|e| panic!("{id}: cutting failed: {e}"));
     assert_eq!((out.width(), out.height()), (input.width(), input.height()));
 
     let total = out.pixels().len();
@@ -84,34 +84,34 @@ fn assert_soft_alpha(id: &str) {
     let opaque = count(|a| a == 255);
     let intermediate = total - transparent - opaque;
     println!(
-        "{id}: {total} px | transparentes {transparent} | opacos {opaque} | intermedios {intermediate} ({:.3}%)",
+        "{id}: {total} px | transparent {transparent} | opaque {opaque} | intermediate {intermediate} ({:.3}%)",
         100.0 * intermediate as f64 / total as f64
     );
 
     // The mask really separates background and subject...
     assert!(
         count(|a| a < 16) > total / 100,
-        "{id}: casi nada de fondo transparente"
+        "{id}: almost no transparent background"
     );
     assert!(
         count(|a| a > 239) > total / 100,
-        "{id}: casi nada de sujeto opaco"
+        "{id}: almost no opaque subject"
     );
     // ...and it is not a binary mask: there is intermediate alpha (soft edges).
     assert!(
         intermediate > 0,
-        "{id}: el alfa solo contiene 0 y 255 (máscara binaria)"
+        "{id}: alpha only contains 0 and 255 (binary mask)"
     );
 }
 
 #[test]
-#[ignore = "usa el modelo real (~200 MiB, lento); ejecutar con `cargo test -- --ignored`"]
+#[ignore = "uses the real model (~200 MiB, slow); run with `cargo test -- --ignored`"]
 fn ben2_base_produces_a_soft_alpha_mask() {
     assert_soft_alpha("ben2-base");
 }
 
 #[test]
-#[ignore = "usa el modelo real (~200 MiB, lento); ejecutar con `cargo test -- --ignored`"]
+#[ignore = "uses the real model (~200 MiB, slow); run with `cargo test -- --ignored`"]
 fn birefnet_lite_produces_a_soft_alpha_mask() {
     assert_soft_alpha("birefnet-lite");
 }

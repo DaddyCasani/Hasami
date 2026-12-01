@@ -498,7 +498,7 @@ mod tests {
                     assert_eq!(
                         decoded.get_pixel(x, y)[3],
                         img.get_pixel(x, y)[3],
-                        "calidad {quality}, píxel ({x}, {y})"
+                        "quality {quality}, pixel ({x}, {y})"
                     );
                 }
             }
@@ -515,7 +515,7 @@ mod tests {
         // Inside the opaque area the color changes (lossy compression)...
         let differs =
             (0..32).any(|x| decoded.get_pixel(x, 20).0[..3] != img.get_pixel(x, 20).0[..3]);
-        assert!(differs, "q50 debería alterar el RGB");
+        assert!(differs, "q50 should alter the RGB");
     }
 
     #[test]
@@ -701,50 +701,50 @@ mod tests {
     #[test]
     fn default_output_sits_next_to_input() {
         let tmp = tempfile::tempdir().unwrap();
-        let input = tmp.path().join("foto.jpg");
+        let input = tmp.path().join("photo.jpg");
         std::fs::write(&input, b"x").unwrap();
         let out = resolve_output_path(&input, None, "_cut", ExportFormat::Webp).unwrap();
-        assert_eq!(out, tmp.path().join("foto_cut.webp"));
+        assert_eq!(out, tmp.path().join("photo_cut.webp"));
     }
 
     #[test]
     fn output_directory_and_explicit_file() {
         let tmp = tempfile::tempdir().unwrap();
-        let input = tmp.path().join("foto.png");
+        let input = tmp.path().join("photo.png");
         std::fs::write(&input, b"x").unwrap();
-        let dir = tmp.path().join("salida");
+        let dir = tmp.path().join("out");
         std::fs::create_dir(&dir).unwrap();
 
         // Existing directory.
         let out = resolve_output_path(&input, Some(&dir), "_cut", ExportFormat::Png).unwrap();
-        assert_eq!(out, dir.join("foto_cut.png"));
+        assert_eq!(out, dir.join("photo_cut.png"));
         // (Not yet existing) directory given with a trailing slash.
-        let new_dir = format!("{}/nuevo/", tmp.path().display());
+        let new_dir = format!("{}/new/", tmp.path().display());
         let out = resolve_output_path(&input, Some(Path::new(&new_dir)), "_cut", ExportFormat::Png)
             .unwrap();
-        assert_eq!(out, tmp.path().join("nuevo").join("foto_cut.png"));
+        assert_eq!(out, tmp.path().join("new").join("photo_cut.png"));
         // Explicit file.
-        let file = tmp.path().join("resultado.webp");
+        let file = tmp.path().join("result.webp");
         assert_eq!(
             resolve_output_path(&input, Some(&file), "_cut", ExportFormat::Webp).unwrap(),
             file
         );
         // File without extension: the format's is added.
-        let bare = tmp.path().join("resultado");
+        let bare = tmp.path().join("result");
         assert_eq!(
             resolve_output_path(&input, Some(&bare), "_cut", ExportFormat::Png).unwrap(),
-            tmp.path().join("resultado.png")
+            tmp.path().join("result.png")
         );
     }
 
     #[test]
     fn never_resolves_to_the_original_file() {
         let tmp = tempfile::tempdir().unwrap();
-        let input = tmp.path().join("foto.png");
+        let input = tmp.path().join("photo.png");
         std::fs::write(&input, b"x").unwrap();
 
         // Same file, even when written with `..` or through a symlink.
-        let sneaky = tmp.path().join("sub/../foto.png");
+        let sneaky = tmp.path().join("sub/../photo.png");
         std::fs::create_dir(tmp.path().join("sub")).unwrap();
         for out in [&input, &sneaky] {
             assert!(matches!(
@@ -813,7 +813,7 @@ mod tests {
         for input in inputs {
             assert!(
                 contains(&input, SECRET.as_bytes()),
-                "la entrada sí tiene los metadatos"
+                "the input does carry the metadata"
             );
 
             let img = load_from_memory(&input).unwrap().to_rgba8();
@@ -824,7 +824,7 @@ mod tests {
             ] {
                 let out = encode_image(&img, &ExportOptions { format, quality }).unwrap();
 
-                assert!(!contains(&out, SECRET.as_bytes()), "{format:?}: texto EXIF");
+                assert!(!contains(&out, SECRET.as_bytes()), "{format:?}: EXIF text");
                 assert!(!contains(&out, b"Exif\0\0"), "{format:?}: cabecera Exif");
                 match format {
                     ExportFormat::Png => {
@@ -833,7 +833,7 @@ mod tests {
                         for chunk in &chunks {
                             assert!(
                                 ["IHDR", "PLTE", "IDAT", "IEND", "tRNS"].contains(&chunk.as_str()),
-                                "chunk PNG inesperado `{chunk}` en {chunks:?}"
+                                "unexpected PNG chunk `{chunk}` in {chunks:?}"
                             );
                         }
                     }
@@ -842,7 +842,7 @@ mod tests {
                         for chunk in &chunks {
                             assert!(
                                 ["VP8 ", "VP8L", "VP8X", "ALPH"].contains(&chunk.as_str()),
-                                "chunk WebP inesperado `{chunk}` en {chunks:?}"
+                                "unexpected WebP chunk `{chunk}` in {chunks:?}"
                             );
                         }
                     }
@@ -870,7 +870,7 @@ mod tests {
                 contains(&input, b"ICC_PROFILE")
                     || contains(&input, b"iCCP")
                     || contains(&input, b"ICCP"),
-                "{name}: la entrada sí trae el perfil"
+                "{name}: the input does carry the profile"
             );
             let loaded = load_from_memory_with_report(&input).unwrap();
             assert_eq!(loaded.icc, IccOutcome::Converted, "{name}");
@@ -878,7 +878,7 @@ mod tests {
             let converted = img.get_pixel(0, 0).0;
             assert!(
                 converted[0] > 200 && converted[1] < 120 && converted[2] < 100,
-                "{name}: el rojo de P3 es más saturado en sRGB: {converted:?}"
+                "{name}: P3 red is more saturated in sRGB: {converted:?}"
             );
 
             for format in [ExportFormat::Png, ExportFormat::Webp] {
@@ -900,7 +900,7 @@ mod tests {
                         || c == "sRGB"
                         || c == "gAMA"
                         || c == "cHRM"),
-                    "{name} -> {format:?}: el archivo no debe llevar perfil ni etiquetas de color: {chunks:?}"
+                    "{name} -> {format:?}: the file must carry no profile or color tags: {chunks:?}"
                 );
                 assert!(!contains(&out, b"ICC_PROFILE"), "{name} -> {format:?}");
 
@@ -920,13 +920,13 @@ mod tests {
 
     #[test]
     fn numbered_paths() {
-        let p = Path::new("/o/foto_cut.png");
+        let p = Path::new("/o/photo_cut.png");
         assert_eq!(numbered_path(p, 0), p);
-        assert_eq!(numbered_path(p, 1), Path::new("/o/foto_cut_1.png"));
-        assert_eq!(numbered_path(p, 12), Path::new("/o/foto_cut_12.png"));
+        assert_eq!(numbered_path(p, 1), Path::new("/o/photo_cut_1.png"));
+        assert_eq!(numbered_path(p, 12), Path::new("/o/photo_cut_12.png"));
         assert_eq!(
-            numbered_path(Path::new("/o/sin_ext"), 2),
-            Path::new("/o/sin_ext_2")
+            numbered_path(Path::new("/o/no_ext"), 2),
+            Path::new("/o/no_ext_2")
         );
     }
 
@@ -960,15 +960,15 @@ mod tests {
     fn export_image_unique_keeps_foreign_files_untouched() {
         let tmp = tempfile::tempdir().unwrap();
         let desired = tmp.path().join("a_cut.png");
-        std::fs::write(&desired, b"de otro programa").unwrap();
-        std::fs::write(tmp.path().join("a_cut_1.png"), b"otro mas").unwrap();
+        std::fs::write(&desired, b"from another program").unwrap();
+        std::fs::write(tmp.path().join("a_cut_1.png"), b"one more").unwrap();
 
         let report = export_image_unique(&sample(), &ExportOptions::default(), &desired).unwrap();
         assert_eq!(report.path, tmp.path().join("a_cut_2.png"));
-        assert_eq!(std::fs::read(&desired).unwrap(), b"de otro programa");
+        assert_eq!(std::fs::read(&desired).unwrap(), b"from another program");
         assert_eq!(
             std::fs::read(tmp.path().join("a_cut_1.png")).unwrap(),
-            b"otro mas"
+            b"one more"
         );
     }
 }

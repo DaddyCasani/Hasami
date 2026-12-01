@@ -375,21 +375,17 @@ mod tests {
     fn resume_offset_uses_only_a_plausible_part() {
         let dir = tempfile::tempdir().unwrap();
         let part = dir.path().join("m.onnx.part");
-        assert_eq!(resume_offset(&part, Some(100)), 0, "sin .part");
+        assert_eq!(resume_offset(&part, Some(100)), 0, "no .part");
 
         std::fs::write(&part, [0u8; 40]).unwrap();
         assert_eq!(resume_offset(&part, Some(100)), 40);
         assert_eq!(resume_offset(&part, None), 40);
-        assert_eq!(resume_offset(&part, Some(40)), 40, "completo");
-        assert_eq!(
-            resume_offset(&part, Some(10)),
-            0,
-            "más grande de lo esperado"
-        );
+        assert_eq!(resume_offset(&part, Some(40)), 40, "complete");
+        assert_eq!(resume_offset(&part, Some(10)), 0, "larger than expected");
         assert_eq!(
             resume_offset(dir.path(), Some(100)),
             0,
-            "un directorio no cuenta"
+            "a directory does not count"
         );
     }
 
@@ -431,35 +427,35 @@ mod tests {
     async fn finalize_promotes_a_verified_part_atomically() {
         let dir = tempfile::tempdir().unwrap();
         let (part, dest) = (dir.path().join("m.onnx.part"), dir.path().join("m.onnx"));
-        std::fs::write(&part, b"pesos").unwrap();
+        std::fs::write(&part, b"weights").unwrap();
 
-        let sha = finalize("m", &part, &dest, Some(&sha256_bytes(b"pesos")))
+        let sha = finalize("m", &part, &dest, Some(&sha256_bytes(b"weights")))
             .await
             .unwrap();
-        assert_eq!(sha, sha256_bytes(b"pesos"));
-        assert_eq!(std::fs::read(&dest).unwrap(), b"pesos");
-        assert!(!part.exists(), "el .part desaparece al promoverse");
+        assert_eq!(sha, sha256_bytes(b"weights"));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"weights");
+        assert!(!part.exists(), "the .part disappears when promoted");
     }
 
     #[tokio::test]
     async fn finalize_mismatch_deletes_the_part_and_keeps_the_previous_model() {
         let dir = tempfile::tempdir().unwrap();
         let (part, dest) = (dir.path().join("m.onnx.part"), dir.path().join("m.onnx"));
-        std::fs::write(&dest, b"modelo anterior").unwrap();
-        std::fs::write(&part, b"corrupto").unwrap();
+        std::fs::write(&dest, b"previous model").unwrap();
+        std::fs::write(&part, b"corrupt").unwrap();
 
-        let err = finalize("m", &part, &dest, Some(&sha256_bytes(b"esperado")))
+        let err = finalize("m", &part, &dest, Some(&sha256_bytes(b"expected")))
             .await
             .unwrap_err();
         assert!(
-            matches!(&err, HasamiError::ChecksumMismatch { actual, .. } if *actual == sha256_bytes(b"corrupto")),
+            matches!(&err, HasamiError::ChecksumMismatch { actual, .. } if *actual == sha256_bytes(b"corrupt")),
             "{err}"
         );
-        assert!(!part.exists(), "el .part corrupto se borra");
+        assert!(!part.exists(), "the corrupt .part is deleted");
         assert_eq!(
             std::fs::read(&dest).unwrap(),
-            b"modelo anterior",
-            "el modelo existente no se pisa con uno corrupto"
+            b"previous model",
+            "an existing model is not overwritten by a corrupt one"
         );
     }
 
@@ -467,9 +463,9 @@ mod tests {
     async fn finalize_without_expected_hash_reports_the_computed_one() {
         let dir = tempfile::tempdir().unwrap();
         let (part, dest) = (dir.path().join("m.onnx.part"), dir.path().join("m.onnx"));
-        std::fs::write(&part, b"sin verificar").unwrap();
+        std::fs::write(&part, b"unverified").unwrap();
         let sha = finalize("m", &part, &dest, None).await.unwrap();
-        assert_eq!(sha, sha256_bytes(b"sin verificar"));
+        assert_eq!(sha, sha256_bytes(b"unverified"));
         assert!(dest.is_file() && !part.exists());
     }
 
@@ -667,7 +663,7 @@ mod tests {
         assert_eq!((sha, bytes), (sha256_bytes(&data), data.len() as u64));
         assert_eq!(std::fs::read(&dest).unwrap(), data);
         assert!(!part_path(&dest).exists());
-        assert_eq!(server.ranges(), [None], "una sola petición, sin Range");
+        assert_eq!(server.ranges(), [None], "a single request, no Range");
     }
 
     #[tokio::test]
@@ -696,7 +692,7 @@ mod tests {
         std::fs::write(part_path(&dest), &data[..50_000]).unwrap();
 
         run(&entry(&server.url, &data, true), &dest).await.unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), data, "sin bytes duplicados");
+        assert_eq!(std::fs::read(&dest).unwrap(), data, "no duplicated bytes");
     }
 
     #[tokio::test]
@@ -724,11 +720,15 @@ mod tests {
         let server = spawn_server(move |_, range| Reply::serve(&served, range)).await;
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("m.onnx");
-        std::fs::write(part_path(&dest), b"basura de otra version").unwrap();
+        std::fs::write(part_path(&dest), b"junk from another version").unwrap();
 
         let (sha, _) = run(&entry(&server.url, &data, false), &dest).await.unwrap();
-        assert_eq!(sha, sha256_bytes(&data), "se informa el hash calculado");
-        assert_eq!(server.ranges(), [None], "sin hash real no se reanuda");
+        assert_eq!(sha, sha256_bytes(&data), "the computed hash is reported");
+        assert_eq!(
+            server.ranges(),
+            [None],
+            "without a real hash it does not resume"
+        );
         assert_eq!(std::fs::read(&dest).unwrap(), data);
     }
 
@@ -748,7 +748,7 @@ mod tests {
         let dest = dir.path().join("m.onnx");
 
         run(&entry(&server.url, &data, true), &dest).await.unwrap();
-        assert_eq!(server.count(), 3, "dos fallos y un éxito");
+        assert_eq!(server.count(), 3, "two failures and one success");
         assert_eq!(std::fs::read(&dest).unwrap(), data);
     }
 
@@ -776,7 +776,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, HasamiError::Download { .. }), "{err}");
-        assert_eq!(server.count(), 1, "un 404 no se reintenta");
+        assert_eq!(server.count(), 1, "a 404 is not retried");
         assert!(!dest.exists() && !part_path(&dest).exists());
     }
 
@@ -800,8 +800,8 @@ mod tests {
         let ranges = server.ranges();
         assert_eq!(ranges.len(), 2);
         assert_eq!(ranges[0], None);
-        let resumed = ranges[1].expect("el reintento reanuda con Range");
-        assert!(resumed > 0 && resumed <= 150_000, "reanuda en {resumed}");
+        let resumed = ranges[1].expect("the retry resumes with Range");
+        assert!(resumed > 0 && resumed <= 150_000, "resumes at {resumed}");
     }
 
     #[tokio::test]
@@ -812,7 +812,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("m.onnx");
         let mut entry = entry(&server.url, &data, true);
-        entry.sha256 = sha256_bytes(b"otro archivo");
+        entry.sha256 = sha256_bytes(b"another file");
 
         let err = run(&entry, &dest).await.unwrap_err();
         assert!(matches!(err, HasamiError::ChecksumMismatch { .. }), "{err}");
@@ -829,7 +829,7 @@ mod tests {
         std::fs::write(part_path(&dest), &data).unwrap();
 
         run(&entry(&server.url, &data, true), &dest).await.unwrap();
-        assert_eq!(server.count(), 0, "no hace falta pedir nada");
+        assert_eq!(server.count(), 0, "nothing needs to be requested");
         assert_eq!(std::fs::read(&dest).unwrap(), data);
     }
 }

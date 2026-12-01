@@ -1,9 +1,9 @@
-//! Esqueleto del servidor MCP. Define las firmas (y el JSON Schema) de las seis tools.
+//! Skeleton of the MCP server. Defines the signatures (and JSON Schema) of the six tools.
 //!
-//! Estado actual:
-//! - `list_images` y `analyze_image`: funcionales (solo lectura de metadatos).
-//! - `cut_background`, `upscale`, `vectorize`, `export_assets`: devuelven un error de tool
-//!   "no implementado" hasta que `hasami-core` implemente sus fases.
+//! Current state:
+//! - `list_images` and `analyze_image`: functional (read-only metadata).
+//! - `cut_background`, `upscale`, `vectorize`, `export_assets`: return a "not implemented"
+//!   tool error until they are wired to the `hasami-core` pipeline.
 
 use std::path::{Path, PathBuf};
 
@@ -25,20 +25,20 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Extensiones de imagen que `list_images` reconoce.
+/// Image extensions that `list_images` recognizes.
 pub const IMAGE_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "webp", "avif", "bmp", "gif", "tiff", "tif",
 ];
 
 // ---------------------------------------------------------------------------
-// Parámetros y respuestas de las tools
+// Tool parameters and responses
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListImagesParams {
-    /// Directorio a inspeccionar.
+    /// Directory to inspect.
     pub directory: String,
-    /// Buscar también en subdirectorios (por defecto `false`).
+    /// Also search subdirectories (default `false`).
     #[serde(default)]
     pub recursive: bool,
 }
@@ -58,7 +58,7 @@ pub struct ListImagesResponse {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct AnalyzeImageParams {
-    /// Ruta de la imagen.
+    /// Path of the image.
     pub path: String,
 }
 
@@ -73,33 +73,33 @@ pub struct AnalyzeImageResponse {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct CutBackgroundParams {
-    /// Imagen de entrada.
+    /// Input image.
     pub input: String,
-    /// Ruta de salida (por defecto `<input>-cut.png`).
+    /// Output path (default `<input>-cut.png`).
     pub output: Option<String>,
-    /// Id del modelo en `models.json` (por defecto el modelo por defecto de la tarea).
+    /// Model id in `models.json` (default: the task's default model).
     pub model: Option<String>,
-    /// Recortar el lienzo al sujeto (por defecto `false`).
+    /// Crop the canvas to the subject (default `false`).
     pub trim: Option<bool>,
-    /// Margen en px alrededor del sujeto tras el trim (por defecto 0).
+    /// Margin in px around the subject after trimming (default 0).
     pub padding: Option<u32>,
-    /// `transparent` (por defecto) o un color hex como `#ffffff`.
+    /// `transparent` (default) or a hex color such as `#ffffff`.
     pub background: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct UpscaleParams {
-    /// Imagen de entrada.
+    /// Input image.
     pub input: String,
-    /// Ruta de salida (por defecto `<input>-x<scale>.png`).
+    /// Output path (default `<input>-x<scale>.png`).
     pub output: Option<String>,
-    /// Id del modelo en `models.json`.
+    /// Model id in `models.json`.
     pub model: Option<String>,
-    /// Factor de escala entre 2 y 8 (por defecto 4).
+    /// Scale factor between 2 and 8 (default 4).
     pub scale: Option<u32>,
 }
 
-/// Preset de vectorización.
+/// Vectorization preset.
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum PresetParam {
@@ -120,15 +120,15 @@ impl From<PresetParam> for VectorizePreset {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct VectorizeParams {
-    /// Imagen de entrada.
+    /// Input image.
     pub input: String,
-    /// Ruta del SVG de salida (por defecto `<input>.svg`).
+    /// Output SVG path (default `<input>.svg`).
     pub output: Option<String>,
-    /// Preset: `logo` (por defecto), `flat` o `pixel-art`.
+    /// Preset: `logo` (default), `flat` or `pixel-art`.
     pub preset: Option<PresetParam>,
 }
 
-/// Formato de exportación.
+/// Export format.
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum FormatParam {
@@ -151,21 +151,21 @@ impl From<FormatParam> for ExportFormat {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ExportAssetsParams {
-    /// Imagen (o SVG) de entrada.
+    /// Input image (or SVG).
     pub input: String,
-    /// Directorio donde escribir los archivos exportados.
+    /// Directory where the exported files are written.
     pub output_dir: String,
-    /// Formatos a generar (por defecto `["png"]`).
+    /// Formats to generate (default `["png"]`).
     pub formats: Option<Vec<FormatParam>>,
-    /// Calidad 1-100 para formatos con pérdida (por defecto 90).
+    /// Quality 1-100 for lossy formats (default 90).
     pub quality: Option<u8>,
 }
 
 // ---------------------------------------------------------------------------
-// Servidor
+// Server
 // ---------------------------------------------------------------------------
 
-/// Servidor MCP de Hasami.
+/// Hasami MCP server.
 #[derive(Debug, Clone)]
 pub struct HasamiServer {
     config: Config,
@@ -296,7 +296,7 @@ fn not_implemented(tool: &str, phase: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Lógica de las tools funcionales (separada para poder testearla)
+// Logic of the functional tools (kept separate so it can be tested)
 // ---------------------------------------------------------------------------
 
 fn is_image(path: &Path) -> bool {
@@ -305,7 +305,7 @@ fn is_image(path: &Path) -> bool {
         .is_some_and(|e| IMAGE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
-/// Lista imágenes de `dir` (orden alfabético estable).
+/// Lists the images in `dir` (stable alphabetical order).
 pub fn list_images_in(dir: &Path, recursive: bool) -> Result<ListImagesResponse, String> {
     if !dir.is_dir() {
         return Err(format!("`{}` no es un directorio", dir.display()));
@@ -342,7 +342,7 @@ pub fn list_images_in(dir: &Path, recursive: bool) -> Result<ListImagesResponse,
     })
 }
 
-/// Lee metadatos de una imagen sin decodificar los píxeles completos.
+/// Reads the metadata of an image without decoding its full pixels.
 pub fn analyze_image_at(path: &Path) -> Result<AnalyzeImageResponse, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if !meta.is_file() {
