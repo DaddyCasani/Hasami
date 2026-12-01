@@ -440,7 +440,8 @@ async fn cmd_cut(config: Config, args: CutArgs) -> Result<()> {
     }
     let model_path = manager.ensure_model(&entry.id).await?;
 
-    let mut session = CutSession::open(&model_path, device)?;
+    let spec = entry.segmentation_spec()?;
+    let mut session = CutSession::open(&model_path, device, &spec)?;
     let backend = session.backend();
     eprintln!(
         "Modelo: {} | proveedor de ejecución: {backend} (--device {device})",
@@ -456,7 +457,7 @@ async fn cmd_cut(config: Config, args: CutArgs) -> Result<()> {
         trim: args.trim,
         padding: args.padding,
         background: args.bg,
-        ..CutOptions::for_model(&entry)
+        ..CutOptions::default()
     };
     let export_opts = ExportOptions {
         format,
@@ -635,7 +636,8 @@ fn cmd_doctor(config: Config, args: DoctorArgs) -> Result<()> {
         "\nBenchmark con `{}` (imagen sintética {SIZE}x{SIZE}; cada ejecución = preproceso + inferencia + postproceso):",
         entry.id
     );
-    let opts = CutOptions::for_model(&entry);
+    let spec = entry.segmentation_spec()?;
+    let opts = CutOptions::default();
     let image = doctor::synthetic_image(SIZE, SIZE);
     let mut results: Vec<BackendTiming> = Vec::new();
     for device in [Device::Gpu, Device::Cpu] {
@@ -643,7 +645,7 @@ fn cmd_doctor(config: Config, args: DoctorArgs) -> Result<()> {
             println!("  webgpu  omitido (no se registró en el paso anterior)");
             continue;
         }
-        match doctor::benchmark(&path, &opts, device, &image) {
+        match doctor::benchmark(&path, &spec, &opts, device, &image) {
             Ok(t) => {
                 print_timing(&t);
                 results.push(t);

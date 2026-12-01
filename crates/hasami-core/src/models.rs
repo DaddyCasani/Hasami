@@ -26,12 +26,21 @@ use crate::{
 };
 
 /// Versión del esquema de `models.json` soportada por este build.
-pub const SUPPORTED_SCHEMA_VERSION: u32 = 1;
+pub const SUPPORTED_SCHEMA_VERSION: u32 = 2;
 
 /// Valor marcador: el hash aún no se ha verificado contra el artefacto real.
 pub const PLACEHOLDER_SHA256: &str = "TODO_VERIFY_SHA256";
 /// Valor marcador: la URL de descarga aún no se ha verificado.
 pub const PLACEHOLDER_URL: &str = "TODO_VERIFY_URL";
+
+/// `schema_version` declarado en un JSON, sin exigir que el resto sea válido.
+fn declared_schema_version(json: &str) -> Option<u32> {
+    serde_json::from_str::<serde_json::Value>(json)
+        .ok()?
+        .get("schema_version")?
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+}
 
 /// Catálogo oficial embebido en el binario (copia de `models.json` en la raíz).
 const EMBEDDED_CATALOG: &str = include_str!("../../../models.json");
@@ -59,53 +68,63 @@ impl fmt::Display for ModelTask {
     }
 }
 
-/// Parámetros de preprocesado de entrada de un modelo de segmentación.
-///
-/// Cada modelo se entrenó con su propia normalización (p. ej. BEN2 usa RGB en `[0, 1]` sin
-/// media/desviación, BiRefNet usa las de ImageNet), por eso viven en el catálogo.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PreprocessSpec {
-    /// Lado (px) del cuadrado de entrada del modelo.
-    pub input_size: u32,
-    /// Media por canal RGB aplicada tras escalar a `[0, 1]`.
-    pub mean: [f32; 3],
-    /// Desviación por canal RGB.
-    pub std: [f32; 3],
+/// Tipo de dato de un tensor del modelo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Dtype {
+    Fp32,
+    Fp16,
 }
 
-impl Default for PreprocessSpec {
-    /// 1024x1024 con normalización ImageNet.
-    fn default() -> Self {
-        Self {
-            input_size: 1024,
-            mean: [0.485, 0.456, 0.406],
-            std: [0.229, 0.224, 0.225],
+impl Dtype {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Dtype::Fp32 => "fp32",
+            Dtype::Fp16 => "fp16",
         }
     }
 }
 
-/// Cómo interpretar la salida del modelo.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Activation {
-    /// Aplica sigmoide solo si hay valores fuera de `[0, 1]` (logits).
-    #[default]
-    Auto,
-    /// Aplica sigmoide siempre.
-    Sigmoid,
-    /// La salida ya es una probabilidad.
-    None,
+impl fmt::Display for Dtype {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(self.as_str())
+    }
 }
 
-/// Parámetros de postprocesado de la máscara.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// Tipos de dato de entrada y salida del grafo ONNX.
+///
+/// Pueden diferir: el ONNX oficial de BEN2 recibe `fp32` pero devuelve `fp16`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PostprocessSpec {
-    #[serde(default)]
-    pub activation: Activation,
+pub struct ModelDtypes {
+    pub input: Dtype,
+    pub output: Dtype,
+}
+
+/// Qué representa la salida del modelo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputKind {
+    /// Valores sin acotar: hay que aplicar sigmoide para obtener la probabilidad.
+    Logits,
+    /// Ya es una probabilidad en `[0, 1]`.
+    Probability,
+}
+
+/// Contrato de E/S de un modelo de segmentación, tal como lo declara el catálogo.
+///
+/// Es la **única** fuente de verdad del pre/postprocesado: no hay constantes en el código.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SegmentationSpec {
+    /// `[alto, ancho]` de la entrada del modelo.
+    pub input_size: [u32; 2],
+    /// Media por canal RGB aplicada tras escalar a `[0, 1]`.
+    pub mean: [f32; 3],
+    /// Desviación por canal RGB.
+    pub std: [f32; 3],
+    pub output: OutputKind,
+    pub dtype: ModelDtypes,
     /// Reescala la máscara para que su mínimo sea 0 y su máximo 1.
-    #[serde(default)]
     pub min_max_normalize: bool,
 }
 
@@ -129,7 +148,9 @@ pub struct ModelEntry {
     #[serde(default)]
     pub source: Option<String>,
     /// Nombre de archivo local dentro del directorio de modelos.
-    pub filename: String,
+    pub file_name: String,
+    /// Commit (o etiqueta) inmutable del artefacto en su origen (p. ej. commit de Hugging Face).
+    pub revision: String,
     pub download_url: String,
     pub sha256: String,
     #[serde(default)]
@@ -137,12 +158,24 @@ pub struct ModelEntry {
     /// Factor de escala (solo `upscale`).
     #[serde(default)]
     pub scale: Option<u32>,
-    /// Preprocesado (solo `background_removal`; por defecto ImageNet 1024x1024).
+    /// `[alto, ancho]` de entrada (obligatorio en `background_removal`).
     #[serde(default)]
-    pub preprocess: Option<PreprocessSpec>,
-    /// Postprocesado (solo `background_removal`).
+    pub input_size: Option<[u32; 2]>,
+    /// Media RGB (obligatorio en `background_removal`).
     #[serde(default)]
-    pub postprocess: Option<PostprocessSpec>,
+    pub mean: Option<[f32; 3]>,
+    /// Desviación RGB (obligatorio en `background_removal`).
+    #[serde(default)]
+    pub std: Option<[f32; 3]>,
+    /// `logits` o `probability` (obligatorio en `background_removal`).
+    #[serde(default)]
+    pub output: Option<OutputKind>,
+    /// Tipos de entrada/salida del ONNX (obligatorio en `background_removal`).
+    #[serde(default)]
+    pub dtype: Option<ModelDtypes>,
+    /// Normalización min-max de la máscara (BEN2 la aplica en su script de referencia).
+    #[serde(default)]
+    pub min_max_normalize: bool,
     /// Texto de atribución requerido por la licencia (p. ej. CC-BY-4.0).
     #[serde(default)]
     pub attribution: Option<String>,
@@ -171,14 +204,38 @@ impl ModelEntry {
         self.has_verified_url()
     }
 
-    /// Preprocesado efectivo (el del catálogo o el valor por defecto).
-    pub fn preprocess_spec(&self) -> PreprocessSpec {
-        self.preprocess.clone().unwrap_or_default()
-    }
+    /// Contrato de E/S de un modelo `background_removal`.
+    ///
+    /// Falla si falta algún campo obligatorio o tiene un valor inválido.
+    pub fn segmentation_spec(&self) -> Result<SegmentationSpec> {
+        let bad = |msg: &str| HasamiError::InvalidCatalog(format!("`{}`: {msg}", self.id));
+        let missing = |field: &str| {
+            bad(&format!(
+                "falta `{field}` (obligatorio en {})",
+                ModelTask::BackgroundRemoval
+            ))
+        };
 
-    /// Postprocesado efectivo.
-    pub fn postprocess_spec(&self) -> PostprocessSpec {
-        self.postprocess.unwrap_or_default()
+        let input_size = self.input_size.ok_or_else(|| missing("input_size"))?;
+        let mean = self.mean.ok_or_else(|| missing("mean"))?;
+        let std = self.std.ok_or_else(|| missing("std"))?;
+        let output = self.output.ok_or_else(|| missing("output"))?;
+        let dtype = self.dtype.ok_or_else(|| missing("dtype"))?;
+
+        if input_size.iter().any(|d| !(32..=4096).contains(d)) {
+            return Err(bad("`input_size` [alto, ancho] fuera de rango (32-4096)"));
+        }
+        if std.iter().any(|s| !s.is_finite() || *s <= 0.0) || mean.iter().any(|v| !v.is_finite()) {
+            return Err(bad("`mean`/`std` inválidos (finitos y std > 0)"));
+        }
+        Ok(SegmentationSpec {
+            input_size,
+            mean,
+            std,
+            output,
+            dtype,
+            min_max_normalize: self.min_max_normalize,
+        })
     }
 }
 
@@ -207,16 +264,31 @@ impl ModelCatalog {
 
     /// Carga el catálogo del usuario si existe; si no, el embebido.
     ///
-    /// Un `models.json` de usuario inválido es un error (no se ignora en silencio).
+    /// Un `models.json` de usuario con un `schema_version` **anterior** (p. ej. el v1 de la
+    /// Fase 1) se ignora con un aviso y se usa el embebido, porque no tiene los campos que el
+    /// motor necesita ahora. Uno inválido o de una versión **posterior** es un error.
     pub fn load(config: &Config) -> Result<(Self, CatalogSource)> {
         let path = config.catalog_override_path();
-        if path.is_file() {
-            let catalog = Self::from_file(&path)?;
-            tracing::info!(path = %path.display(), "usando models.json del usuario");
-            Ok((catalog, CatalogSource::UserOverride(path)))
-        } else {
-            Ok((Self::embedded()?, CatalogSource::Embedded))
+        if !path.is_file() {
+            return Ok((Self::embedded()?, CatalogSource::Embedded));
         }
+        let json = std::fs::read_to_string(&path).map_err(|e| HasamiError::io(&path, e))?;
+        if let Some(version) = declared_schema_version(&json)
+            && version < SUPPORTED_SCHEMA_VERSION
+        {
+            tracing::warn!(
+                path = %path.display(),
+                found = version,
+                expected = SUPPORTED_SCHEMA_VERSION,
+                "models.json del usuario usa un esquema antiguo y se ignora; se usa el catálogo \
+                 embebido. Actualízalo o bórralo"
+            );
+            return Ok((Self::embedded()?, CatalogSource::Embedded));
+        }
+        let catalog = Self::from_json(&json)
+            .map_err(|e| HasamiError::InvalidCatalog(format!("{}: {e}", path.display())))?;
+        tracing::info!(path = %path.display(), "usando models.json del usuario");
+        Ok((catalog, CatalogSource::UserOverride(path)))
     }
 
     /// Parsea y valida un catálogo desde JSON.
@@ -278,18 +350,21 @@ impl ModelCatalog {
             if m.license.trim().is_empty() {
                 return bad(format!("`{}`: falta `license`", m.id));
             }
+            if m.revision.trim().is_empty() {
+                return bad(format!("`{}`: falta `revision`", m.id));
+            }
             if m.repo.is_none() && m.source.is_none() {
                 return bad(format!("`{}`: requiere `repo` o `source`", m.id));
             }
             // Evita path traversal al construir la ruta local.
-            if m.filename.is_empty()
-                || m.filename.contains(['/', '\\'])
-                || m.filename == "."
-                || m.filename == ".."
+            if m.file_name.is_empty()
+                || m.file_name.contains(['/', '\\'])
+                || m.file_name == "."
+                || m.file_name == ".."
             {
                 return bad(format!(
-                    "`{}`: `filename` inválido `{}` (solo nombre de archivo)",
-                    m.id, m.filename
+                    "`{}`: `file_name` inválido `{}` (solo nombre de archivo)",
+                    m.id, m.file_name
                 ));
             }
             if m.sha256 != PLACEHOLDER_SHA256 && !is_hex_sha256(&m.sha256) {
@@ -308,15 +383,7 @@ impl ModelCatalog {
                 ));
             }
             if m.task == ModelTask::BackgroundRemoval {
-                let pre = m.preprocess_spec();
-                if !(32..=4096).contains(&pre.input_size) {
-                    return bad(format!("`{}`: `input_size` fuera de rango (32-4096)", m.id));
-                }
-                if pre.std.iter().any(|s| !s.is_finite() || *s <= 0.0)
-                    || pre.mean.iter().any(|v| !v.is_finite())
-                {
-                    return bad(format!("`{}`: `mean`/`std` inválidos (std > 0)", m.id));
-                }
+                m.segmentation_spec()?;
             }
         }
 
@@ -574,7 +641,7 @@ impl ModelManager for FsModelManager {
     }
 
     fn local_path(&self, id: &str) -> Result<PathBuf> {
-        Ok(self.config.model_path(&self.catalog.get(id)?.filename))
+        Ok(self.config.model_path(&self.catalog.get(id)?.file_name))
     }
 
     fn status(&self, id: &str) -> Result<ModelStatus> {
@@ -764,14 +831,143 @@ mod tests {
     }
 
     #[test]
-    fn model_specific_preprocessing() {
+    fn model_specific_io_contract() {
         let catalog = ModelCatalog::embedded().unwrap();
-        let ben2 = catalog.get("ben2-base").unwrap();
-        assert_eq!(ben2.preprocess_spec().std, [1.0; 3]);
-        assert!(ben2.postprocess_spec().min_max_normalize);
-        let lite = catalog.get("birefnet-lite").unwrap();
-        assert_eq!(lite.preprocess_spec(), PreprocessSpec::default());
-        assert_eq!(lite.preprocess_spec().input_size, 1024);
+
+        let ben2 = catalog
+            .get("ben2-base")
+            .unwrap()
+            .segmentation_spec()
+            .unwrap();
+        assert_eq!(ben2.input_size, [1024, 1024]);
+        assert_eq!((ben2.mean, ben2.std), ([0.0; 3], [1.0; 3]));
+        assert_eq!(ben2.output, OutputKind::Probability);
+        assert_eq!(
+            ben2.dtype,
+            ModelDtypes {
+                input: Dtype::Fp32,
+                output: Dtype::Fp16
+            }
+        );
+        assert!(ben2.min_max_normalize);
+
+        let lite = catalog
+            .get("birefnet-lite")
+            .unwrap()
+            .segmentation_spec()
+            .unwrap();
+        assert_eq!(lite.mean, [0.485, 0.456, 0.406]);
+        assert_eq!(lite.std, [0.229, 0.224, 0.225]);
+        assert_eq!(lite.output, OutputKind::Logits);
+        assert_eq!(lite.dtype.input, Dtype::Fp32);
+        assert!(!lite.min_max_normalize);
+    }
+
+    /// Lee el JSON crudo para comprobar el esquema tal como está escrito en `models.json`
+    /// (no solo lo que serde acepta con valores por defecto).
+    #[test]
+    fn schema_v2_mandatory_fields_are_present_in_the_raw_json() {
+        let raw: serde_json::Value = serde_json::from_str(EMBEDDED_CATALOG).unwrap();
+        assert_eq!(raw["schema_version"], 2);
+
+        for model in raw["models"].as_array().unwrap() {
+            let id = model["id"].as_str().unwrap();
+            for field in [
+                "id",
+                "task",
+                "license",
+                "commercial_use",
+                "file_name",
+                "revision",
+                "download_url",
+                "sha256",
+            ] {
+                assert!(!model[field].is_null(), "{id}: falta `{field}`");
+            }
+            if model["task"] != "background_removal" {
+                continue;
+            }
+            for field in ["input_size", "mean", "std", "output", "dtype"] {
+                assert!(!model[field].is_null(), "{id}: falta `{field}`");
+            }
+            let input_size = model["input_size"].as_array().unwrap();
+            assert_eq!(input_size.len(), 2, "{id}: input_size es [alto, ancho]");
+            assert!(
+                input_size
+                    .iter()
+                    .all(|d| d.as_u64().is_some_and(|d| (32..=4096).contains(&d)))
+            );
+            for field in ["mean", "std"] {
+                let values = model[field].as_array().unwrap();
+                assert_eq!(values.len(), 3, "{id}: `{field}` necesita 3 valores (RGB)");
+                assert!(values.iter().all(|v| v.is_number()));
+            }
+            assert!(
+                model["std"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|v| v.as_f64().unwrap() > 0.0),
+                "{id}: std > 0"
+            );
+            assert!(matches!(
+                model["output"].as_str(),
+                Some("logits" | "probability")
+            ));
+            for side in ["input", "output"] {
+                assert!(
+                    matches!(model["dtype"][side].as_str(), Some("fp32" | "fp16")),
+                    "{id}: dtype.{side}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn background_models_require_every_io_field() {
+        let base = ModelCatalog::embedded().unwrap();
+        type Clear = fn(&mut ModelEntry);
+        let cases: [(&str, Clear); 5] = [
+            ("input_size", |m| m.input_size = None),
+            ("mean", |m| m.mean = None),
+            ("std", |m| m.std = None),
+            ("output", |m| m.output = None),
+            ("dtype", |m| m.dtype = None),
+        ];
+        for (field, clear) in cases {
+            let mut c = base.clone();
+            clear(&mut c.models[0]);
+            let err = c.validate().unwrap_err().to_string();
+            assert!(err.contains(field), "{field}: {err}");
+        }
+    }
+
+    #[test]
+    fn input_size_and_normalization_are_validated() {
+        let base = ModelCatalog::embedded().unwrap();
+        for size in [[0, 1024], [1024, 8], [1024, 5000]] {
+            let mut c = base.clone();
+            c.models[0].input_size = Some(size);
+            assert!(c.validate().is_err(), "{size:?}");
+        }
+        let mut c = base.clone();
+        c.models[0].std = Some([0.0, 1.0, 1.0]);
+        assert!(c.validate().is_err(), "std = 0");
+        let mut c = base.clone();
+        c.models[0].mean = Some([f32::NAN, 0.0, 0.0]);
+        assert!(c.validate().is_err(), "mean NaN");
+        // Rectangular es válido.
+        let mut c = base;
+        c.models[0].input_size = Some([512, 768]);
+        c.validate().unwrap();
+    }
+
+    #[test]
+    fn unknown_dtype_or_output_values_are_rejected_at_parse_time() {
+        let json = EMBEDDED_CATALOG.replace("\"probability\"", "\"softmax\"");
+        assert!(ModelCatalog::from_json(&json).is_err());
+        let json = EMBEDDED_CATALOG.replacen("\"fp16\"", "\"bf16\"", 1);
+        assert!(ModelCatalog::from_json(&json).is_err());
     }
 
     #[test]
@@ -787,7 +983,7 @@ mod tests {
         assert!(c.validate().is_err(), "ids duplicados");
 
         let mut c = base.clone();
-        c.models[0].filename = "../evil.onnx".into();
+        c.models[0].file_name = "../evil.onnx".into();
         assert!(c.validate().is_err(), "path traversal");
 
         let mut c = base.clone();
@@ -799,11 +995,8 @@ mod tests {
         assert!(c.validate().is_err(), "dos defaults para la misma tarea");
 
         let mut c = base.clone();
-        c.models[0].preprocess = Some(PreprocessSpec {
-            std: [0.0, 1.0, 1.0],
-            ..PreprocessSpec::default()
-        });
-        assert!(c.validate().is_err(), "std = 0");
+        c.models[0].revision = " ".into();
+        assert!(c.validate().is_err(), "revision vacía");
 
         let mut c = base.clone();
         c.models[0].download_url = "http://example.com/m.onnx".into();
@@ -833,6 +1026,35 @@ mod tests {
 
         // Un override inválido es un error explícito, no un fallback silencioso.
         std::fs::write(config.catalog_override_path(), "{ not json").unwrap();
+        assert!(matches!(
+            ModelCatalog::load(&config),
+            Err(HasamiError::InvalidCatalog(_))
+        ));
+    }
+
+    #[test]
+    fn outdated_user_catalog_is_ignored_in_favor_of_the_embedded_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config::with_data_dir(tmp.path());
+        // Catálogo v1 de la Fase 1 (campos `filename`, `preprocess`...).
+        std::fs::write(
+            config.catalog_override_path(),
+            r#"{"schema_version":1,"models":[{"id":"viejo","filename":"x.onnx"}]}"#,
+        )
+        .unwrap();
+        let (catalog, source) = ModelCatalog::load(&config).unwrap();
+        assert_eq!(source, CatalogSource::Embedded);
+        assert!(catalog.get("ben2-base").is_ok());
+        assert!(catalog.get("viejo").is_err());
+        // Como catálogo directo, un v1 no se acepta.
+        assert!(ModelCatalog::from_json(r#"{"schema_version":1,"models":[]}"#).is_err());
+
+        // Uno de una versión posterior no se ignora: es un error explícito.
+        std::fs::write(
+            config.catalog_override_path(),
+            r#"{"schema_version":99,"models":[]}"#,
+        )
+        .unwrap();
         assert!(matches!(
             ModelCatalog::load(&config),
             Err(HasamiError::InvalidCatalog(_))
@@ -1029,7 +1251,7 @@ mod tests {
         let config = Config::with_data_dir(tmp.path());
         let mut catalog = ModelCatalog::embedded().unwrap();
         catalog.models[0].sha256 = sha256_bytes(b"pesos-falsos");
-        let filename = catalog.models[0].filename.clone();
+        let filename = catalog.models[0].file_name.clone();
         let id = catalog.models[0].id.clone();
 
         let mgr = FsModelManager::new(config.clone(), catalog);

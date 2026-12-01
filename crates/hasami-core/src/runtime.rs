@@ -27,6 +27,7 @@ use ort::{
 use crate::{
     config::Device,
     error::{HasamiError, Result},
+    models::Dtype,
     probe,
 };
 
@@ -211,7 +212,7 @@ pub fn create_session(model_path: &Path, device: Device) -> Result<Session> {
 /// (no requiere pesos descargados). Devuelve lo que tardó crear la sesión.
 pub fn probe_backend(backend: Backend) -> Result<Duration> {
     let env = shared_environment()?;
-    let model = probe::mean_over_channels(8, false);
+    let model = probe::mean_over_channels(8, 8, Dtype::Fp32, Dtype::Fp32);
     let started = Instant::now();
     build_session(&env, ModelSource::Memory(&model), backend)?;
     Ok(started.elapsed())

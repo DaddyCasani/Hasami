@@ -134,14 +134,25 @@ The source code is MIT. **Model weights are never stored in this repository** (`
 
 Always check the current license of a model before redistributing it or its outputs.
 
-### Per-model preprocessing
+### Model I/O contract (`schema_version` 2)
 
-Each model is trained with its own input normalization, so it lives in the catalog (`preprocess` / `postprocess`) rather than in code:
+Each model is trained with its own input normalization and tensor types, so the contract lives in the catalog rather than in code. Every `background_removal` entry declares:
 
-| Model           | Input         | Normalization                              | Output handling                         |
-|-----------------|---------------|--------------------------------------------|-----------------------------------------|
-| `ben2-base`     | 1024x1024 RGB | none (values in `[0, 1]`)                  | FP16 mask, min-max normalized           |
-| `birefnet-lite` | 1024x1024 RGB | ImageNet mean `[0.485, 0.456, 0.406]`, std `[0.229, 0.224, 0.225]` | sigmoid applied if the output is logits |
+| Field          | Meaning                                                              |
+|----------------|----------------------------------------------------------------------|
+| `input_size`   | `[height, width]` of the model input                                 |
+| `mean`, `std`  | Per-channel RGB normalization applied after scaling to `[0, 1]`      |
+| `output`       | `logits` (sigmoid is applied) or `probability` (used as is)          |
+| `dtype`        | `{ "input": "fp32"\|"fp16", "output": "fp32"\|"fp16" }` of the ONNX graph |
+| `revision`     | Immutable upstream revision (Hugging Face commit)                    |
+| `file_name`    | Local file name inside the model cache                               |
+
+When a model is opened, Hasami reads the real input/output types and shape from the ONNX file and compares them with the catalog. A mismatch (wrong file, outdated catalog, different precision) is reported as an error before any inference runs. fp16 tensors are supported on both sides.
+
+| Model           | Input         | Normalization                              | Output                                   |
+|-----------------|---------------|--------------------------------------------|------------------------------------------|
+| `ben2-base`     | 1024x1024 RGB | none (values in `[0, 1]`)                  | fp16 probability, min-max normalized     |
+| `birefnet-lite` | 1024x1024 RGB | ImageNet mean `[0.485, 0.456, 0.406]`, std `[0.229, 0.224, 0.225]` | fp32 logits |
 
 BEN2 is the exception to ImageNet normalization: its official ONNX reference script feeds raw `[0, 1]` pixels, so applying mean/std would degrade the mask.
 
@@ -153,7 +164,7 @@ BEN2 is the exception to ImageNet normalization: its official ONNX reference scr
 | macOS   | `~/Library/Application Support/hasami/models` | `~/Library/Application Support/hasami/models.json` |
 | Windows | `%APPDATA%\hasami\data\models`                | `%APPDATA%\hasami\config\models.json`           |
 
-The catalog embedded in the binary is used unless the override file exists, in which case it replaces it entirely (an invalid override is an error, never silently ignored). Setting `HASAMI_HOME` moves both data and configuration under that directory.
+The catalog embedded in the binary is used unless the override file exists, in which case it replaces it entirely (an invalid override is an error, never silently ignored). An override written for an older `schema_version` (for example version 1 from Phase 1) is ignored with a warning and the embedded catalog is used instead. Setting `HASAMI_HOME` moves both data and configuration under that directory.
 
 ## Architecture
 

@@ -77,6 +77,9 @@ pub enum HasamiError {
     #[error("salida inesperada del modelo: {0}")]
     ModelOutput(String),
 
+    #[error("el modelo ONNX no coincide con lo declarado en models.json: {0}")]
+    ModelSpecMismatch(String),
+
     #[error("color inválido `{0}` (usa `transparent` o hex como `#ffffff`)")]
     InvalidColor(String),
 

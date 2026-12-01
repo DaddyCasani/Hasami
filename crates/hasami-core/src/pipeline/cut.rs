@@ -3,8 +3,12 @@
 //!
 //! Flujo de [`cut_background`]:
 //!
-//! 1. **Preprocesado**: RGB, resize a `input_size`² (Lanczos3), normalización por canal y
-//!    tensor NCHW `[1, 3, S, S]` en `f32` ([`preprocess`]).
+//! Todo el pre/postprocesado sale del [`SegmentationSpec`] del modelo elegido (`models.json`);
+//! no hay constantes en el código. Al abrir una [`CutSession`] se comparan los tipos y la forma
+//! reales del ONNX con ese contrato ([`verify_session_io`]).
+//!
+//! 1. **Preprocesado**: RGB, resize a `[alto, ancho]` (Lanczos3), normalización por canal y
+//!    tensor NCHW `[1, 3, H, W]` en `f32` o `f16` según el modelo ([`preprocess`]).
 //! 2. **Inferencia** con `ort`; se toma la primera salida como máscara.
 //! 3. **Postprocesado**: sigmoide si son logits, normalización min-max opcional, paso a `u8` y
 //!    resize de la máscara al tamaño original ([`postprocess_mask`]).
@@ -23,13 +27,13 @@ use image::{DynamicImage, GrayImage, Rgba, RgbaImage, imageops::FilterType};
 use ort::{
     inputs,
     session::Session,
-    value::{DynValue, Tensor},
+    value::{DynValue, Tensor, TensorElementType, ValueType},
 };
 
 use crate::{
     config::Device,
     error::{HasamiError, Result},
-    models::{Activation, ModelEntry, PostprocessSpec, PreprocessSpec},
+    models::{Dtype, OutputKind, SegmentationSpec},
     runtime::{Backend, create_session_with_backend},
 };
 
@@ -71,13 +75,9 @@ impl FromStr for Background {
     }
 }
 
-/// Opciones del recorte de fondo.
-#[derive(Debug, Clone, PartialEq)]
+/// Opciones del recorte de fondo (independientes del modelo).
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct CutOptions {
-    /// Preprocesado del modelo (tamaño de entrada, media y desviación).
-    pub preprocess: PreprocessSpec,
-    /// Postprocesado de la máscara.
-    pub postprocess: PostprocessSpec,
     /// Recorta el lienzo al bounding box del sujeto.
     pub trim: bool,
     /// Margen en píxeles alrededor del sujeto tras el trim (se añade como lienzo extra).
@@ -88,37 +88,86 @@ pub struct CutOptions {
     pub background: Background,
 }
 
-impl Default for CutOptions {
-    fn default() -> Self {
-        Self {
-            preprocess: PreprocessSpec::default(),
-            postprocess: PostprocessSpec::default(),
-            trim: false,
-            padding: 0,
-            trim_alpha_threshold: 0,
-            background: Background::Transparent,
-        }
+/// Nombre legible de un tipo de tensor para mensajes de error.
+fn element_type_label(ty: TensorElementType) -> String {
+    match ty {
+        TensorElementType::Float32 => "fp32".into(),
+        TensorElementType::Float16 => "fp16".into(),
+        other => format!("{other:?}"),
     }
 }
 
-impl CutOptions {
-    /// Opciones con el pre/postprocesado propio de un modelo del catálogo.
-    pub fn for_model(entry: &ModelEntry) -> Self {
-        Self {
-            preprocess: entry.preprocess_spec(),
-            postprocess: entry.postprocess_spec(),
-            ..Self::default()
-        }
-    }
+fn dtype_matches(ty: TensorElementType, expected: Dtype) -> bool {
+    matches!(
+        (ty, expected),
+        (TensorElementType::Float32, Dtype::Fp32) | (TensorElementType::Float16, Dtype::Fp16)
+    )
 }
 
-/// Convierte la imagen a un tensor NCHW `[1, 3, S, S]` aplanado (`f32`).
+/// Compara los tipos y la forma reales del ONNX con el contrato de `models.json`.
 ///
-/// `S = spec.input_size`; cada canal se escala a `[0, 1]` y se normaliza con `(v - mean) / std`.
-pub fn preprocess(input: &DynamicImage, spec: &PreprocessSpec) -> Vec<f32> {
-    let size = spec.input_size;
-    let resized = image::imageops::resize(&input.to_rgb8(), size, size, FilterType::Lanczos3);
-    let plane = (size as usize) * (size as usize);
+/// Detecta, antes de la primera inferencia, un archivo equivocado, un catálogo desactualizado
+/// o un modelo exportado con otra precisión. Las dimensiones dinámicas (`-1`) no se comparan.
+pub fn verify_session_io(session: &Session, spec: &SegmentationSpec) -> Result<()> {
+    let mismatch = |msg: String| Err(HasamiError::ModelSpecMismatch(msg));
+
+    let input = session
+        .inputs()
+        .first()
+        .ok_or_else(|| HasamiError::ModelSpecMismatch("el modelo no declara entradas".into()))?;
+    let ValueType::Tensor { ty, shape, .. } = input.dtype() else {
+        return mismatch(format!("la entrada `{}` no es un tensor", input.name()));
+    };
+    if !dtype_matches(*ty, spec.dtype.input) {
+        return mismatch(format!(
+            "la entrada `{}` es {} pero el catálogo declara dtype.input = {}",
+            input.name(),
+            element_type_label(*ty),
+            spec.dtype.input
+        ));
+    }
+    let [h, w] = spec.input_size.map(i64::from);
+    let expected = [-1, 3, h, w];
+    let compatible = shape.len() == 4
+        && shape
+            .iter()
+            .zip(expected)
+            .skip(1)
+            .all(|(actual, want)| *actual < 0 || *actual == want);
+    if !compatible {
+        return mismatch(format!(
+            "la entrada `{}` tiene forma {:?} pero el catálogo declara [1, 3, {h}, {w}] (input_size = [alto, ancho])",
+            input.name(),
+            &shape[..]
+        ));
+    }
+
+    let output = session
+        .outputs()
+        .first()
+        .ok_or_else(|| HasamiError::ModelSpecMismatch("el modelo no declara salidas".into()))?;
+    let ValueType::Tensor { ty, .. } = output.dtype() else {
+        return mismatch(format!("la salida `{}` no es un tensor", output.name()));
+    };
+    if !dtype_matches(*ty, spec.dtype.output) {
+        return mismatch(format!(
+            "la salida `{}` es {} pero el catálogo declara dtype.output = {}",
+            output.name(),
+            element_type_label(*ty),
+            spec.dtype.output
+        ));
+    }
+    Ok(())
+}
+
+/// Convierte la imagen a un tensor NCHW `[1, 3, H, W]` aplanado (`f32`).
+///
+/// `[H, W] = spec.input_size`; cada canal se escala a `[0, 1]` y se normaliza con
+/// `(v - mean) / std`.
+pub fn preprocess(input: &DynamicImage, spec: &SegmentationSpec) -> Vec<f32> {
+    let [height, width] = spec.input_size;
+    let resized = image::imageops::resize(&input.to_rgb8(), width, height, FilterType::Lanczos3);
+    let plane = (height as usize) * (width as usize);
     let mut data = vec![0.0f32; 3 * plane];
     for (i, pixel) in resized.pixels().enumerate() {
         for c in 0..3 {
@@ -131,20 +180,15 @@ pub fn preprocess(input: &DynamicImage, spec: &PreprocessSpec) -> Vec<f32> {
 
 /// Convierte la salida cruda del modelo en una máscara `[0, 1]`.
 ///
-/// Aplica la activación indicada (en `Auto`, sigmoide solo si hay logits fuera de `[0, 1]`) y,
-/// si `min_max_normalize`, reescala el rango a `[0, 1]`. Los NaN se tratan como 0.
-pub fn postprocess_mask(raw: &[f32], spec: &PostprocessSpec) -> Vec<f32> {
+/// `logits` pasan por sigmoide; `probability` se deja tal cual. Si `min_max_normalize`, el
+/// rango se reescala a `[0, 1]`. Los NaN se tratan como 0.
+pub fn postprocess_mask(raw: &[f32], spec: &SegmentationSpec) -> Vec<f32> {
     let mut mask: Vec<f32> = raw
         .iter()
         .map(|v| if v.is_nan() { 0.0 } else { *v })
         .collect();
 
-    let apply_sigmoid = match spec.activation {
-        Activation::Sigmoid => true,
-        Activation::None => false,
-        Activation::Auto => mask.iter().any(|v| !(0.0..=1.0).contains(v)),
-    };
-    if apply_sigmoid {
+    if spec.output == OutputKind::Logits {
         for v in &mut mask {
             *v = 1.0 / (1.0 + (-*v).exp());
         }
@@ -192,9 +236,25 @@ fn extract_f32(value: &DynValue) -> Result<(Vec<i64>, Cow<'_, [f32]>)> {
     ))
 }
 
+/// Construye el tensor de entrada en el tipo que declara el modelo (f32 o f16).
+fn input_tensor(data: Vec<f32>, spec: &SegmentationSpec) -> Result<DynValue> {
+    let [h, w] = spec.input_size.map(i64::from);
+    let shape = [1i64, 3, h, w];
+    Ok(match spec.dtype.input {
+        Dtype::Fp32 => Tensor::from_array((shape, data))?.into_dyn(),
+        Dtype::Fp16 => {
+            let half: Vec<half::f16> = data.into_iter().map(half::f16::from_f32).collect();
+            Tensor::from_array((shape, half))?.into_dyn()
+        }
+    })
+}
+
 /// Ejecuta el modelo y devuelve la máscara en la resolución nativa de su salida.
-fn infer_mask(input: &DynamicImage, session: &mut Session, opts: &CutOptions) -> Result<GrayImage> {
-    let size = i64::from(opts.preprocess.input_size);
+fn infer_mask(
+    input: &DynamicImage,
+    session: &mut Session,
+    spec: &SegmentationSpec,
+) -> Result<GrayImage> {
     let input_name = session
         .inputs()
         .first()
@@ -202,8 +262,7 @@ fn infer_mask(input: &DynamicImage, session: &mut Session, opts: &CutOptions) ->
         .name()
         .to_owned();
 
-    let data = preprocess(input, &opts.preprocess);
-    let tensor = Tensor::from_array(([1i64, 3, size, size], data))?;
+    let tensor = input_tensor(preprocess(input, spec), spec)?;
     let outputs = session.run(inputs![input_name.as_str() => tensor])?;
 
     let (shape, raw) = extract_f32(&outputs[0])?;
@@ -220,7 +279,7 @@ fn infer_mask(input: &DynamicImage, session: &mut Session, opts: &CutOptions) ->
         )));
     }
 
-    let mask = postprocess_mask(&raw, &opts.postprocess);
+    let mask = postprocess_mask(&raw, spec);
     mask_to_gray(w as u32, h as u32, &mask)
 }
 
@@ -302,9 +361,10 @@ pub fn composite_over(img: &RgbaImage, color: [u8; 3]) -> RgbaImage {
 pub fn cut_background(
     input: &DynamicImage,
     session: &mut Session,
+    spec: &SegmentationSpec,
     opts: &CutOptions,
 ) -> Result<RgbaImage> {
-    let mask = infer_mask(input, session, opts)?;
+    let mask = infer_mask(input, session, spec)?;
     let mut result = apply_mask(input, &mask);
     if opts.trim {
         result = auto_trim(&result, opts.padding, opts.trim_alpha_threshold);
@@ -333,6 +393,7 @@ pub struct CutSession {
     backend: Backend,
     device: Device,
     model_path: PathBuf,
+    spec: SegmentationSpec,
 }
 
 impl std::fmt::Debug for CutSession {
@@ -346,15 +407,26 @@ impl std::fmt::Debug for CutSession {
 }
 
 impl CutSession {
-    /// Abre el modelo según el [`Device`] solicitado.
-    pub fn open(model_path: &Path, device: Device) -> Result<Self> {
-        let (session, backend) = create_session_with_backend(model_path, device)?;
+    /// Abre el modelo según el [`Device`] solicitado y verifica su E/S contra `spec`.
+    pub fn open(model_path: &Path, device: Device, spec: &SegmentationSpec) -> Result<Self> {
+        let (session, backend) = Self::open_verified(model_path, device, spec)?;
         Ok(Self {
             session,
             backend,
             device,
             model_path: model_path.to_path_buf(),
+            spec: spec.clone(),
         })
+    }
+
+    fn open_verified(
+        model_path: &Path,
+        device: Device,
+        spec: &SegmentationSpec,
+    ) -> Result<(Session, Backend)> {
+        let (session, backend) = create_session_with_backend(model_path, device)?;
+        verify_session_io(&session, spec)?;
+        Ok((session, backend))
     }
 
     /// Backend activo en este momento (puede pasar de WebGPU a CPU tras un fallo).
@@ -364,14 +436,14 @@ impl CutSession {
 
     /// Quita el fondo de `input`; ver [`cut_background`].
     pub fn cut(&mut self, input: &DynamicImage, opts: &CutOptions) -> Result<RgbaImage> {
-        match cut_background(input, &mut self.session, opts) {
+        match cut_background(input, &mut self.session, &self.spec, opts) {
             Err(err) if should_fall_back_to_cpu(self.device, self.backend, &err) => {
                 tracing::info!(error = %err, "WebGPU falló durante la inferencia; cambiando a CPU");
                 let (session, backend) =
-                    create_session_with_backend(&self.model_path, Device::Cpu)?;
+                    Self::open_verified(&self.model_path, Device::Cpu, &self.spec)?;
                 self.session = session;
                 self.backend = backend;
-                cut_background(input, &mut self.session, opts)
+                cut_background(input, &mut self.session, &self.spec, opts)
             }
             Err(HasamiError::Runtime(msg))
                 if self.device == Device::Gpu && self.backend == Backend::WebGpu =>
@@ -488,14 +560,24 @@ mod tests {
         }
     }
 
+    use crate::probe::testing;
+
+    fn spec_with(output: OutputKind, min_max: bool) -> SegmentationSpec {
+        SegmentationSpec {
+            output,
+            min_max_normalize: min_max,
+            ..testing::spec(4, 4, Dtype::Fp32, Dtype::Fp32)
+        }
+    }
+
     #[test]
     fn preprocess_normalizes_per_channel_in_nchw_order() {
         let img =
             DynamicImage::ImageRgb8(image::RgbImage::from_pixel(2, 2, image::Rgb([255, 0, 51])));
-        let spec = PreprocessSpec {
-            input_size: 4,
+        let spec = SegmentationSpec {
             mean: [0.5, 0.0, 0.2],
             std: [0.5, 1.0, 0.1],
+            ..testing::spec(4, 4, Dtype::Fp32, Dtype::Fp32)
         };
         let data = preprocess(&img, &spec);
         assert_eq!(data.len(), 3 * 16);
@@ -506,43 +588,38 @@ mod tests {
     }
 
     #[test]
-    fn postprocess_auto_applies_sigmoid_only_to_logits() {
-        let auto = PostprocessSpec::default();
-        // Ya son probabilidades: sin cambios.
-        assert_eq!(postprocess_mask(&[0.0, 0.25, 1.0], &auto), [0.0, 0.25, 1.0]);
-        // Logits: sigmoide.
-        let out = postprocess_mask(&[-10.0, 0.0, 10.0], &auto);
-        assert!(out[0] < 0.001 && (out[1] - 0.5).abs() < 1e-6 && out[2] > 0.999);
+    fn preprocess_supports_non_square_input_as_height_by_width() {
+        let img = DynamicImage::ImageRgb8(image::RgbImage::new(10, 10));
+        let spec = testing::spec(6, 8, Dtype::Fp32, Dtype::Fp32);
+        assert_eq!(preprocess(&img, &spec).len(), 3 * 6 * 8);
     }
 
     #[test]
-    fn postprocess_forced_modes_and_min_max() {
-        let sigmoid = PostprocessSpec {
-            activation: Activation::Sigmoid,
-            min_max_normalize: false,
-        };
-        assert!((postprocess_mask(&[0.0], &sigmoid)[0] - 0.5).abs() < 1e-6);
+    fn postprocess_follows_the_declared_output_kind() {
+        // Probabilidad: sin cambios.
+        let prob = spec_with(OutputKind::Probability, false);
+        assert_eq!(postprocess_mask(&[0.0, 0.25, 1.0], &prob), [0.0, 0.25, 1.0]);
+        // Logits: sigmoide siempre (incluso con valores dentro de [0, 1]).
+        let logits = spec_with(OutputKind::Logits, false);
+        let out = postprocess_mask(&[-10.0, 0.0, 10.0], &logits);
+        assert!(out[0] < 0.001 && (out[1] - 0.5).abs() < 1e-6 && out[2] > 0.999);
+        assert!((postprocess_mask(&[0.0], &logits)[0] - 0.5).abs() < 1e-6);
+    }
 
-        let minmax = PostprocessSpec {
-            activation: Activation::None,
-            min_max_normalize: true,
-        };
+    #[test]
+    fn postprocess_min_max_and_nan() {
+        let minmax = spec_with(OutputKind::Probability, true);
         let out = postprocess_mask(&[0.2, 0.4, 0.6], &minmax);
         assert!(
             (out[0]).abs() < 1e-6 && (out[1] - 0.5).abs() < 1e-6 && (out[2] - 1.0).abs() < 1e-6
         );
         // Máscara constante: no divide por cero.
         assert_eq!(postprocess_mask(&[0.3, 0.3], &minmax), [0.3, 0.3]);
-        // NaN -> 0.
+        // NaN -> 0; fuera de rango se acota.
+        let plain = spec_with(OutputKind::Probability, false);
         assert_eq!(
-            postprocess_mask(
-                &[f32::NAN],
-                &PostprocessSpec {
-                    activation: Activation::None,
-                    min_max_normalize: false
-                }
-            ),
-            [0.0]
+            postprocess_mask(&[f32::NAN, 2.0, -1.0], &plain),
+            [0.0, 1.0, 0.0]
         );
     }
 
@@ -564,28 +641,16 @@ mod tests {
 
     // --- Pipeline completo con un modelo ONNX sintético (sin descargas, solo CPU) --------
 
-    fn synthetic_session() -> (Session, CutOptions, tempfile::TempDir) {
-        synthetic_session_with(false)
+    /// Sesión CPU sobre el modelo sintético de `spec`.
+    fn synthetic_session(spec: &SegmentationSpec) -> (Session, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = testing::write_model(dir.path(), spec);
+        let session = create_session(&path, Device::Cpu).expect("el ONNX sintético debe cargar");
+        (session, dir)
     }
 
-    fn synthetic_session_with(fp16_output: bool) -> (Session, CutOptions, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("mean.onnx");
-        std::fs::write(&path, crate::probe::mean_over_channels(32, fp16_output)).unwrap();
-        let session = create_session(&path, Device::Cpu).expect("el ONNX sintético debe cargar");
-        let opts = CutOptions {
-            preprocess: PreprocessSpec {
-                input_size: 32,
-                mean: [0.0; 3],
-                std: [1.0; 3],
-            },
-            postprocess: PostprocessSpec {
-                activation: Activation::None,
-                min_max_normalize: false,
-            },
-            ..CutOptions::default()
-        };
-        (session, opts, dir)
+    fn fp32_spec() -> SegmentationSpec {
+        testing::spec(32, 32, Dtype::Fp32, Dtype::Fp32)
     }
 
     /// 64x48 negro con un rectángulo blanco de 24x16 en (20, 10).
@@ -601,9 +666,10 @@ mod tests {
 
     #[test]
     fn end_to_end_cut_with_synthetic_model() {
-        let (mut session, opts, _dir) = synthetic_session();
+        let spec = fp32_spec();
+        let (mut session, _dir) = synthetic_session(&spec);
         let input = white_rect_on_black();
-        let out = cut_background(&input, &mut session, &opts).unwrap();
+        let out = cut_background(&input, &mut session, &spec, &CutOptions::default()).unwrap();
 
         // Misma resolución que la original, fondo transparente y sujeto opaco.
         assert_eq!(out.dimensions(), (64, 48));
@@ -614,24 +680,54 @@ mod tests {
     }
 
     #[test]
-    fn end_to_end_cut_with_fp16_output_model() {
-        // Regresión: el ONNX oficial de BEN2 devuelve la máscara en FLOAT16.
-        let (mut session, opts, _dir) = synthetic_session_with(true);
-        let out = cut_background(&white_rect_on_black(), &mut session, &opts).unwrap();
+    fn end_to_end_cut_with_every_dtype_combination() {
+        // fp32/fp32, fp32/fp16 (BEN2 oficial), fp16/fp32 y fp16/fp16.
+        for input in [Dtype::Fp32, Dtype::Fp16] {
+            for output in [Dtype::Fp32, Dtype::Fp16] {
+                let spec = testing::spec(32, 32, input, output);
+                let (mut session, _dir) = synthetic_session(&spec);
+                let out = cut_background(
+                    &white_rect_on_black(),
+                    &mut session,
+                    &spec,
+                    &CutOptions::default(),
+                )
+                .unwrap_or_else(|e| panic!("{input}->{output}: {e}"));
+                assert_eq!(out.dimensions(), (64, 48), "{input}->{output}");
+                assert!(out.get_pixel(32, 18)[3] > 250, "{input}->{output}");
+                assert!(out.get_pixel(2, 2)[3] < 5, "{input}->{output}");
+            }
+        }
+    }
+
+    #[test]
+    fn end_to_end_non_square_input() {
+        let spec = testing::spec(24, 40, Dtype::Fp32, Dtype::Fp32);
+        let (mut session, _dir) = synthetic_session(&spec);
+        let out = cut_background(
+            &white_rect_on_black(),
+            &mut session,
+            &spec,
+            &CutOptions::default(),
+        )
+        .unwrap();
         assert_eq!(out.dimensions(), (64, 48));
         assert!(out.get_pixel(32, 18)[3] > 250);
-        assert!(out.get_pixel(2, 2)[3] < 5);
     }
 
     #[test]
     fn end_to_end_trim_and_solid_background() {
-        let (mut session, mut opts, _dir) = synthetic_session();
+        let spec = fp32_spec();
+        let (mut session, _dir) = synthetic_session(&spec);
         let input = white_rect_on_black();
 
-        opts.trim = true;
-        opts.trim_alpha_threshold = 128;
-        opts.padding = 4;
-        let trimmed = cut_background(&input, &mut session, &opts).unwrap();
+        let mut opts = CutOptions {
+            trim: true,
+            trim_alpha_threshold: 128,
+            padding: 4,
+            ..CutOptions::default()
+        };
+        let trimmed = cut_background(&input, &mut session, &spec, &opts).unwrap();
         let (w, h) = trimmed.dimensions();
         // Rectángulo de 24x16 (+/- 2 px por el suavizado del resize) más 4 px de margen.
         assert!((w as i32 - (24 + 8)).abs() <= 4, "ancho {w}");
@@ -639,11 +735,73 @@ mod tests {
         assert_eq!(trimmed.get_pixel(0, 0)[3], 0, "el margen es transparente");
 
         opts.background = Background::Solid([255, 0, 0]);
-        let solid = cut_background(&input, &mut session, &opts).unwrap();
+        let solid = cut_background(&input, &mut session, &spec, &opts).unwrap();
         assert!(solid.pixels().all(|p| p[3] == 255), "fondo opaco");
         assert_eq!(solid.get_pixel(0, 0).0, [255, 0, 0, 255], "margen rojo");
         let (w, h) = solid.dimensions();
         assert_eq!(solid.get_pixel(w / 2, h / 2).0, [255, 255, 255, 255]);
+    }
+
+    // --- Verificación de E/S contra el catálogo ------------------------------------------
+
+    fn open_with(
+        model_spec: &SegmentationSpec,
+        catalog_spec: &SegmentationSpec,
+    ) -> Result<CutSession> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = testing::write_model(dir.path(), model_spec);
+        CutSession::open(&path, Device::Cpu, catalog_spec)
+    }
+
+    #[test]
+    fn verification_accepts_a_matching_contract() {
+        for (input, output) in [
+            (Dtype::Fp32, Dtype::Fp32),
+            (Dtype::Fp32, Dtype::Fp16),
+            (Dtype::Fp16, Dtype::Fp16),
+        ] {
+            let spec = testing::spec(32, 32, input, output);
+            open_with(&spec, &spec).unwrap_or_else(|e| panic!("{input}->{output}: {e}"));
+        }
+    }
+
+    #[test]
+    fn verification_rejects_wrong_input_dtype() {
+        let model = testing::spec(32, 32, Dtype::Fp32, Dtype::Fp32);
+        let catalog = testing::spec(32, 32, Dtype::Fp16, Dtype::Fp32);
+        let err = open_with(&model, &catalog).unwrap_err();
+        assert!(
+            matches!(&err, HasamiError::ModelSpecMismatch(m) if m.contains("dtype.input")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn verification_rejects_wrong_output_dtype() {
+        let model = testing::spec(32, 32, Dtype::Fp32, Dtype::Fp16);
+        let catalog = testing::spec(32, 32, Dtype::Fp32, Dtype::Fp32);
+        let err = open_with(&model, &catalog).unwrap_err();
+        assert!(
+            matches!(&err, HasamiError::ModelSpecMismatch(m) if m.contains("dtype.output")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn verification_rejects_wrong_input_size_and_swapped_height_width() {
+        let model = testing::spec(24, 40, Dtype::Fp32, Dtype::Fp32);
+        let wrong = testing::spec(32, 32, Dtype::Fp32, Dtype::Fp32);
+        assert!(matches!(
+            open_with(&model, &wrong).unwrap_err(),
+            HasamiError::ModelSpecMismatch(_)
+        ));
+        // [alto, ancho] != [ancho, alto].
+        let swapped = testing::spec(40, 24, Dtype::Fp32, Dtype::Fp32);
+        assert!(matches!(
+            open_with(&model, &swapped).unwrap_err(),
+            HasamiError::ModelSpecMismatch(_)
+        ));
+        open_with(&model, &model).unwrap();
     }
 
     #[test]
@@ -672,34 +830,15 @@ mod tests {
 
     #[test]
     fn cut_session_runs_on_cpu() {
+        let spec = fp32_spec();
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("mean.onnx");
-        std::fs::write(&path, crate::probe::mean_over_channels(32, false)).unwrap();
-        let mut session = CutSession::open(&path, Device::Cpu).unwrap();
+        let path = testing::write_model(dir.path(), &spec);
+        let mut session = CutSession::open(&path, Device::Cpu, &spec).unwrap();
         assert_eq!(session.backend(), Backend::Cpu);
-        let opts = CutOptions {
-            preprocess: PreprocessSpec {
-                input_size: 32,
-                mean: [0.0; 3],
-                std: [1.0; 3],
-            },
-            postprocess: PostprocessSpec {
-                activation: Activation::None,
-                min_max_normalize: false,
-            },
-            ..CutOptions::default()
-        };
-        let out = session.cut(&white_rect_on_black(), &opts).unwrap();
+        let out = session
+            .cut(&white_rect_on_black(), &CutOptions::default())
+            .unwrap();
         assert!(out.get_pixel(32, 18)[3] > 250);
         assert_eq!(session.backend(), Backend::Cpu);
-    }
-
-    #[test]
-    fn wrong_input_size_is_a_runtime_error() {
-        let (mut session, mut opts, _dir) = synthetic_session();
-        // Un tamaño de entrada distinto al del modelo hace fallar la inferencia con error claro.
-        opts.preprocess.input_size = 16;
-        let err = cut_background(&white_rect_on_black(), &mut session, &opts).unwrap_err();
-        assert!(matches!(err, HasamiError::Runtime(_)), "{err}");
     }
 }

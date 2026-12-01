@@ -10,6 +10,7 @@ use image::{DynamicImage, Rgb, RgbImage};
 use crate::{
     config::Device,
     error::{HasamiError, Result},
+    models::SegmentationSpec,
     pipeline::cut::{CutOptions, CutSession},
     runtime::Backend,
 };
@@ -62,6 +63,7 @@ pub fn synthetic_image(width: u32, height: u32) -> DynamicImage {
 /// fallback). Cada ejecución es el recorte completo: preproceso + inferencia + postproceso.
 pub fn benchmark(
     model_path: &Path,
+    spec: &SegmentationSpec,
     opts: &CutOptions,
     device: Device,
     image: &DynamicImage,
@@ -74,7 +76,7 @@ pub fn benchmark(
 
     let started = Instant::now();
     // `CutSession` con Gpu/Cpu no hace fallback: el error de WebGPU se propaga tal cual.
-    let mut session = CutSession::open(model_path, device)?;
+    let mut session = CutSession::open(model_path, device, spec)?;
     let session_create = started.elapsed();
 
     let mut run = || -> Result<Duration> {
@@ -98,7 +100,7 @@ pub fn benchmark(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{Activation, PostprocessSpec, PreprocessSpec};
+    use crate::{models::Dtype, probe::testing};
 
     #[test]
     fn steady_mean_is_the_average() {
@@ -132,27 +134,16 @@ mod tests {
     #[test]
     fn benchmark_measures_cpu_with_the_probe_model_and_rejects_auto() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("probe.onnx");
-        std::fs::write(&path, crate::probe::mean_over_channels(32, false)).unwrap();
-        let opts = CutOptions {
-            preprocess: PreprocessSpec {
-                input_size: 32,
-                mean: [0.0; 3],
-                std: [1.0; 3],
-            },
-            postprocess: PostprocessSpec {
-                activation: Activation::None,
-                min_max_normalize: false,
-            },
-            ..CutOptions::default()
-        };
+        let spec = testing::spec(32, 32, Dtype::Fp32, Dtype::Fp32);
+        let path = testing::write_model(dir.path(), &spec);
+        let opts = CutOptions::default();
         let image = synthetic_image(64, 64);
 
-        let t = benchmark(&path, &opts, Device::Cpu, &image).unwrap();
+        let t = benchmark(&path, &spec, &opts, Device::Cpu, &image).unwrap();
         assert_eq!(t.backend, Backend::Cpu);
         assert_eq!(t.steady.len(), STEADY_RUNS);
         assert!(t.first_run > Duration::ZERO);
 
-        assert!(benchmark(&path, &opts, Device::Auto, &image).is_err());
+        assert!(benchmark(&path, &spec, &opts, Device::Auto, &image).is_err());
     }
 }

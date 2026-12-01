@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "models": [
     {
       "id": "ben2-base",
@@ -9,20 +9,21 @@
       "commercial_use": true,
       "default": true,
       "repo": "PramaLLC/BEN2",
-      "filename": "BEN2_Base.onnx",
+      "file_name": "BEN2_Base.onnx",
+      "revision": "e48a20765fb421d19dcdb0bf3cc61e802ca5ec8f",
       "download_url": "https://huggingface.co/PramaLLC/BEN2/resolve/e48a20765fb421d19dcdb0bf3cc61e802ca5ec8f/BEN2_Base.onnx",
       "sha256": "22cea62108ff53b7ccc20f7a008bf30494228d84b1687f29ecbe76936a998101",
       "size_bytes": 222932053,
-      "preprocess": {
-        "input_size": 1024,
-        "mean": [0.0, 0.0, 0.0],
-        "std": [1.0, 1.0, 1.0]
+      "input_size": [1024, 1024],
+      "mean": [0.0, 0.0, 0.0],
+      "std": [1.0, 1.0, 1.0],
+      "output": "probability",
+      "dtype": {
+        "input": "fp32",
+        "output": "fp16"
       },
-      "postprocess": {
-        "activation": "auto",
-        "min_max_normalize": true
-      },
-      "notes": "Official ONNX export. The reference onnx_run.py feeds RGB in [0,1] with no mean/std normalization and min-max normalizes the output."
+      "min_max_normalize": true,
+      "notes": "Official ONNX export. The reference onnx_run.py feeds RGB in [0, 1] with no mean/std normalization and min-max normalizes the output."
     },
     {
       "id": "birefnet-lite",
@@ -32,18 +33,18 @@
       "commercial_use": true,
       "default": false,
       "repo": "ZhengPeng7/BiRefNet",
-      "filename": "BiRefNet_lite.onnx",
+      "file_name": "BiRefNet_lite.onnx",
+      "revision": "de15b22ba131738a16dff04aab8bdf8dc32e3ac1",
       "download_url": "https://huggingface.co/onnx-community/BiRefNet_lite-ONNX/resolve/de15b22ba131738a16dff04aab8bdf8dc32e3ac1/onnx/model.onnx",
       "sha256": "5600024376f572a557870a5eb0afb1e5961636bef4e1e22132025467d0f03333",
       "size_bytes": 224005088,
-      "preprocess": {
-        "input_size": 1024,
-        "mean": [0.485, 0.456, 0.406],
-        "std": [0.229, 0.224, 0.225]
-      },
-      "postprocess": {
-        "activation": "auto",
-        "min_max_normalize": false
+      "input_size": [1024, 1024],
+      "mean": [0.485, 0.456, 0.406],
+      "std": [0.229, 0.224, 0.225],
+      "output": "logits",
+      "dtype": {
+        "input": "fp32",
+        "output": "fp32"
       },
       "notes": "ONNX export of ZhengPeng7/BiRefNet_lite hosted at onnx-community/BiRefNet_lite-ONNX (MIT). Lighter alternative for low-VRAM machines."
     },
@@ -55,7 +56,8 @@
       "commercial_use": true,
       "default": true,
       "source": "OpenModelDB/4xNomosUni_span_multijpg",
-      "filename": "span-4x-nomos.onnx",
+      "file_name": "span-4x-nomos.onnx",
+      "revision": "TODO_VERIFY_REVISION",
       "download_url": "TODO_VERIFY_URL",
       "sha256": "TODO_VERIFY_SHA256",
       "size_bytes": null,
