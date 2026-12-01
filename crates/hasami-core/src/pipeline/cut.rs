@@ -462,7 +462,7 @@ fn blur_fusion_pass(
 ///
 /// A pixel on the subject's edge is `a*F + (1-a)*B`, with `B` the old background; the RGB of the
 /// cutout still carries that `B`, which shows as a halo on any new background. The method is
-/// Blur-Fusion (Forte & Pitie, "Approximate Fast Foreground Colour Estimation", ICIP 2021): it
+/// Blur-Fusion (Marco Forte, "Approximate Fast Foreground Colour Estimation", ICIP 2021): it
 /// is pure Rust, linear in the number of pixels and needs no linear solver, unlike the
 /// multilevel estimator of Germer et al. (ICPR 2020), which is more exact but much heavier.
 /// Two passes, a wide one (r1) and a narrow one (r2), refine `F` and the blurred background.

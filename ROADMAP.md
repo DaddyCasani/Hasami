@@ -10,19 +10,17 @@ What is done, what is planned, and what is deliberately not in the catalog yet. 
 | 1     | Background removal (ONNX Runtime, WebGPU with CPU fallback), model downloads with SHA-256 verification, PNG/WebP export |
 | 1.5   | Hardening: device selection and `hasami doctor`, catalog schema v2, resumable downloads, EXIF handling, lossy WebP, batch CLI, credits |
 | 1.6   | English/Spanish CLI, bilingual README, catalog cleanup, ICC to sRGB conversion |
+| 2     | Edge quality (`--decontaminate`, `--shrink`, `--feather`, `--preview`), tiled upscaling with SPAN x4 (`hasami upscale`), `hasami process`, AVIF export |
+
+## Open item from Phase 2
+
+**Publish the converted ONNX of `span-4x-nomos`** (4xNomosUni_span_multijpg by Philip Hofmann, CC-BY-4.0; also listed on [OpenModelDB](https://openmodeldb.info/models/4x-NomosUni-span-multijpg) under the alias Helaman). The conversion is reproducible with [`tools/convert_nomos_to_onnx.py`](tools/convert_nomos_to_onnx.py) (see [docs/CONVERT_MODELS.md](docs/CONVERT_MODELS.md)) and `hasami upscale --model-path` already works with it. The catalog entry in `models.json` stays unpinned (explicit `TODO_VERIFY_*` placeholders, so `hasami models download span-4x-nomos` refuses) until all of these are true:
+
+1. The ONNX file is hosted at a stable, pinned URL (an immutable revision or release asset), with the credit to the author and the note "converted to ONNX, no weight changes" next to it.
+2. The SHA-256 of that exact file is recorded in `models.json`, together with the URL and the revision.
+3. `cargo test --workspace` passes with those values (a `v*` tag fails CI while placeholders remain).
 
 ## Planned
-
-### Phase 2: upscaling
-
-- Upscaling with RGB and alpha processed separately.
-- **Model: `span-4x-nomos`** (4xNomosUni_span_multijpg by Philip Hofmann, CC-BY-4.0, from [Hugging Face](https://huggingface.co/Phips/4xNomosUni_span_multijpg); also listed on [OpenModelDB](https://openmodeldb.info/models/4x-NomosUni-span-multijpg) under the alias Helaman).
-  It was removed from `models.json` in Phase 1.6 because it has no ONNX file and no stable download URL, so it could not be downloaded or verified. It comes back to the catalog when all of these are true:
-  1. There is an ONNX export of the model (or a reproducible conversion from the original weights).
-  2. It is hosted at a stable, pinned URL (an immutable revision or release asset).
-  3. The SHA-256 of that exact file is recorded in `models.json`, with its input/output contract checked against the real ONNX file.
-  4. Its CC-BY-4.0 attribution is shown to users (see [NOTICE](NOTICE)).
-- Until then `hasami upscale` reports "not implemented" and `hasami models list --task upscale` is empty.
 
 ### Phase 3: vectorization and more formats
 

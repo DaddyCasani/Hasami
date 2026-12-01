@@ -85,11 +85,11 @@ x4 output.
 4. Run `cargo test --workspace`. On a `v*` tag the CI also fails while any `TODO_VERIFY_*`
    placeholder remains, so a release cannot ship with the entry unpinned.
 
-### The author's own ONNX files
+### The author's own ONNX file
 
-The author's release also contains ONNX exports (`..._fp32_opset17.onnx`, `..._fp16_opset17.onnx`).
-They are a handy cross-check of the converted file, and `--model-path` accepts the fp32 one.
-They are not in `models.json`: using them as the default download is a decision about whose
+The author's release also contains an ONNX export (`4xNomosUni_span_multijpg_fp32_opset17.onnx`).
+It is a handy cross-check of the converted file, and `--model-path` accepts it.
+It is not in `models.json`: using it as the default download is a decision about whose
 artifact Hasami pins, and it is left open on purpose.
 
 ## Adding another model

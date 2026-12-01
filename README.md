@@ -6,10 +6,11 @@
 
 Open-source, local-first and cross-platform (Linux first, then Windows and macOS) toolkit for processing graphic assets:
 
-- AI background removal with auto-trim and optional solid-color backgrounds
-- Upscaling with RGB and alpha processed separately (planned)
+- AI background removal with edge decontamination, auto-trim, a preview sheet and optional solid-color backgrounds
+- Upscaling (SPAN x4, 2x or 4x) with RGB and alpha processed separately, tiled so large images fit in memory
+- One-step `process`: cut, then upscale, then trim and export
 - Clean SVG vectorization for Figma, using VTracer and oxvg (planned)
-- Optimized export to PNG / WebP (available), AVIF / SVG (planned)
+- Optimized export to PNG / WebP / AVIF (available), SVG (planned)
 
 It ships a CLI, a native MCP server (stdio) and, in a later phase, a desktop app built with Tauri v2. Everything runs on your machine: no image is ever uploaded anywhere.
 
@@ -19,11 +20,13 @@ It ships a CLI, a native MCP server (stdio) and, in a later phase, a desktop app
 |-------|--------------------------------------------------------------------------|-------------|
 | 0     | Workspace, contracts, `models.json`, CI                                  | done        |
 | 1     | Background removal (ONNX + WebGPU/CPU), model downloads, PNG/WebP export | **done**    |
-| 2     | Upscaling (SPAN x4), RGB and alpha handled separately                    | planned     |
-| 3     | Vectorization (VTracer + oxvg), AVIF/SVG export                          | planned     |
+| 2     | Edge quality, upscaling (SPAN x4), `process`, AVIF export                | **done**\* |
+| 3     | Vectorization (VTracer + oxvg), SVG export                               | planned     |
 | 4     | Desktop app: Tauri v2 + React + Vite                                     | planned     |
 
-The MCP tools `list_images` and `analyze_image` work today; `cut_background`, `upscale`, `vectorize` and `export_assets` keep their final signatures but are not wired to the engine yet. The `upscale` and `vectorize` CLI commands report "not implemented".
+\* The upscaling model is not published as an ONNX file yet, so `hasami upscale` cannot download it: run it with `--model-path` and a file you converted yourself ([docs/CONVERT_MODELS.md](docs/CONVERT_MODELS.md)). Everything else in Phase 2 works out of the box.
+
+The MCP tools `list_images` and `analyze_image` work today; `cut_background`, `upscale`, `vectorize` and `export_assets` keep their final signatures but are not wired to the engine yet (the MCP server was left untouched in Phase 2). The `vectorize` CLI command reports "not implemented".
 
 ## Installation
 
@@ -54,6 +57,15 @@ hasami models download ben2-base
 
 # Remove the background of one photo, crop to the subject, force the GPU
 hasami cut photo.jpg --trim --device gpu
+
+# Same, plus a sheet to check the edge on white, black and a checkerboard
+hasami cut photo.jpg --trim --preview
+
+# Upscale 2x with a model file you converted yourself (see docs/CONVERT_MODELS.md)
+hasami upscale photo.png --scale 2 --model-path 4xNomosUni_span_multijpg.onnx
+
+# Cut, upscale 4x, trim and write a small AVIF, in one go
+hasami process photo.jpg --cut --upscale 4 --trim --format avif --model-path 4xNomosUni_span_multijpg.onnx
 ```
 
 The first `cut` downloads the default model automatically if it is missing.
@@ -62,6 +74,7 @@ The first `cut` downloads the default model automatically if it is missing.
 
 ```text
 hasami cut <INPUT> [--out <FILE> | --out-dir <DIR>] [--format png|webp|avif] [--quality 90] [--speed 6]
+                   [--decontaminate on|off] [--shrink 0] [--feather 0] [--preview]
                    [--trim] [--padding 0] [--bg transparent|#ffffff]
                    [--model ben2-base] [--device auto|gpu|cpu] [--lang en|es]
 ```
@@ -74,6 +87,10 @@ hasami cut <INPUT> [--out <FILE> | --out-dir <DIR>] [--format png|webp|avif] [--
 | `--format`    | `png` (default), `webp` or `avif`. If omitted it is deduced from the extension of `--out`|
 | `--quality`   | 1-100. WebP: default 90, `100` is lossless. AVIF: default 80, always lossy. PNG ignores it |
 | `--speed`     | 1-10, AVIF only, default 6: 1 is slowest and smallest, 10 fastest and largest            |
+| `--decontaminate` | `on` (default) or `off`: repair the colors of the semi-transparent edge ([details](#edge-quality)) |
+| `--shrink`    | Erode the mask by this many pixels (default 0), before `--feather`                       |
+| `--feather`   | Soften the mask edge over about this many pixels (default 0)                             |
+| `--preview`   | Also write `<name>_preview.png`: the cutout on white, black and a checkerboard           |
 | `--trim`      | Crop the canvas to the bounding box of the non-transparent pixels                        |
 | `--padding`   | Extra margin in pixels around the subject (requires `--trim`)                            |
 | `--bg`        | `transparent` (default) or a hex color (`#ffffff`, `fff`) to composite onto              |
@@ -91,6 +108,52 @@ Output rules:
 - WebP keeps the alpha channel (compressed losslessly) at any `--quality`. AVIF keeps it too (see [AVIF export](#avif-export)).
 - **Colors are converted to sRGB on load.** If the input carries an ICC profile that is not sRGB (Display P3, Adobe RGB, a gray profile...), its pixels are converted to sRGB with [moxcms](https://crates.io/crates/moxcms) (pure Rust) before processing. A profile that is equivalent to sRGB leaves the pixels untouched, and an image without a profile is assumed to be sRGB. RGB and gray profiles are supported. If the profile cannot be read or is of an unsupported kind (CMYK, Lab, corrupt data), Hasami prints a warning and continues assuming sRGB. Converted images are processed at 8 bits per channel.
 - **No metadata is written to the output.** Files are encoded from raw pixels, so EXIF, GPS location, XMP and ICC profiles from the original are never copied. Together with the previous point, the result is always plain sRGB with no embedded profile.
+
+### Edge quality
+
+The edge pixels of a cutout are a mix of subject and old background, `a*F + (1-a)*B`, and the RGB stored in the file still contains that old background. On the original photo it is invisible; on a new background it shows as a halo (a green rim on a subject shot over grass).
+
+- **`--decontaminate`** (on by default) replaces the color of semi-transparent pixels with an estimate of the true foreground color `F`. The method is Blur-Fusion (Marco Forte, ["Approximate Fast Foreground Colour Estimation"](https://doi.org/10.1109/ICIP42928.2021.9506164), ICIP 2021): pure Rust, linear in the number of pixels and with no linear solver. It approximates the multilevel estimator of Germer et al. (ICPR 2020), which is more exact but much heavier. Alpha is never changed, fully opaque pixels stay bit-exact, and the file always holds straight (non-premultiplied) alpha. It runs in sRGB, not in linear light, and needs roughly ten `f32` planes of the image in memory.
+- Measured on a synthetic red disc with a soft 4 px edge photographed over green (`cargo test -p hasami-core --release decontaminate_removes -- --nocapture`): the mean error of the edge pixels once composited on white went from **28.8 levels to 1.7** (out of 255).
+- **`--shrink <px>`** erodes the mask, which removes a thin light or dark rim that is part of the mask itself; **`--feather <px>`** softens the edge afterwards. Both default to 0 (off).
+
+The `--preview` sheet puts the final cutout on white, black and a checkerboard (labels in the interface language, panels scaled down to at most 480 px). Halos and holes that hide on one background show on another. It is written next to the main output as `<name>_preview.png`, never overwrites, and `*_preview.*` files are never taken as input when a folder is processed.
+
+### `hasami upscale`
+
+```text
+hasami upscale <INPUT> [--scale 2|4] [--out <FILE> | --out-dir <DIR>] [--format png|webp|avif]
+                       [--tile 256] [--overlap 16] [--alpha-mode lanczos|model]
+                       [--model span-4x-nomos | --model-path <FILE>] [--device auto|gpu|cpu]
+```
+
+| Option         | Meaning                                                                                 |
+|----------------|-----------------------------------------------------------------------------------------|
+| `--scale`      | `4` (default, the model's native factor) or `2`                                         |
+| `--tile`       | Side in pixels of the windows fed to the model (default 256). Smaller uses less memory  |
+| `--overlap`    | Overlap between neighboring windows (default 16, must be below half of `--tile`)        |
+| `--alpha-mode` | `lanczos` (default) or `model`, see below                                               |
+| `--model`      | Upscaling model id from the catalog (default `span-4x-nomos`)                           |
+| `--model-path` | Use this local ONNX file instead of the catalog download                                |
+
+`--out`, `--out-dir`, `--format`, `--quality`, `--speed` and the batch rules are those of `cut`. Results are written as `<name>_x4.<ext>` or `<name>_x2.<ext>`, and `*_x2.*`, `*_x4.*`, `*_cut.*`, `*_preview.*` and `*_processed.*` are never taken as input. The output may have at most 400 megapixels.
+
+How it works:
+
+- **Tiled inference.** The image is cut into windows (256 px, 16 px overlap) and the model output of each window is blended with a linear ramp across the overlap, so no seams are visible. The result is assembled one band of rows at a time, so memory grows with the window, not with the image. On the real model, the default tiling differs from running the whole image at once by at most 0 levels in the test image; tile 64 with overlap 16 by 7 levels, and tile 64 without overlap by 48, which is why the overlap exists.
+- **If the GPU runs out of buffer space,** the tile is halved (down to 64 px) with a warning. With `--device auto`, if that is not enough, Hasami finishes on the CPU. This path is covered by unit tests with injected failures; it has not been triggered by a real GPU limit on the author's hardware.
+- **`--scale 2` runs the model at 4x and shrinks the result with Lanczos3 in linear light**, so the downscale averages light the way a camera does instead of darkening fine detail.
+- **RGB and alpha are separate.** RGB always goes through the model. For alpha, the default is **`lanczos`**. `model` sends alpha through the network as a grey image. Both were compared on synthetic mattes with a known ground truth (`cargo test -p hasami-core --release --test real_upscale -- --ignored --nocapture`):
+
+  | Matte        | Mode      | PSNR vs. ground truth | Opaque pixels kept at 255 | Leak into the background |
+  |--------------|-----------|-----------------------|---------------------------|--------------------------|
+  | Hard shapes  | `model`   | 32.7 dB               | 29.3 %                    | 1.9 %                    |
+  | Hard shapes  | `lanczos` | 27.0 dB               | 83.1 %                    | 4.8 %                    |
+  | Soft disc    | `model`   | 45.4 dB               | 19.5 %                    | 0.15 %                   |
+  | Soft disc    | `lanczos` | 59.0 dB               | 98.8 %                    | 0.35 %                   |
+
+  The model sharpens hard edges (+5.7 dB) but turns most of the solid interior slightly translucent, and loses on soft mattes (-13.6 dB). On real BEN2 mattes it was only about 1 dB better and still left 74-90 % of the interior pixels at 229-254 instead of 255. A matte that is no longer fully opaque inside is a visible defect, and `model` costs a second network pass, so `lanczos` is the default. Use `--alpha-mode model` for graphics with crisp, hard edges.
+- **Timing.** On an Intel Iris Xe laptop, 1000x1000 to 4000x4000: the CPU took 9.6 s (first run) and 9.8 s (second), WebGPU 17.4 s and 11.5 s (the first run includes shader compilation); the outputs differ by at most 1 level. The integrated GPU is not faster than the CPU here, so `--device cpu` is a fair choice on such machines. These are the model times; PNG encoding of a 16-megapixel result adds several seconds more.
 
 ### AVIF export
 
@@ -208,13 +271,15 @@ The source code of Hasami is MIT. The models are separate works with their own a
 |--------------------------|----------------------|-----------|-----------------------|--------|
 | BEN2 Base (`ben2-base`)  | `background_removal` | MIT       | Yes                   | [PramaLLC/BEN2](https://huggingface.co/PramaLLC/BEN2) by Prama LLC ([GitHub](https://github.com/PramaLLC/BEN2)) |
 | BiRefNet Lite (`birefnet-lite`) | `background_removal` | MIT | Yes                   | [ZhengPeng7/BiRefNet](https://github.com/ZhengPeng7/BiRefNet) by ZhengPeng7; ONNX export from [onnx-community/BiRefNet_lite-ONNX](https://huggingface.co/onnx-community/BiRefNet_lite-ONNX) |
+| 4xNomosUni SPAN (`span-4x-nomos`) | `upscale`          | CC-BY-4.0 | Yes, with attribution | [Phips/4xNomosUni_span_multijpg](https://huggingface.co/Phips/4xNomosUni_span_multijpg) by Philip Hofmann ([OpenModelDB](https://openmodeldb.info/models/4x-NomosUni-span-multijpg)). **Credit required; converted to ONNX, no weight changes** |
 
 Please note:
 
 - **Only BEN2 Base is used, and only the open source MIT release.** Prama LLC also offers a larger commercial BEN2 model (BEN2 full, through their API and web demo); it is a different, proprietary product and is **not** included in or supported by Hasami.
 - **Model weights are not part of this repository.** They are downloaded on demand, from the original hosts, to your own cache (see [Download behavior](#download-behavior)). Hasami does not redistribute them.
 - **Each model keeps its own license.** The MIT license of Hasami's source code does not apply to the weights. If you redistribute a model, or build something on it, you must follow that model's license (for CC-BY-4.0: give credit to the author, link the license and indicate changes).
-- **Planned for Phase 2:** the upscaling model `span-4x-nomos` (4xNomosUni_span_multijpg by Philip Hofmann, CC-BY-4.0). It is not in `models.json` because it has no ONNX file or stable download URL yet; see [ROADMAP.md](ROADMAP.md). Its attribution is already recorded in [NOTICE](NOTICE).
+- **4xNomosUni requires attribution.** CC-BY-4.0 means you must credit Philip Hofmann, link the license and say what was changed: here, *converted to ONNX, no weight changes*. [NOTICE](NOTICE) and the `attribution` field of the catalog entry carry that text; keep it if you redistribute the file or publish results.
+- **The 4xNomosUni ONNX file is not published yet.** The catalog entry exists, but its `sha256`, `download_url` and `revision` are explicit `TODO_VERIFY_*` placeholders, so `hasami models download span-4x-nomos` refuses to run and says why. Reproduce the file with [docs/CONVERT_MODELS.md](docs/CONVERT_MODELS.md) and use `--model-path`.
 - Always check the current license of a model before redistributing it or its outputs.
 
 ### Download behavior
@@ -240,12 +305,15 @@ Each model is trained with its own input normalization and tensor types, so the 
 | `revision`     | Immutable upstream revision (Hugging Face commit)                    |
 | `file_name`    | Local file name inside the model cache                               |
 
+`upscale` entries declare `scale` (the native factor, 4 for SPAN) and `dtype` instead of the normalization fields, and Hasami checks the real ONNX file for a `[N, 3, H, W]` float input with dynamic `H` and `W` and a `scale` times larger output.
+
 When a model is opened, Hasami reads the real input/output types and shape from the ONNX file and compares them with the catalog. A mismatch (wrong file, outdated catalog, different precision) is reported as an error before any inference runs. fp16 tensors are supported on both sides.
 
 | Model           | Input         | Normalization                              | Output                                   |
 |-----------------|---------------|--------------------------------------------|------------------------------------------|
 | `ben2-base`     | 1024x1024 RGB | none (values in `[0, 1]`)                  | fp16 probability, min-max normalized     |
 | `birefnet-lite` | 1024x1024 RGB | ImageNet mean `[0.485, 0.456, 0.406]`, std `[0.229, 0.224, 0.225]` | fp32 logits |
+| `span-4x-nomos` | any size (tiled), RGB in `[0, 1]` | none                        | fp32 RGB, 4x the input size              |
 
 BEN2 is the exception to ImageNet normalization: its official ONNX reference script feeds raw `[0, 1]` pixels, so applying mean/std would degrade the mask.
 
@@ -264,6 +332,8 @@ The catalog embedded in the binary is used unless the override file exists, in w
 ```text
 hasami/
 ├── models.json               # Official model catalog (no weights)
+├── tools/convert_nomos_to_onnx.py  # Dev-only: PyTorch -> ONNX converter (not part of the build)
+├── docs/CONVERT_MODELS.md    # How the upscaling ONNX is reproduced and published
 ├── crates/
 │   ├── hasami-core/          # Pure engine (no CLI or UI dependency)
 │   │   ├── config.rs         #   OS cache paths, Device (auto/gpu/cpu)
@@ -271,12 +341,14 @@ hasami/
 │   │   ├── models.rs         #   Catalog + ModelManager (streaming download, SHA-256)
 │   │   ├── runtime.rs        #   ONNX Runtime sessions: WebGPU with CPU fallback
 │   │   └── pipeline/
-│   │       ├── cut.rs        #   Preprocess, inference, mask, auto-trim, background
-│   │       ├── export.rs     #   PNG/WebP export, output path rules
-│   │       ├── upscale.rs    #   Contract (Phase 2)
+│   │       ├── cut.rs        #   Preprocess, inference, mask, edge decontamination, trim, background
+│   │       ├── preview.rs    #   White / black / checkerboard preview sheet
+│   │       ├── export.rs     #   PNG/WebP/AVIF export, output path rules
+│   │       ├── upscale.rs    #   Tiled super-resolution, alpha modes, scale 2/4
 │   │       └── vectorize.rs  #   Contract and presets (Phase 3)
 │   ├── hasami-mcp/           # MCP server over stdio (rmcp)
 │   └── hasami-cli/           # `hasami` binary (clap)
+│       ├── src/upscale_cmd.rs, process_cmd.rs  #   `hasami upscale` and `hasami process`
 │       ├── src/i18n.rs       #   Language detection and message lookup
 │       ├── src/errors.rs     #   Typed error -> localized message
 │       └── locales/          #   en.json, es.json
@@ -291,7 +363,7 @@ The background-removal pipeline (`pipeline::cut::cut_background`):
 2. Run the ONNX session. FP32 and FP16 outputs are both accepted.
 3. Apply sigmoid when the output holds logits, optionally min-max normalize, and resize the mask back to the original size with bilinear filtering.
 4. Use the mask as the alpha channel (multiplied with any existing alpha).
-5. Optionally crop to the subject's bounding box plus padding, and optionally composite onto a solid color.
+5. Optionally erode and feather the mask, repair the edge colors (decontaminate), crop to the subject's bounding box plus padding, and composite onto a solid color.
 
 `CutSession` wraps a session and implements the `auto` fallback: if WebGPU fails during inference, it rebuilds the session on CPU and retries the same image.
 
@@ -312,7 +384,7 @@ cargo test -p hasami-core --release --test real_model -- --ignored --nocapture
 # or: cargo test --workspace --release -- --ignored
 ```
 
-They check that each real ONNX file matches its `models.json` contract and that the alpha mask is soft (contains intermediate values, not only 0 and 255). Set `HASAMI_TEST_IMAGE=/path/photo.jpg` to use a real photo instead of the built-in synthetic scene, and `HASAMI_HOME` to use another model cache.
+They check that each real ONNX file matches its `models.json` contract and that the alpha mask is soft (contains intermediate values, not only 0 and 255). The upscaling tests (`--test real_upscale`) need `HASAMI_UPSCALE_MODEL=/path/to/model.onnx` and check tiling against the whole image, compare the two alpha modes and time the GPU against the CPU. Set `HASAMI_TEST_IMAGE=/path/photo.jpg` to use a real photo instead of the built-in synthetic scene, and `HASAMI_HOME` to use another model cache.
 
 CI (`.github/workflows/ci.yml`) runs on pushes to `main`, pull requests and `v*` tags, with two jobs on `ubuntu-latest`:
 
@@ -329,6 +401,6 @@ Models keep their original licenses and are credited in [NOTICE](NOTICE):
 
 - BEN2 Base by Prama LLC (MIT).
 - BiRefNet Lite by ZhengPeng7 (MIT), ONNX export by onnx-community.
-- 4xNomosUni_span_multijpg by Philip Hofmann (CC-BY-4.0), planned for Phase 2 and not in use yet.
+- 4xNomosUni_span_multijpg by Philip Hofmann (CC-BY-4.0), used for upscaling. Converted to ONNX, no weight changes.
 
 Hasami is built on open source libraries such as ONNX Runtime and Dawn, libwebp, the Rust `image` crate, `rav1e` and `ravif` (AVIF) and `moxcms`; see `Cargo.lock` for the full list.
