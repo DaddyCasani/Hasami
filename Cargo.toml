@@ -58,6 +58,11 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "s
 sha2 = "0.11"
 # Lossy WebP with quality (libwebp); the `image` encoder only supports lossless.
 webp = { version = "0.3", default-features = false }
+# AVIF (rav1e, pure Rust). The default `asm` feature is OFF on purpose: it needs `nasm` at build
+# time. Without it the encoder is somewhat slower but the build needs only a Rust toolchain.
+ravif = { version = "0.13", default-features = false, features = ["threading"] }
+# Reads the AVIF container in tests (checks the alpha plane without a C AV1 decoder).
+avif-parse = "2"
 
 # MCP server (official Rust SDK)
 rmcp = { version = "3", features = ["server", "macros", "transport-io"] }

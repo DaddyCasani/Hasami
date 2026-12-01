@@ -28,6 +28,7 @@
   "err.invalid_color": "Invalid color `{value}`. Use `transparent` or hex such as `#ffffff`.",
   "err.model_not_installed": "The model file does not exist: `{path}`. Download it with `hasami models download <id>`.",
   "err.image": "The image could not be decoded or encoded.",
+  "err.encode": "The image could not be encoded in the requested format.",
   "err.invalid_options": "Invalid options.",
   "err.json": "JSON error.",
   "cut.err_not_found": "`{path}` does not exist.",

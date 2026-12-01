@@ -69,6 +69,7 @@ pub fn describe(err: &HasamiError) -> String {
             t!("err.model_not_installed", path = path.display())
         }
         HasamiError::Image(_) => t!("err.image"),
+        HasamiError::Encode(_) => t!("err.encode"),
         HasamiError::InvalidOptions(_) => t!("err.invalid_options"),
         HasamiError::Json(_) => t!("err.json"),
     }
@@ -221,6 +222,7 @@ mod tests {
             HasamiError::InvalidColor("x".into()),
             HasamiError::ModelNotInstalled(PathBuf::from("x")),
             HasamiError::InvalidOptions("x".into()),
+            HasamiError::Encode("x".into()),
         ];
         for e in &errors {
             let text = describe(e);

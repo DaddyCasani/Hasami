@@ -99,6 +99,9 @@ pub enum HasamiError {
     #[error("image error: {0}")]
     Image(#[from] image::ImageError),
 
+    #[error("could not encode the image: {0}")]
+    Encode(String),
+
     #[error("invalid options: {0}")]
     InvalidOptions(String),
 

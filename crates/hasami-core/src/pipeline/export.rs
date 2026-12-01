@@ -1,4 +1,4 @@
-//! Optimized export. PNG and WebP (with quality); AVIF and SVG arrive later.
+//! Optimized export. PNG, WebP (with quality) and AVIF (with quality and speed); SVG arrives later.
 
 use std::path::{Path, PathBuf};
 
@@ -12,6 +12,17 @@ use crate::error::{HasamiError, Result};
 
 /// Maximum pixels per side supported by the WebP format.
 const WEBP_MAX_SIDE: u32 = 16_383;
+
+/// Quality used for AVIF when the caller does not choose one. (WebP and the generic default
+/// are 90; AVIF reaches comparable visual quality at a lower setting.)
+pub const AVIF_DEFAULT_QUALITY: u8 = 80;
+
+/// Encoder effort for AVIF: 1 = slowest and smallest, 10 = fastest and largest.
+pub const AVIF_DEFAULT_SPEED: u8 = 6;
+
+/// Quality of the AVIF alpha plane is never below this, whatever the color quality is: alpha is
+/// mostly flat regions, so the extra precision is cheap, and a coarse matte edge is very visible.
+const AVIF_MIN_ALPHA_QUALITY: u8 = 90;
 
 /// Output format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -63,8 +74,9 @@ impl ExportFormat {
 #[serde(default)]
 pub struct ExportOptions {
     pub format: ExportFormat,
-    /// Quality 1-100 (default 90). Only affects WebP: with 100 it is encoded **losslessly**.
-    /// PNG is always lossless and ignores it.
+    /// Quality 1-100 (default 90). WebP: with 100 it is encoded **losslessly**. AVIF: always lossy,
+    /// 100 is near-lossless ([`AVIF_DEFAULT_QUALITY`] is the usual choice). PNG is always lossless
+    /// and ignores it.
     pub quality: u8,
 }
 
@@ -89,6 +101,35 @@ impl ExportOptions {
     }
 }
 
+/// Encoder settings that do not belong to every format. Kept apart from [`ExportOptions`] so that
+/// code that builds `ExportOptions` literally keeps compiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EncoderTuning {
+    /// AVIF effort, 1-10 ([`AVIF_DEFAULT_SPEED`]). Ignored by the other formats.
+    pub avif_speed: u8,
+}
+
+impl Default for EncoderTuning {
+    fn default() -> Self {
+        Self {
+            avif_speed: AVIF_DEFAULT_SPEED,
+        }
+    }
+}
+
+impl EncoderTuning {
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=10).contains(&self.avif_speed) {
+            return Err(HasamiError::InvalidOptions(format!(
+                "AVIF speed must be between 1 and 10 (got {})",
+                self.avif_speed
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Report of an exported file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportReport {
@@ -97,12 +138,23 @@ pub struct ExportReport {
     pub bytes: u64,
 }
 
-/// Encodes an RGBA image to bytes in the given format.
+/// Encodes an RGBA image to bytes in the given format, with default [`EncoderTuning`].
 ///
 /// The output is always generated from the pixel buffer: no metadata from the original image
-/// is copied (EXIF, GPS, XMP, ICC profile...). Colors are written as is, without a profile.
+/// is copied (EXIF, GPS, XMP, ICC profile...). Colors are written as is, without a profile
+/// (AVIF declares sRGB primaries and transfer function in its container instead).
 pub fn encode_image(img: &RgbaImage, opts: &ExportOptions) -> Result<Vec<u8>> {
+    encode_image_tuned(img, opts, &EncoderTuning::default())
+}
+
+/// [`encode_image`] with explicit encoder settings.
+pub fn encode_image_tuned(
+    img: &RgbaImage,
+    opts: &ExportOptions,
+    tuning: &EncoderTuning,
+) -> Result<Vec<u8>> {
     opts.validate()?;
+    tuning.validate()?;
     match opts.format {
         ExportFormat::Png => {
             let mut buf = Vec::new();
@@ -131,9 +183,31 @@ pub fn encode_image(img: &RgbaImage, opts: &ExportOptions) -> Result<Vec<u8>> {
             };
             Ok(mem.to_vec())
         }
-        ExportFormat::Avif => Err(HasamiError::not_implemented("export avif", "Phase 3")),
+        ExportFormat::Avif => encode_avif(img, opts.quality, tuning.avif_speed),
         ExportFormat::Svg => Err(HasamiError::not_implemented("export svg", "Phase 3")),
     }
+}
+
+/// AVIF through `ravif` (rav1e, pure Rust), straight alpha, full-resolution color (4:4:4).
+fn encode_avif(img: &RgbaImage, quality: u8, speed: u8) -> Result<Vec<u8>> {
+    let pixels: Vec<ravif::RGBA8> = img
+        .pixels()
+        .map(|p| ravif::RGBA8::new(p[0], p[1], p[2], p[3]))
+        .collect();
+    let frame = ravif::Img::new(
+        pixels.as_slice(),
+        img.width() as usize,
+        img.height() as usize,
+    );
+    // No `with_exif`: nothing from the original is carried over. The default alpha mode
+    // (`UnassociatedClean`) only rewrites the color of fully transparent pixels, which nobody sees.
+    let encoded = ravif::Encoder::new()
+        .with_quality(f32::from(quality))
+        .with_alpha_quality(f32::from(quality.max(AVIF_MIN_ALPHA_QUALITY)))
+        .with_speed(speed)
+        .encode_rgba(frame)
+        .map_err(|e| HasamiError::Encode(format!("AVIF: {e}")))?;
+    Ok(encoded.avif_file)
 }
 
 /// Creates `path` only if it does not exist (`create_new`, race-free) and writes `bytes`.
@@ -204,7 +278,17 @@ pub fn export_image_unique(
     opts: &ExportOptions,
     desired: &Path,
 ) -> Result<ExportReport> {
-    let bytes = encode_image(img, opts)?;
+    export_image_unique_tuned(img, opts, &EncoderTuning::default(), desired)
+}
+
+/// [`export_image_unique`] with explicit encoder settings.
+pub fn export_image_unique_tuned(
+    img: &RgbaImage,
+    opts: &ExportOptions,
+    tuning: &EncoderTuning,
+    desired: &Path,
+) -> Result<ExportReport> {
+    let bytes = encode_image_tuned(img, opts, tuning)?;
     ensure_parent_dir(desired)?;
     for n in 0..=MAX_UNIQUE_SUFFIX {
         let candidate = numbered_path(desired, n);
@@ -444,19 +528,174 @@ mod tests {
         assert_eq!(report.format, ExportFormat::Png);
     }
 
+    // --- AVIF --------------------------------------------------------------------------------
+
+    /// Smooth synthetic art: a diagonal color gradient inside a disc with a soft alpha edge.
+    /// Nothing here is noise, so a good lossy codec must beat PNG by a wide margin.
+    fn gradient_disc(side: u32) -> RgbaImage {
+        let c = f64::from(side) / 2.0;
+        RgbaImage::from_fn(side, side, |x, y| {
+            let d = (f64::from(x) - c).hypot(f64::from(y) - c);
+            let alpha = ((c - d) / 4.0).clamp(0.0, 1.0);
+            let t = f64::from(x + y) / f64::from(2 * side);
+            Rgba([
+                (255.0 * t) as u8,
+                (255.0 * (1.0 - t)) as u8,
+                (90.0 + 80.0 * t) as u8,
+                (255.0 * alpha) as u8,
+            ])
+        })
+    }
+
+    fn avif_options(quality: u8) -> ExportOptions {
+        ExportOptions {
+            format: ExportFormat::Avif,
+            quality,
+        }
+    }
+
+    fn fast() -> EncoderTuning {
+        EncoderTuning { avif_speed: 10 }
+    }
+
     #[test]
-    fn unsupported_formats_report_not_implemented() {
-        for format in [ExportFormat::Avif, ExportFormat::Svg] {
-            let err = encode_image(
+    fn avif_is_a_valid_container_with_the_right_size() {
+        let img = gradient_disc(64);
+        let bytes = encode_image_tuned(&img, &avif_options(80), &fast()).unwrap();
+
+        // ISO BMFF: `ftyp` box with the `avif` brand.
+        assert_eq!(&bytes[4..8], b"ftyp");
+        assert_eq!(&bytes[8..12], b"avif");
+
+        let data = avif_parse::read_avif(&mut bytes.as_slice()).unwrap();
+        let meta = data.primary_item_metadata().unwrap();
+        assert_eq!(
+            (meta.max_frame_width.get(), meta.max_frame_height.get()),
+            (64, 64)
+        );
+        assert_eq!(
+            meta.chroma_subsampling,
+            (false, false),
+            "full-resolution color"
+        );
+        assert!(!data.premultiplied_alpha, "straight alpha");
+    }
+
+    #[test]
+    fn avif_keeps_the_alpha_channel_and_drops_it_when_unused() {
+        let img = gradient_disc(64);
+        let bytes = encode_image_tuned(&img, &avif_options(80), &fast()).unwrap();
+        let data = avif_parse::read_avif(&mut bytes.as_slice()).unwrap();
+        let alpha = data
+            .alpha_item_metadata()
+            .unwrap()
+            .expect("an image with transparency has an alpha plane");
+        assert_eq!(
+            (alpha.max_frame_width.get(), alpha.max_frame_height.get()),
+            (64, 64)
+        );
+        assert!(alpha.monochrome);
+
+        // A fully opaque image gets no alpha plane (it would only cost bytes).
+        let opaque = RgbaImage::from_fn(64, 64, |x, y| Rgba([x as u8 * 4, y as u8 * 4, 9, 255]));
+        let bytes = encode_image_tuned(&opaque, &avif_options(80), &fast()).unwrap();
+        let data = avif_parse::read_avif(&mut bytes.as_slice()).unwrap();
+        assert!(data.alpha_item.is_none());
+    }
+
+    #[test]
+    fn avif_is_smaller_than_png_on_a_synthetic_gradient() {
+        let img = gradient_disc(256);
+        let png = encode_image(&img, &ExportOptions::default()).unwrap();
+        let avif = encode_image_tuned(&img, &avif_options(AVIF_DEFAULT_QUALITY), &fast()).unwrap();
+        // PNG already does well on a clean gradient, so only "smaller" is asserted here; on
+        // photographic content the gap is far larger.
+        assert!(
+            avif.len() < png.len(),
+            "AVIF {} bytes vs PNG {} bytes",
+            avif.len(),
+            png.len()
+        );
+    }
+
+    #[test]
+    fn avif_quality_trades_size_and_speed_only_changes_effort() {
+        let img = gradient_disc(128);
+        let low = encode_image_tuned(&img, &avif_options(20), &fast()).unwrap();
+        let high = encode_image_tuned(&img, &avif_options(95), &fast()).unwrap();
+        assert!(low.len() < high.len(), "{} vs {}", low.len(), high.len());
+
+        // Every speed is valid and produces a readable file of the same dimensions.
+        for speed in [1, 6, 10] {
+            let tuning = EncoderTuning { avif_speed: speed };
+            let bytes = encode_image_tuned(&gradient_disc(32), &avif_options(80), &tuning).unwrap();
+            let data = avif_parse::read_avif(&mut bytes.as_slice()).unwrap();
+            assert_eq!(
+                data.primary_item_metadata().unwrap().max_frame_width.get(),
+                32
+            );
+        }
+    }
+
+    #[test]
+    fn avif_speed_out_of_range_is_rejected() {
+        for speed in [0, 11] {
+            let err = encode_image_tuned(
                 &sample(),
-                &ExportOptions {
-                    format,
-                    quality: 90,
-                },
+                &avif_options(80),
+                &EncoderTuning { avif_speed: speed },
             )
             .unwrap_err();
-            assert!(matches!(err, HasamiError::NotImplemented { .. }));
+            assert!(matches!(err, HasamiError::InvalidOptions(_)), "{err:?}");
         }
+    }
+
+    #[test]
+    fn avif_carries_no_metadata_and_no_color_profile() {
+        use crate::imageio::{load_from_memory, testing::*};
+
+        let input = jpeg_with_exif(&quadrants(), Some(6), true);
+        assert!(contains(&input, SECRET.as_bytes()));
+        let img = load_from_memory(&input).unwrap().to_rgba8();
+        let out = encode_image_tuned(&img, &avif_options(80), &fast()).unwrap();
+
+        assert!(!contains(&out, SECRET.as_bytes()), "EXIF text");
+        assert!(!contains(&out, b"Exif"), "Exif item");
+        assert!(!contains(&out, b"mime"), "XMP item");
+        assert!(
+            !contains(&out, b"rICC") && !contains(&out, b"prof"),
+            "ICC profile"
+        );
+        // No `colr` box at all: the AVIF default is sRGB (BT.709 primaries, sRGB transfer, full
+        // range), which is also what the AV1 stream itself declares. A profile would need a box.
+        assert!(!contains(&out, b"colr"));
+    }
+
+    #[test]
+    fn avif_roundtrips_through_the_unique_exporter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let desired = tmp.path().join("a.avif");
+        let img = gradient_disc(32);
+        let opts = avif_options(80);
+        let first = export_image_unique_tuned(&img, &opts, &fast(), &desired).unwrap();
+        let second = export_image_unique_tuned(&img, &opts, &fast(), &desired).unwrap();
+        assert_eq!(first.path, desired);
+        assert_eq!(second.path, tmp.path().join("a_1.avif"));
+        assert_eq!(first.format, ExportFormat::Avif);
+        assert_eq!(first.bytes, std::fs::metadata(&desired).unwrap().len());
+    }
+
+    #[test]
+    fn svg_reports_not_implemented() {
+        let err = encode_image(
+            &sample(),
+            &ExportOptions {
+                format: ExportFormat::Svg,
+                quality: 90,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, HasamiError::NotImplemented { .. }));
     }
 
     #[test]

@@ -7,10 +7,7 @@ use anyhow::{Result, bail};
 use clap::Args;
 use hasami_core::{
     Config, FsModelManager,
-    pipeline::{
-        cut::{Background, CutOptions, auto_trim, composite_over},
-        export::{ExportOptions, export_image_unique},
-    },
+    pipeline::cut::{Background, CutOptions, auto_trim, composite_over},
 };
 
 use crate::{
@@ -117,10 +114,7 @@ pub async fn run(config: Config, args: ProcessArgs) -> Result<()> {
         background: Background::Transparent,
         ..cut_options(&args.flags, false)
     };
-    let export_opts = ExportOptions {
-        format,
-        quality: args.io.quality,
-    };
+    let exporter = args.io.exporter(format);
 
     let mut printer = EventPrinter::new();
     let announce = jobs.len() > 1;
@@ -147,7 +141,7 @@ pub async fn run(config: Config, args: ProcessArgs) -> Result<()> {
                 if let Background::Solid(color) = args.flags.bg {
                     rgba = composite_over(&rgba, color);
                 }
-                Ok(export_image_unique(&rgba, &export_opts, &job.output)?.into())
+                Ok(exporter.write(&rgba, &job.output)?.into())
             })();
             printer.finish();
             result

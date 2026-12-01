@@ -23,7 +23,10 @@ use hasami_core::{
     models::{DownloadProgress, ModelStatus},
     pipeline::{
         cut::{Background, CutOptions, CutSession, composite_over},
-        export::{ExportFormat, ExportOptions, export_image_unique, resolve_output_path},
+        export::{
+            AVIF_DEFAULT_QUALITY, EncoderTuning, ExportFormat, ExportOptions, ExportReport,
+            export_image_unique_tuned, resolve_output_path,
+        },
         preview::render_preview,
         vectorize::{VectorizeOptions, VectorizePreset, Vectorizer, VtracerVectorizer},
     },
@@ -122,6 +125,7 @@ struct DoctorArgs {
 enum FormatArg {
     Png,
     Webp,
+    Avif,
 }
 
 impl From<FormatArg> for ExportFormat {
@@ -129,6 +133,7 @@ impl From<FormatArg> for ExportFormat {
         match value {
             FormatArg::Png => ExportFormat::Png,
             FormatArg::Webp => ExportFormat::Webp,
+            FormatArg::Avif => ExportFormat::Avif,
         }
     }
 }
@@ -161,9 +166,53 @@ struct IoArgs {
     #[arg(short, long, value_enum)]
     format: Option<FormatArg>,
 
-    /// Quality 1-100 (WebP only; 100 = lossless).
-    #[arg(short, long, default_value_t = 90, value_parser = clap::value_parser!(u8).range(1..=100))]
-    quality: u8,
+    /// Quality 1-100 for WebP (default 90; 100 = lossless) and AVIF (default 80; always lossy).
+    /// PNG is always lossless and ignores it.
+    #[arg(short, long, value_parser = clap::value_parser!(u8).range(1..=100))]
+    quality: Option<u8>,
+
+    /// AVIF effort 1-10: 1 is slowest and smallest, 10 is fastest and largest. Ignored by PNG and
+    /// WebP.
+    #[arg(long, default_value_t = hasami_core::pipeline::export::AVIF_DEFAULT_SPEED, value_parser = clap::value_parser!(u8).range(1..=10))]
+    speed: u8,
+}
+
+/// Encoding settings for one run, built from the output flags.
+#[derive(Debug, Clone)]
+struct Exporter {
+    opts: ExportOptions,
+    tuning: EncoderTuning,
+}
+
+impl Exporter {
+    /// Encodes and writes `img` to `desired`, never overwriting (see `export_image_unique`).
+    fn write(&self, img: &image::RgbaImage, desired: &Path) -> Result<ExportReport> {
+        Ok(export_image_unique_tuned(
+            img,
+            &self.opts,
+            &self.tuning,
+            desired,
+        )?)
+    }
+}
+
+impl IoArgs {
+    /// The `--quality` default depends on the format: 90, or 80 for AVIF.
+    fn exporter(&self, format: ExportFormat) -> Exporter {
+        let default_quality = match format {
+            ExportFormat::Avif => AVIF_DEFAULT_QUALITY,
+            _ => ExportOptions::default().quality,
+        };
+        Exporter {
+            opts: ExportOptions {
+                format,
+                quality: self.quality.unwrap_or(default_quality),
+            },
+            tuning: EncoderTuning {
+                avif_speed: self.speed,
+            },
+        }
+    }
 }
 
 /// Background-removal flags shared by `cut` and `process`.
@@ -448,7 +497,12 @@ fn determine_format(
             match path.extension().and_then(|e| e.to_str()) {
                 Some(ext) if !ends_with_sep => Some(
                     ExportFormat::from_extension(ext)
-                        .filter(|f| matches!(f, ExportFormat::Png | ExportFormat::Webp))
+                        .filter(|f| {
+                            matches!(
+                                f,
+                                ExportFormat::Png | ExportFormat::Webp | ExportFormat::Avif
+                            )
+                        })
                         .with_context(|| t!("cut.err_bad_out_ext", ext = ext))?,
                 ),
                 _ => None,
@@ -813,10 +867,7 @@ async fn cmd_cut(config: Config, args: CutArgs) -> Result<()> {
 
     let mut session = open_cut_session(&manager, device, args.flags.model.as_deref()).await?;
     let cut_opts = cut_options(&args.flags, args.flags.trim);
-    let export_opts = ExportOptions {
-        format,
-        quality: args.io.quality,
-    };
+    let exporter = args.io.exporter(format);
 
     let mut backend_in_use = session.backend();
     let announce = jobs.len() > 1;
@@ -830,7 +881,7 @@ async fn cmd_cut(config: Config, args: CutArgs) -> Result<()> {
                 let img = load_image(&job.input)?;
                 if !args.preview {
                     let cut = session.cut(&img, &cut_opts)?;
-                    return Ok(export_image_unique(&cut, &export_opts, &job.output)?.into());
+                    return Ok(exporter.write(&cut, &job.output)?.into());
                 }
                 // The preview needs the transparent cutout even when --bg paints a color.
                 let transparent = CutOptions {
@@ -842,7 +893,7 @@ async fn cmd_cut(config: Config, args: CutArgs) -> Result<()> {
                     Background::Solid(color) => composite_over(&cutout, color),
                     Background::Transparent => cutout.clone(),
                 };
-                let report = export_image_unique(&main, &export_opts, &job.output)?;
+                let report = exporter.write(&main, &job.output)?;
                 let preview = write_preview(&cutout, job)?;
                 Ok(Done {
                     report,
@@ -880,7 +931,7 @@ fn write_preview(cutout: &image::RgbaImage, job: &Job) -> Result<PathBuf> {
         format: ExportFormat::Png,
         quality: 90,
     };
-    Ok(export_image_unique(&sheet, &options, &desired)?.path)
+    Ok(export_image_unique_tuned(&sheet, &options, &EncoderTuning::default(), &desired)?.path)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1254,7 +1305,7 @@ mod tests {
         let Command::Cut(a) = cli.command else {
             panic!("se esperaba `cut`")
         };
-        assert_eq!(a.io.quality, 75);
+        assert_eq!(a.io.quality, Some(75));
         assert!(a.flags.trim);
         assert_eq!(a.flags.padding, 8);
         assert_eq!(a.flags.bg, Background::Solid([255, 255, 255]));
@@ -1265,7 +1316,7 @@ mod tests {
     #[test]
     fn cut_defaults_and_validation() {
         let a = cut_args(Path::new("x.png"));
-        assert_eq!(a.io.quality, 90);
+        assert_eq!(a.io.quality, None);
         assert!(!a.flags.trim);
         assert_eq!(a.flags.bg, Background::Transparent);
         assert!(Cli::try_parse_from(["hasami", "cut", "x.png", "--quality", "0"]).is_err());
@@ -1381,6 +1432,52 @@ mod tests {
         assert_eq!(
             f(Some(FormatArg::Webp), Some("salida"), true).unwrap(),
             ExportFormat::Webp
+        );
+    }
+
+    #[test]
+    fn avif_format_quality_and_speed_flags() {
+        let f = |explicit, out: Option<&str>| determine_format(explicit, out.map(Path::new), false);
+        assert_eq!(f(None, Some("o.avif")).unwrap(), ExportFormat::Avif);
+        assert_eq!(f(None, Some("o.AVIF")).unwrap(), ExportFormat::Avif);
+        assert_eq!(
+            f(Some(FormatArg::Avif), Some("o.avif")).unwrap(),
+            ExportFormat::Avif
+        );
+        assert!(f(Some(FormatArg::Webp), Some("o.avif")).is_err());
+
+        let io = |extra: &[&str]| {
+            let mut argv = vec!["hasami", "cut", "x.png"];
+            argv.extend_from_slice(extra);
+            let Command::Cut(a) = Cli::try_parse_from(argv).unwrap().command else {
+                panic!("expected `cut`")
+            };
+            a.io
+        };
+        // The quality default depends on the format; an explicit value always wins.
+        let quality = |extra: &[&str], format| io(extra).exporter(format).opts.quality;
+        assert_eq!(quality(&[], ExportFormat::Png), 90);
+        assert_eq!(quality(&[], ExportFormat::Webp), 90);
+        assert_eq!(quality(&[], ExportFormat::Avif), 80);
+        assert_eq!(quality(&["-q", "60"], ExportFormat::Avif), 60);
+        assert_eq!(quality(&["-q", "60"], ExportFormat::Webp), 60);
+
+        assert_eq!(io(&[]).exporter(ExportFormat::Avif).tuning.avif_speed, 6);
+        assert_eq!(
+            io(&["--speed", "1"])
+                .exporter(ExportFormat::Avif)
+                .tuning
+                .avif_speed,
+            1
+        );
+        for bad in ["0", "11"] {
+            assert!(Cli::try_parse_from(["hasami", "cut", "x.png", "--speed", bad]).is_err());
+        }
+        // `upscale` and `process` share the same flags.
+        assert!(Cli::try_parse_from(["hasami", "upscale", "x.png", "--format", "avif"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["hasami", "process", "x.png", "--upscale", "2", "-f", "avif"])
+                .is_ok()
         );
     }
 
@@ -1932,6 +2029,47 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("/nonexistent/m.onnx"), "{err}");
+    }
+
+    #[test]
+    fn upscale_and_process_write_avif_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = probe_config(tmp.path());
+        install_upscale_model(&config);
+        let input = tmp.path().join("s.png");
+        write_subject(&input);
+
+        run_command(
+            &config,
+            &[
+                "upscale",
+                input.to_str().unwrap(),
+                "-f",
+                "avif",
+                "--speed",
+                "10",
+            ],
+        )
+        .unwrap();
+        run_command(
+            &config,
+            &[
+                "process",
+                input.to_str().unwrap(),
+                "--upscale",
+                "2",
+                "--out",
+                tmp.path().join("p.avif").to_str().unwrap(),
+                "--speed",
+                "10",
+            ],
+        )
+        .unwrap();
+        assert_eq!(file_names(tmp.path()), ["p.avif", "s.png", "s_x4.avif"]);
+        for name in ["p.avif", "s_x4.avif"] {
+            let bytes = std::fs::read(tmp.path().join(name)).unwrap();
+            assert_eq!(&bytes[4..12], b"ftypavif", "{name}");
+        }
     }
 
     #[test]

@@ -10,10 +10,7 @@ use clap::{Args, ValueEnum};
 use hasami_core::{
     Backend, Config, Device, FsModelManager, ModelEntry, ModelManager, ModelTask,
     models::ModelStatus,
-    pipeline::{
-        export::{ExportOptions, export_image_unique},
-        upscale::{AlphaMode, UpscaleEvent, UpscaleOptions, UpscaleSession},
-    },
+    pipeline::upscale::{AlphaMode, UpscaleEvent, UpscaleOptions, UpscaleSession},
 };
 
 use crate::{
@@ -298,10 +295,7 @@ pub async fn run(config: Config, args: UpscaleArgs) -> Result<()> {
         args.tuning.model_path.as_deref(),
     )
     .await?;
-    let export_opts = ExportOptions {
-        format,
-        quality: args.io.quality,
-    };
+    let exporter = args.io.exporter(format);
 
     let mut printer = EventPrinter::new();
     let announce = jobs.len() > 1;
@@ -315,7 +309,7 @@ pub async fn run(config: Config, args: UpscaleArgs) -> Result<()> {
                 let img = load_image(&job.input)?.to_rgba8();
                 let up = session.upscale(&img, &opts, &mut |e| printer.handle(e))?;
                 printer.finish();
-                Ok(export_image_unique(&up, &export_opts, &job.output)?.into())
+                Ok(exporter.write(&up, &job.output)?.into())
             })();
             printer.finish();
             result

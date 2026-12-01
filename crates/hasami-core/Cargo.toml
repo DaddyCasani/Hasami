@@ -17,6 +17,7 @@ half = { workspace = true }
 image = { workspace = true }
 moxcms = { workspace = true }
 ort = { workspace = true }
+ravif = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -27,4 +28,5 @@ tracing = { workspace = true }
 webp = { workspace = true }
 
 [dev-dependencies]
+avif-parse = { workspace = true }
 tempfile = { workspace = true }

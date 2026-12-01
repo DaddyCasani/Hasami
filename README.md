@@ -40,6 +40,7 @@ cargo build --release -p hasami-cli
 - A **C compiler** (`gcc`/`clang`, or MSVC on Windows). WebP export uses [libwebp](https://developers.google.com/speed/webp) through the `webp` crate, which compiles the bundled C sources at build time; no system `libwebp` is needed. The pure-Rust WebP encoder in the `image` crate only supports lossless output, so it cannot honor `--quality`.
   - Ubuntu/Debian: `sudo apt install build-essential` (already present on GitHub's `ubuntu-latest` runners, which is what CI uses).
   - Fedora: `sudo dnf install gcc`.
+- No `nasm` or other assembler is needed: AVIF (`ravif`) is built without its optional assembly.
 - Network access at build time: `ort` downloads the ONNX Runtime and Dawn (WebGPU) binaries once and caches them.
 
 ## Usage
@@ -60,7 +61,7 @@ The first `cut` downloads the default model automatically if it is missing.
 ### `hasami cut`
 
 ```text
-hasami cut <INPUT> [--out <FILE> | --out-dir <DIR>] [--format png|webp] [--quality 90]
+hasami cut <INPUT> [--out <FILE> | --out-dir <DIR>] [--format png|webp|avif] [--quality 90] [--speed 6]
                    [--trim] [--padding 0] [--bg transparent|#ffffff]
                    [--model ben2-base] [--device auto|gpu|cpu] [--lang en|es]
 ```
@@ -70,8 +71,9 @@ hasami cut <INPUT> [--out <FILE> | --out-dir <DIR>] [--format png|webp] [--quali
 | `INPUT`       | A single image, or a folder (every `jpg`, `jpeg`, `png`, `webp` inside; not recursive)   |
 | `--out`       | Output **file** (single image only). Cannot be combined with `--out-dir`                 |
 | `--out-dir`   | Output **folder**, created if needed. Works for one image or a whole folder              |
-| `--format`    | `png` (default) or `webp`. If omitted it is deduced from the extension of `--out`        |
-| `--quality`   | 1-100, WebP only, default 90. `100` switches to lossless WebP. PNG is always lossless    |
+| `--format`    | `png` (default), `webp` or `avif`. If omitted it is deduced from the extension of `--out`|
+| `--quality`   | 1-100. WebP: default 90, `100` is lossless. AVIF: default 80, always lossy. PNG ignores it |
+| `--speed`     | 1-10, AVIF only, default 6: 1 is slowest and smallest, 10 fastest and largest            |
 | `--trim`      | Crop the canvas to the bounding box of the non-transparent pixels                        |
 | `--padding`   | Extra margin in pixels around the subject (requires `--trim`)                            |
 | `--bg`        | `transparent` (default) or a hex color (`#ffffff`, `fff`) to composite onto              |
@@ -86,9 +88,21 @@ Output rules:
 - Folder mode shows progress as `[n/total]`. A failing image does not stop the batch: errors are listed in a summary at the end and the exit code is non-zero.
 - Formats are detected from file contents, so a `.jpg` that is really a PNG still loads.
 - **EXIF orientation is applied on load**, before any processing, so photos stored sideways by phones and cameras are segmented (and exported) the way you see them. Supported for JPEG, PNG (`eXIf`) and WebP.
-- WebP keeps the alpha channel (compressed losslessly) at any `--quality`.
+- WebP keeps the alpha channel (compressed losslessly) at any `--quality`. AVIF keeps it too (see [AVIF export](#avif-export)).
 - **Colors are converted to sRGB on load.** If the input carries an ICC profile that is not sRGB (Display P3, Adobe RGB, a gray profile...), its pixels are converted to sRGB with [moxcms](https://crates.io/crates/moxcms) (pure Rust) before processing. A profile that is equivalent to sRGB leaves the pixels untouched, and an image without a profile is assumed to be sRGB. RGB and gray profiles are supported. If the profile cannot be read or is of an unsupported kind (CMYK, Lab, corrupt data), Hasami prints a warning and continues assuming sRGB. Converted images are processed at 8 bits per channel.
 - **No metadata is written to the output.** Files are encoded from raw pixels, so EXIF, GPS location, XMP and ICC profiles from the original are never copied. Together with the previous point, the result is always plain sRGB with no embedded profile.
+
+### AVIF export
+
+`--format avif` (or an `.avif` extension in `--out`) works in `cut`, `upscale` and `process`. It is encoded in pure Rust with [ravif](https://crates.io/crates/ravif) (rav1e), with straight alpha, full-resolution color (4:4:4) and no metadata. A fully opaque image is written without an alpha plane. The file declares sRGB and carries no ICC profile.
+
+How it differs from WebP:
+
+- **It is slow.** The encoder is built without hand-written assembly (that would require `nasm` at build time), and AV1 is a heavy codec. On a 16-megapixel image (4000x4000, 16 threads) the default `--speed 6` took about 8 s, `--speed 3` about 42 s and `--speed 10` about 2.4 s, against 2.8 s for WebP and 5.9 s for PNG. Time grows with the pixel count: for upscaled output prefer `--speed 8` to `10` while iterating, and a lower speed for the final file.
+- **It is smaller at the same look.** The same 1024x1024 cutout came out at 720 KiB as PNG, 112 KiB as WebP (`--quality 90`) and 49 KiB as AVIF (`--quality 80`). On clean synthetic gradients PNG is already good, so the gain there is small.
+- **It is always lossy.** There is no lossless AVIF mode here, and `--quality 100` is near-lossless, not exact. Use PNG or `--format webp --quality 100` when you need exact pixels. The alpha plane is encoded at `max(--quality, 90)`, because a coarse matte edge is very visible and alpha costs few bytes.
+- **Support is newer.** Current browsers and most image tools open AVIF, but some design tools and older software do not; WebP and PNG remain the safe choices for exchange.
+- AVIF files are not accepted as input.
 
 ### `hasami process`
 
@@ -317,4 +331,4 @@ Models keep their original licenses and are credited in [NOTICE](NOTICE):
 - BiRefNet Lite by ZhengPeng7 (MIT), ONNX export by onnx-community.
 - 4xNomosUni_span_multijpg by Philip Hofmann (CC-BY-4.0), planned for Phase 2 and not in use yet.
 
-Hasami is built on open source libraries such as ONNX Runtime and Dawn, libwebp, the Rust `image` crate and `moxcms`; see `Cargo.lock` for the full list.
+Hasami is built on open source libraries such as ONNX Runtime and Dawn, libwebp, the Rust `image` crate, `rav1e` and `ravif` (AVIF) and `moxcms`; see `Cargo.lock` for the full list.

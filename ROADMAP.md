@@ -27,7 +27,7 @@ What is done, what is planned, and what is deliberately not in the catalog yet. 
 ### Phase 3: vectorization and more formats
 
 - SVG vectorization with VTracer, cleaned up with oxvg, tuned for Figma.
-- AVIF and SVG export.
+- SVG export.
 
 ### Phase 4: desktop app
 
