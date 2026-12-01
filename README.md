@@ -43,7 +43,9 @@ cargo build --release -p hasami-cli
 - A **C compiler** (`gcc`/`clang`, or MSVC on Windows). WebP export uses [libwebp](https://developers.google.com/speed/webp) through the `webp` crate, which compiles the bundled C sources at build time; no system `libwebp` is needed. The pure-Rust WebP encoder in the `image` crate only supports lossless output, so it cannot honor `--quality`.
   - Ubuntu/Debian: `sudo apt install build-essential` (already present on GitHub's `ubuntu-latest` runners, which is what CI uses).
   - Fedora: `sudo dnf install gcc`.
-- No `nasm` or other assembler is needed: AVIF (`ravif`) is built without its optional assembly.
+- `nasm` is **optional**. By default AVIF is built without the encoder's assembly kernels, so only a Rust toolchain is needed. Installing [nasm](https://www.nasm.us/) and building with `--features avif-asm` makes AVIF encoding faster (measured here: about 2x at `--speed 10` and 1.4x at `--speed 6` on a 9-megapixel image, with byte-identical output).
+  - Fedora: `sudo dnf install nasm`; Ubuntu/Debian: `sudo apt install nasm`; macOS: `brew install nasm`; Windows: `winget install nasm` (or the installer from nasm.us), then make sure `nasm` is on your `PATH`.
+  - Build: `cargo build --release -p hasami-cli --features avif-asm`.
 - Network access at build time: `ort` downloads the ONNX Runtime and Dawn (WebGPU) binaries once and caches them.
 
 ## Usage
@@ -86,7 +88,7 @@ hasami cut <INPUT> [--out <FILE> | --out-dir <DIR>] [--format png|webp|avif] [--
 | `--out-dir`   | Output **folder**, created if needed. Works for one image or a whole folder              |
 | `--format`    | `png` (default), `webp` or `avif`. If omitted it is deduced from the extension of `--out`|
 | `--quality`   | 1-100. WebP: default 90, `100` is lossless. AVIF: default 80, always lossy. PNG ignores it |
-| `--speed`     | 1-10, AVIF only, default 6: 1 is slowest and smallest, 10 fastest and largest            |
+| `--speed`     | 1-10, AVIF only, default 6: 1 is slowest and smallest, 10 fastest and largest. Other formats warn that it is ignored (`--quality` with PNG too) |
 | `--decontaminate` | `on` (default) or `off`: repair the colors of the semi-transparent edge ([details](#edge-quality)) |
 | `--max-memory`| Memory budget of the edge repair (default `1.5GiB`); larger images are processed in bands |
 | `--shrink`    | Erode the mask by this many pixels (default 0), before `--feather`                       |
@@ -163,7 +165,7 @@ How it works:
 
 How it differs from WebP:
 
-- **It is slow.** The encoder is built without hand-written assembly (that would require `nasm` at build time), and AV1 is a heavy codec. On a 16-megapixel image (4000x4000, 16 threads) the default `--speed 6` took about 8 s, `--speed 3` about 42 s and `--speed 10` about 2.4 s, against 2.8 s for WebP and 5.9 s for PNG. Time grows with the pixel count: for upscaled output prefer `--speed 8` to `10` while iterating, and a lower speed for the final file.
+- **It is slow.** By default the encoder is built without hand-written assembly (that requires `nasm` at build time, see [Build requirements](#build-requirements); with `--features avif-asm` it is roughly 1.4x to 2x faster), and AV1 is a heavy codec. The timings below are for the default build. On a 16-megapixel image (4000x4000, 16 threads) the default `--speed 6` took about 8 s, `--speed 3` about 42 s and `--speed 10` about 2.4 s, against 2.8 s for WebP and 5.9 s for PNG. Time grows with the pixel count: for upscaled output prefer `--speed 8` to `10` while iterating, and a lower speed for the final file.
 - **It is smaller at the same look.** The same 1024x1024 cutout came out at 720 KiB as PNG, 112 KiB as WebP (`--quality 90`) and 49 KiB as AVIF (`--quality 80`). On clean synthetic gradients PNG is already good, so the gain there is small.
 - **It is always lossy.** There is no lossless AVIF mode here, and `--quality 100` is near-lossless, not exact. Use PNG or `--format webp --quality 100` when you need exact pixels. The alpha plane is encoded at `max(--quality, 90)`, because a coarse matte edge is very visible and alpha costs few bytes.
 - **Support is newer.** Current browsers and most image tools open AVIF, but some design tools and older software do not; WebP and PNG remain the safe choices for exchange.

@@ -43,7 +43,9 @@ cargo build --release -p hasami-cli
 - Un **compilador de C** (`gcc`/`clang`, o MSVC en Windows). La exportación WebP usa [libwebp](https://developers.google.com/speed/webp) a través del crate `webp`, que compila en el build las fuentes C incluidas; no hace falta `libwebp` del sistema. El codificador WebP en Rust puro del crate `image` solo admite compresión sin pérdida, así que no podría respetar `--quality`.
   - Ubuntu/Debian: `sudo apt install build-essential` (ya viene en los runners `ubuntu-latest` de GitHub, que es lo que usa la CI).
   - Fedora: `sudo dnf install gcc`.
-- No hace falta `nasm` ni otro ensamblador: AVIF (`ravif`) se compila sin su ensamblador opcional.
+- `nasm` es **opcional**. Por defecto AVIF se compila sin los kernels en ensamblador del codificador, así que solo hace falta un toolchain de Rust. Instalar [nasm](https://www.nasm.us/) y compilar con `--features avif-asm` hace más rápida la codificación AVIF (medido aquí: unas 2x con `--speed 10` y 1,4x con `--speed 6` en una imagen de 9 megapíxeles, con salida idéntica byte a byte).
+  - Fedora: `sudo dnf install nasm`; Ubuntu/Debian: `sudo apt install nasm`; macOS: `brew install nasm`; Windows: `winget install nasm` (o el instalador de nasm.us), y comprueba que `nasm` esté en el `PATH`.
+  - Compilación: `cargo build --release -p hasami-cli --features avif-asm`.
 - Acceso a red durante la compilación: `ort` descarga una vez los binarios de ONNX Runtime y Dawn (WebGPU) y los cachea.
 
 ## Uso
@@ -86,7 +88,7 @@ hasami cut <INPUT> [--out <ARCHIVO> | --out-dir <CARPETA>] [--format png|webp|av
 | `--out-dir`   | **Carpeta** de salida, se crea si hace falta. Sirve para una imagen o para una carpeta entera |
 | `--format`    | `png` (por defecto), `webp` o `avif`. Si se omite, se deduce de la extensión de `--out`      |
 | `--quality`   | 1-100. WebP: 90 por defecto, `100` es sin pérdida. AVIF: 80 por defecto, siempre con pérdida. PNG la ignora |
-| `--speed`     | 1-10, solo AVIF, 6 por defecto: 1 es lo más lento y pequeño, 10 lo más rápido y grande       |
+| `--speed`     | 1-10, solo AVIF, 6 por defecto: 1 es lo más lento y pequeño, 10 lo más rápido y grande. Con otros formatos avisa de que se ignora (`--quality` con PNG también) |
 | `--decontaminate` | `on` (por defecto) u `off`: repara los colores del borde semitransparente ([detalles](#calidad-de-borde)) |
 | `--max-memory`| Presupuesto de memoria de la reparación del borde (`1.5GiB` por defecto); las imágenes mayores se procesan por bandas |
 | `--shrink`    | Erosiona la máscara este número de píxeles (0 por defecto), antes de `--feather`             |
@@ -163,7 +165,7 @@ Cómo funciona:
 
 En qué se diferencia de WebP:
 
-- **Es lento.** El codificador se compila sin ensamblador escrito a mano (haría falta `nasm` al compilar) y AV1 es un códec pesado. En una imagen de 16 megapíxeles (4000x4000, 16 hilos) el `--speed 6` por defecto tardó unos 8 s, `--speed 3` unos 42 s y `--speed 10` unos 2,4 s, frente a 2,8 s de WebP y 5,9 s de PNG. El tiempo crece con los píxeles: para la salida de un escalado usa `--speed 8` a `10` mientras pruebas y una velocidad menor para el archivo final.
+- **Es lento.** Por defecto el codificador se compila sin ensamblador escrito a mano (eso exige `nasm` al compilar, ver [Requisitos de compilación](#requisitos-de-compilación); con `--features avif-asm` es entre 1,4x y 2x más rápido) y AV1 es un códec pesado. Los tiempos de abajo son del build por defecto. En una imagen de 16 megapíxeles (4000x4000, 16 hilos) el `--speed 6` por defecto tardó unos 8 s, `--speed 3` unos 42 s y `--speed 10` unos 2,4 s, frente a 2,8 s de WebP y 5,9 s de PNG. El tiempo crece con los píxeles: para la salida de un escalado usa `--speed 8` a `10` mientras pruebas y una velocidad menor para el archivo final.
 - **Es más pequeño con el mismo aspecto.** El mismo recorte de 1024x1024 salió en 720 KiB como PNG, 112 KiB como WebP (`--quality 90`) y 49 KiB como AVIF (`--quality 80`). En degradados sintéticos limpios PNG ya funciona bien, así que la ganancia allí es pequeña.
 - **Siempre es con pérdida.** Aquí no hay modo AVIF sin pérdida, y `--quality 100` es casi sin pérdida, no exacto. Usa PNG o `--format webp --quality 100` si necesitas píxeles exactos. El plano alfa se codifica con `max(--quality, 90)`, porque un borde de máscara tosco se nota mucho y el alfa cuesta pocos bytes.
 - **El soporte es más reciente.** Los navegadores actuales y la mayoría de herramientas de imagen abren AVIF, pero algunas herramientas de diseño y programas antiguos no; WebP y PNG siguen siendo la opción segura para intercambiar.

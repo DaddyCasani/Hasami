@@ -115,7 +115,7 @@ pub async fn run(config: Config, args: ProcessArgs) -> Result<()> {
         background: Background::Transparent,
         ..cut_options(&args.flags, false)
     };
-    let exporter = args.io.exporter(format);
+    let exporter = args.io.exporter_with_warnings(format);
 
     let mut printer = EventPrinter::new();
     let announce = jobs.len() > 1;

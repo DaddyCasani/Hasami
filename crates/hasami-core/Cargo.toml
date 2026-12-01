@@ -27,6 +27,10 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 webp = { workspace = true }
 
+[features]
+# Hand-written AV1 assembly for AVIF (needs `nasm` at build time). Off by default.
+avif-asm = ["ravif/asm"]
+
 [dev-dependencies]
 avif-parse = { workspace = true }
 tempfile = { workspace = true }

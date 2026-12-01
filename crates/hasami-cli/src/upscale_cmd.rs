@@ -295,7 +295,7 @@ pub async fn run(config: Config, args: UpscaleArgs) -> Result<()> {
         args.tuning.model_path.as_deref(),
     )
     .await?;
-    let exporter = args.io.exporter(format);
+    let exporter = args.io.exporter_with_warnings(format);
 
     let mut printer = EventPrinter::new();
     let announce = jobs.len() > 1;

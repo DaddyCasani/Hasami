@@ -26,6 +26,10 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
+[features]
+# AVIF encoder with its assembly kernels: faster, but the build needs `nasm`.
+avif-asm = ["hasami-core/avif-asm"]
+
 [dev-dependencies]
 moxcms = { workspace = true }
 tempfile = { workspace = true }

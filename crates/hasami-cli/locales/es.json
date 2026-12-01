@@ -28,6 +28,8 @@
   "err.invalid_color": "Color inválido `{value}`. Usa `transparent` o un hexadecimal como `#ffffff`.",
   "err.model_not_installed": "El archivo del modelo no existe: `{path}`. Descárgalo con `hasami models download <id>`.",
   "err.image": "No se pudo decodificar o codificar la imagen.",
+  "export.warn_quality_ignored": "Aviso: --quality no tiene efecto en PNG (siempre sin pérdida); se ignora.",
+  "export.warn_speed_ignored": "Aviso: --speed solo afecta a AVIF; se ignora para {format}.",
   "err.encode": "No se pudo codificar la imagen en el formato pedido.",
   "err.invalid_options": "Opciones inválidas.",
   "err.json": "Error de JSON.",

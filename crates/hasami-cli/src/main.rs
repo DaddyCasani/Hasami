@@ -25,8 +25,8 @@ use hasami_core::{
     pipeline::{
         cut::{Background, CutOptions, CutSession, composite_over},
         export::{
-            AVIF_DEFAULT_QUALITY, EncoderTuning, ExportFormat, ExportOptions, ExportReport,
-            export_image_unique_tuned, resolve_output_path,
+            AVIF_DEFAULT_QUALITY, AVIF_DEFAULT_SPEED, EncoderTuning, ExportFormat, ExportOptions,
+            ExportReport, export_image_unique_tuned, resolve_output_path,
         },
         preview::render_preview,
         vectorize::{VectorizeOptions, VectorizePreset, Vectorizer, VtracerVectorizer},
@@ -182,10 +182,10 @@ struct IoArgs {
     #[arg(short, long, value_parser = clap::value_parser!(u8).range(1..=100))]
     quality: Option<u8>,
 
-    /// AVIF effort 1-10: 1 is slowest and smallest, 10 is fastest and largest. Ignored by PNG and
-    /// WebP.
-    #[arg(long, default_value_t = hasami_core::pipeline::export::AVIF_DEFAULT_SPEED, value_parser = clap::value_parser!(u8).range(1..=10))]
-    speed: u8,
+    /// AVIF effort 1-10 (default 6): 1 is slowest and smallest, 10 is fastest and largest. Only
+    /// affects AVIF (a warning is shown for other formats).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=10))]
+    speed: Option<u8>,
 }
 
 /// Encoding settings for one run, built from the output flags.
@@ -220,9 +220,30 @@ impl IoArgs {
                 quality: self.quality.unwrap_or(default_quality),
             },
             tuning: EncoderTuning {
-                avif_speed: self.speed,
+                avif_speed: self.speed.unwrap_or(AVIF_DEFAULT_SPEED),
             },
         }
+    }
+
+    /// Localized warnings for flags that the chosen format ignores: `--quality` with PNG (always
+    /// lossless) and `--speed` with anything but AVIF.
+    fn ignored_flag_warnings(&self, format: ExportFormat) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if self.quality.is_some() && format == ExportFormat::Png {
+            warnings.push(t!("export.warn_quality_ignored"));
+        }
+        if self.speed.is_some() && format != ExportFormat::Avif {
+            warnings.push(t!("export.warn_speed_ignored", format = format.extension()));
+        }
+        warnings
+    }
+
+    /// [`Self::exporter`], printing the warnings of [`Self::ignored_flag_warnings`] to stderr.
+    fn exporter_with_warnings(&self, format: ExportFormat) -> Exporter {
+        for warning in self.ignored_flag_warnings(format) {
+            eprintln!("{warning}");
+        }
+        self.exporter(format)
     }
 }
 
@@ -960,7 +981,7 @@ async fn cmd_cut(config: Config, args: CutArgs) -> Result<()> {
 
     let mut session = open_cut_session(&manager, device, args.flags.model.as_deref()).await?;
     let cut_opts = cut_options(&args.flags, args.flags.trim);
-    let exporter = args.io.exporter(format);
+    let exporter = args.io.exporter_with_warnings(format);
 
     let mut backend_in_use = session.backend();
     let announce = jobs.len() > 1;
@@ -1763,6 +1784,61 @@ mod tests {
             Cli::try_parse_from(["hasami", "process", "x.png", "--upscale", "2", "-f", "avif"])
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn ignored_flags_produce_localized_warnings() {
+        let io = |extra: &[&str]| {
+            let mut argv = vec!["hasami", "cut", "x.png"];
+            argv.extend_from_slice(extra);
+            let Command::Cut(a) = Cli::try_parse_from(argv).unwrap().command else {
+                panic!("expected `cut`")
+            };
+            a.io
+        };
+        // Nothing explicit: nothing to warn about, whatever the format.
+        for format in [ExportFormat::Png, ExportFormat::Webp, ExportFormat::Avif] {
+            assert!(io(&[]).ignored_flag_warnings(format).is_empty());
+        }
+        // --quality is meaningful for WebP and AVIF, and only ignored by PNG.
+        assert_eq!(
+            io(&["-q", "70"])
+                .ignored_flag_warnings(ExportFormat::Png)
+                .len(),
+            1
+        );
+        assert!(
+            io(&["-q", "70"])
+                .ignored_flag_warnings(ExportFormat::Webp)
+                .is_empty()
+        );
+        assert!(
+            io(&["-q", "70"])
+                .ignored_flag_warnings(ExportFormat::Avif)
+                .is_empty()
+        );
+        // --speed is only meaningful for AVIF.
+        let speed = io(&["--speed", "3"]);
+        assert!(speed.ignored_flag_warnings(ExportFormat::Avif).is_empty());
+        let png = speed.ignored_flag_warnings(ExportFormat::Png);
+        let webp = speed.ignored_flag_warnings(ExportFormat::Webp);
+        assert!(
+            png[0].contains("png") && webp[0].contains("webp"),
+            "{png:?} {webp:?}"
+        );
+        // Both at once on PNG: two warnings.
+        let both = io(&["-q", "70", "--speed", "3"]);
+        assert_eq!(both.ignored_flag_warnings(ExportFormat::Png).len(), 2);
+        // The warnings exist in both languages and mention the flag.
+        for key in ["export.warn_quality_ignored", "export.warn_speed_ignored"] {
+            for lang in [i18n::Lang::En, i18n::Lang::Es] {
+                let text = i18n::tr(lang, key, &[("format", "png".to_owned())]);
+                assert!(
+                    text.contains("--quality") || text.contains("--speed"),
+                    "{text}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -28,6 +28,8 @@
   "err.invalid_color": "Invalid color `{value}`. Use `transparent` or hex such as `#ffffff`.",
   "err.model_not_installed": "The model file does not exist: `{path}`. Download it with `hasami models download <id>`.",
   "err.image": "The image could not be decoded or encoded.",
+  "export.warn_quality_ignored": "Warning: --quality has no effect on PNG (always lossless); ignoring it.",
+  "export.warn_speed_ignored": "Warning: --speed only affects AVIF; ignoring it for {format}.",
   "err.encode": "The image could not be encoded in the requested format.",
   "err.invalid_options": "Invalid options.",
   "err.json": "JSON error.",
