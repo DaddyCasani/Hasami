@@ -133,6 +133,134 @@ pub fn mean_over_channels(height: i64, width: i64, input: Dtype, output: Dtype) 
     model
 }
 
+/// A tensor dimension: fixed, or dynamic with a symbolic name.
+#[derive(Debug, Clone, Copy)]
+enum Dim {
+    Fixed(i64),
+    Dynamic(&'static str),
+}
+
+fn value_info_dyn(name: &str, elem_type: i64, dims: &[Dim]) -> Vec<u8> {
+    let mut shape = Vec::new();
+    for d in dims {
+        let mut dim = Vec::new();
+        match d {
+            Dim::Fixed(v) => int(1, *v, &mut dim), // Dimension.dim_value
+            Dim::Dynamic(p) => string(2, p, &mut dim), // Dimension.dim_param
+        }
+        bytes(1, &dim, &mut shape);
+    }
+    let mut tensor = Vec::new();
+    int(1, elem_type, &mut tensor);
+    bytes(2, &shape, &mut tensor);
+    let mut ty = Vec::new();
+    bytes(1, &tensor, &mut ty);
+    let mut vi = Vec::new();
+    string(1, name, &mut vi);
+    bytes(2, &ty, &mut vi);
+    vi
+}
+
+fn string_attribute(name: &str, value: &str) -> Vec<u8> {
+    let mut attr = Vec::new();
+    string(1, name, &mut attr);
+    bytes(4, value.as_bytes(), &mut attr); // AttributeProto.s
+    int(20, 3, &mut attr); // type = STRING
+    attr
+}
+
+/// Interpolation used by [`upsample`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpsampleMode {
+    /// Every input pixel becomes a `scale x scale` block (position independent, so a tiled
+    /// run must match a whole-image run exactly).
+    Nearest,
+    /// Bilinear interpolation.
+    Linear,
+}
+
+/// Model standing in for an upscaling network: `[1,3,H,W] -> [1,3,scale*H,scale*W]` with
+/// **dynamic** `H` and `W` (like the converted SPAN model), built with an ONNX `Resize` node.
+pub fn upsample(scale: u32, mode: UpsampleMode, input: Dtype, output: Dtype) -> Vec<u8> {
+    let (mode_name, coordinates) = match mode {
+        UpsampleMode::Nearest => ("nearest", "asymmetric"),
+        UpsampleMode::Linear => ("linear", "half_pixel"),
+    };
+    let mut resize = Vec::new();
+    let resize_in = if input == Dtype::Fp16 { "xf" } else { "x" };
+    let resize_out = if output == Dtype::Fp16 { "m" } else { "y" };
+    string(1, resize_in, &mut resize);
+    string(1, "", &mut resize); // roi: not used
+    string(1, "scales", &mut resize);
+    string(2, resize_out, &mut resize);
+    string(3, "resize", &mut resize);
+    string(4, "Resize", &mut resize);
+    bytes(5, &string_attribute("mode", mode_name), &mut resize);
+    bytes(
+        5,
+        &string_attribute("coordinate_transformation_mode", coordinates),
+        &mut resize,
+    );
+    if mode == UpsampleMode::Nearest {
+        bytes(5, &string_attribute("nearest_mode", "floor"), &mut resize);
+    }
+
+    // `scales` = [1, 1, scale, scale] as an f32 initializer.
+    let mut scales = Vec::new();
+    int(1, 4, &mut scales); // dims = [4]
+    int(2, 1, &mut scales); // data_type = FLOAT
+    string(8, "scales", &mut scales);
+    let raw: Vec<u8> = [1.0f32, 1.0, scale as f32, scale as f32]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    bytes(9, &raw, &mut scales); // raw_data
+
+    let mut graph = Vec::new();
+    if input == Dtype::Fp16 {
+        bytes(1, &cast_node("x", "xf", "cast_in", 1), &mut graph);
+    }
+    bytes(1, &resize, &mut graph);
+    if output == Dtype::Fp16 {
+        bytes(1, &cast_node("m", "y", "cast_out", 10), &mut graph);
+    }
+    string(2, "g", &mut graph);
+    bytes(5, &scales, &mut graph); // initializer
+    let dims_in = [
+        Dim::Fixed(1),
+        Dim::Fixed(3),
+        Dim::Dynamic("h"),
+        Dim::Dynamic("w"),
+    ];
+    let dims_out = [
+        Dim::Fixed(1),
+        Dim::Fixed(3),
+        Dim::Dynamic("oh"),
+        Dim::Dynamic("ow"),
+    ];
+    bytes(
+        11,
+        &value_info_dyn("x", elem_type(input), &dims_in),
+        &mut graph,
+    );
+    bytes(
+        12,
+        &value_info_dyn("y", elem_type(output), &dims_out),
+        &mut graph,
+    );
+
+    let mut opset = Vec::new();
+    string(1, "", &mut opset);
+    int(2, 13, &mut opset);
+
+    let mut model = Vec::new();
+    int(1, 7, &mut model);
+    string(2, "hasami-probe-upsample", &mut model);
+    bytes(7, &graph, &mut model);
+    bytes(8, &opset, &mut model);
+    model
+}
+
 /// Utilities shared by the crate's tests.
 #[cfg(test)]
 pub(crate) mod testing {

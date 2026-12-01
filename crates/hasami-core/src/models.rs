@@ -160,6 +160,15 @@ pub struct SegmentationSpec {
     pub min_max_normalize: bool,
 }
 
+/// I/O contract of an `upscale` model: RGB in `[0, 1]`, NCHW `[1, 3, H, W]` with dynamic `H` and
+/// `W`, and an output of `[1, 3, scale * H, scale * W]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpscaleSpec {
+    /// Native scale factor of the network.
+    pub scale: u32,
+    pub dtype: ModelDtypes,
+}
+
 /// Catalog entry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -202,7 +211,7 @@ pub struct ModelEntry {
     /// `logits` or `probability` (required for `background_removal`).
     #[serde(default)]
     pub output: Option<OutputKind>,
-    /// ONNX input/output types (required for `background_removal`).
+    /// ONNX input/output types (required for `background_removal` and `upscale`).
     #[serde(default)]
     pub dtype: Option<ModelDtypes>,
     /// Min-max normalization of the mask (BEN2 applies it in its reference script).
@@ -268,6 +277,23 @@ impl ModelEntry {
             dtype,
             min_max_normalize: self.min_max_normalize,
         })
+    }
+
+    /// I/O contract of an `upscale` model.
+    ///
+    /// Fails if `scale` or `dtype` is missing or invalid.
+    pub fn upscale_spec(&self) -> Result<UpscaleSpec> {
+        let bad = |msg: &str| HasamiError::InvalidCatalog(format!("`{}`: {msg}", self.id));
+        let scale = self
+            .scale
+            .ok_or_else(|| bad("missing `scale` (required for upscale)"))?;
+        if !(2..=8).contains(&scale) {
+            return Err(bad("`scale` out of range (2-8)"));
+        }
+        let dtype = self
+            .dtype
+            .ok_or_else(|| bad("missing `dtype` (required for upscale)"))?;
+        Ok(UpscaleSpec { scale, dtype })
     }
 }
 
@@ -434,6 +460,9 @@ impl ModelCatalog {
             }
             if m.task == ModelTask::Upscale && m.scale.is_none_or(|s| s < 2) {
                 return bad(format!("`{}`: `upscale` models require `scale` >= 2", m.id));
+            }
+            if m.task == ModelTask::Upscale {
+                m.upscale_spec()?;
             }
             if m.task == ModelTask::BackgroundRemoval {
                 m.segmentation_spec()?;
@@ -752,7 +781,7 @@ mod tests {
     fn embedded_models_json_parses_and_validates() {
         let catalog = ModelCatalog::embedded().expect("models.json debe ser válido");
         assert_eq!(catalog.schema_version, SUPPORTED_SCHEMA_VERSION);
-        assert_eq!(catalog.models.len(), 2);
+        assert_eq!(catalog.models.len(), 3);
 
         let ben2 = catalog.get("ben2-base").unwrap();
         assert_eq!(ben2.task, ModelTask::BackgroundRemoval);
@@ -767,8 +796,28 @@ mod tests {
         assert!(lite.commercial_use && !lite.default);
         assert_eq!(lite.repo.as_deref(), Some("ZhengPeng7/BiRefNet"));
         assert!(lite.has_verified_sha256() && lite.is_downloadable());
-        // `span-4x-nomos` is planned for Phase 2 and is not in the catalog yet (see ROADMAP.md).
-        assert!(catalog.get("span-4x-nomos").is_err());
+
+        // The upscaling model is cataloged but NOT published yet: its artifact fields are
+        // explicit placeholders (never invented values) until the ONNX is hosted.
+        let nomos = catalog.get("span-4x-nomos").unwrap();
+        assert_eq!(nomos.task, ModelTask::Upscale);
+        assert_eq!(nomos.license, "CC-BY-4.0");
+        assert!(nomos.commercial_use && nomos.default);
+        assert_eq!(
+            nomos.repo.as_deref(),
+            Some("Phips/4xNomosUni_span_multijpg")
+        );
+        assert!(!nomos.has_verified_sha256() && !nomos.is_downloadable());
+        assert_eq!(nomos.revision, "TODO_VERIFY_REVISION");
+        let credit = nomos.attribution.as_deref().unwrap();
+        assert!(credit.contains("Philip Hofmann") && credit.contains("CC BY 4.0"));
+        assert!(credit.contains("Converted to ONNX") && credit.contains("no weight changes"));
+        let spec = nomos.upscale_spec().unwrap();
+        assert_eq!(spec.scale, 4);
+        assert_eq!(
+            (spec.dtype.input, spec.dtype.output),
+            (Dtype::Fp32, Dtype::Fp32)
+        );
     }
 
     #[test]
@@ -781,11 +830,10 @@ mod tests {
                 .id,
             "ben2-base"
         );
-        // No upscale model until Phase 2.
-        assert!(matches!(
-            catalog.default_for(ModelTask::Upscale),
-            Err(HasamiError::NoDefaultModel(_))
-        ));
+        assert_eq!(
+            catalog.default_for(ModelTask::Upscale).unwrap().id,
+            "span-4x-nomos"
+        );
     }
 
     #[test]
@@ -1046,13 +1094,16 @@ mod tests {
     #[test]
     fn unpinned_fields_lists_placeholders() {
         let mut c = ModelCatalog::embedded().unwrap();
-        assert!(c.unpinned_fields().is_empty(), "{:?}", c.unpinned_fields());
+        // Only the unpublished upscaling model has placeholders (and they all say so).
+        let baseline = c.unpinned_fields();
+        assert_eq!(baseline.len(), 3, "{baseline:?}");
+        assert!(baseline.iter().all(|f| f.starts_with("span-4x-nomos.")));
 
         c.models[0].sha256 = PLACEHOLDER_SHA256.into();
         c.models[1].download_url = PLACEHOLDER_URL.into();
         c.models[1].revision = "TODO_VERIFY_REVISION".into();
         let missing = c.unpinned_fields();
-        assert_eq!(missing.len(), 3, "{missing:?}");
+        assert_eq!(missing.len(), 6, "{missing:?}");
         assert!(missing[0].starts_with("ben2-base.sha256"));
     }
 

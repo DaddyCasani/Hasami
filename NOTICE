@@ -43,12 +43,12 @@ BiRefNet Lite  (model id: birefnet-lite)
   Used for:      background removal
 
 --------------------------------------------------------------------------------
-4xNomosUni_span_multijpg  (PLANNED, not in use)
+4xNomosUni_span_multijpg  (model id: span-4x-nomos)
 
-  Status:        PLANNED for Phase 2 (see ROADMAP.md). It is NOT in models.json,
-                 Hasami does not download it and does not use it today. This
-                 credit is kept here so the attribution is in place the day the
-                 model is added.
+  Status:        Used by `hasami upscale`. It is in models.json with placeholder
+                 download fields: the ONNX file is not published yet, so Hasami
+                 does not download it; users run a locally converted file with
+                 --model-path (see docs/CONVERT_MODELS.md).
   Author:        Philip Hofmann (Hugging Face: Phips, GitHub: Phhofm). OpenModelDB
                  lists the same work under the alias "Helaman".
   License:       Creative Commons Attribution 4.0 International (CC-BY-4.0)
@@ -58,13 +58,18 @@ BiRefNet Lite  (model id: birefnet-lite)
                  https://github.com/Phhofm/models/releases/tag/4xNomosUni_span_multijpg
                  https://openmodeldb.info/models/4x-NomosUni-span-multijpg
   Architecture:  SPAN, 4x, trained on the nomos_uni dataset
-  Intended use:  image upscaling
+  Used for:      image upscaling
 
-  CC-BY-4.0 will require that you give appropriate credit to the author,
-  provide a link to the license, and indicate if changes were made. If you
-  redistribute this model once it is used, or publish results where the
-  attribution requirement applies, keep this notice (or an equivalent credit)
-  with them.
+  CHANGES MADE: converted to ONNX, no weight changes. The ONNX file is
+  produced from the author's official .pth with tools/convert_nomos_to_onnx.py
+  (SPAN architecture, dynamic height and width, opset 17, fp32), and checked
+  against the PyTorch model (maximum absolute difference below 1e-3).
+
+  CC-BY-4.0 requires that you give appropriate credit to the author, provide a
+  link to the license, and indicate if changes were made. If you redistribute
+  the converted file, or publish results where the attribution requirement
+  applies, keep this notice (or an equivalent credit, including the statement
+  above) with them.
 
 --------------------------------------------------------------------------------
 Third-party software

@@ -47,6 +47,27 @@
         "output": "fp32"
       },
       "notes": "ONNX export of ZhengPeng7/BiRefNet_lite hosted at onnx-community/BiRefNet_lite-ONNX (MIT). Lighter alternative for low-VRAM machines."
+    },
+    {
+      "id": "span-4x-nomos",
+      "name": "SPAN 4x NomosUni (multijpg)",
+      "task": "upscale",
+      "license": "CC-BY-4.0",
+      "commercial_use": true,
+      "default": true,
+      "repo": "Phips/4xNomosUni_span_multijpg",
+      "source": "https://openmodeldb.info/models/4x-NomosUni-span-multijpg",
+      "file_name": "4xNomosUni_span_multijpg.onnx",
+      "revision": "TODO_VERIFY_REVISION",
+      "download_url": "TODO_VERIFY_URL",
+      "sha256": "TODO_VERIFY_SHA256",
+      "scale": 4,
+      "dtype": {
+        "input": "fp32",
+        "output": "fp32"
+      },
+      "attribution": "4xNomosUni_span_multijpg by Philip Hofmann, licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Converted to ONNX; no weight changes.",
+      "notes": "NOT PUBLISHED YET: sha256, download_url and revision are placeholders. Reproduce the ONNX with tools/convert_nomos_to_onnx.py (see docs/CONVERT_MODELS.md) and run it meanwhile with `hasami upscale --model-path`. Contract: RGB in [0, 1], NCHW [1, 3, H, W], dynamic H and W, output [1, 3, 4H, 4W]."
     }
   ]
 }

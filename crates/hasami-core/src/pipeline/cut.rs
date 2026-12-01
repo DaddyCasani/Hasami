@@ -112,7 +112,7 @@ impl Default for CutOptions {
 }
 
 /// Human-readable name of a tensor type for error messages.
-fn element_type_label(ty: TensorElementType) -> String {
+pub(crate) fn element_type_label(ty: TensorElementType) -> String {
     match ty {
         TensorElementType::Float32 => "fp32".into(),
         TensorElementType::Float16 => "fp16".into(),
@@ -120,7 +120,7 @@ fn element_type_label(ty: TensorElementType) -> String {
     }
 }
 
-fn dtype_matches(ty: TensorElementType, expected: Dtype) -> bool {
+pub(crate) fn dtype_matches(ty: TensorElementType, expected: Dtype) -> bool {
     matches!(
         (ty, expected),
         (TensorElementType::Float32, Dtype::Fp32) | (TensorElementType::Float16, Dtype::Fp16)
@@ -243,7 +243,7 @@ fn mask_to_gray(width: u32, height: u32, mask: &[f32]) -> Result<GrayImage> {
 }
 
 /// Extracts a tensor as `f32`, also accepting FP16 outputs (BEN2 exports in FP16).
-fn extract_f32(value: &DynValue) -> Result<(Vec<i64>, Cow<'_, [f32]>)> {
+pub(crate) fn extract_f32(value: &DynValue) -> Result<(Vec<i64>, Cow<'_, [f32]>)> {
     if let Ok((shape, data)) = value.try_extract_tensor::<f32>() {
         return Ok((shape.iter().copied().collect(), Cow::Borrowed(data)));
     }

@@ -2,6 +2,8 @@
 
 mod errors;
 mod i18n;
+mod process_cmd;
+mod upscale_cmd;
 
 use std::{
     io::{IsTerminal, Write},
@@ -23,7 +25,6 @@ use hasami_core::{
         cut::{Background, CutOptions, CutSession, composite_over},
         export::{ExportFormat, ExportOptions, export_image_unique, resolve_output_path},
         preview::render_preview,
-        upscale::{OnnxUpscaler, UpscaleOptions, Upscaler},
         vectorize::{VectorizeOptions, VectorizePreset, Vectorizer, VtracerVectorizer},
     },
 };
@@ -35,7 +36,13 @@ const CUT_SUFFIX: &str = "_cut";
 const PREVIEW_SUFFIX: &str = "_preview";
 /// Suffixes of files Hasami generates: when a folder is processed, files whose name ends in one
 /// of these are previous results and are never taken as input.
-const RESULT_SUFFIXES: &[&str] = &[CUT_SUFFIX, PREVIEW_SUFFIX];
+const RESULT_SUFFIXES: &[&str] = &[
+    CUT_SUFFIX,
+    PREVIEW_SUFFIX,
+    upscale_cmd::UPSCALE_SUFFIXES[0],
+    upscale_cmd::UPSCALE_SUFFIXES[1],
+    process_cmd::PROCESS_SUFFIX,
+];
 /// Input extensions accepted when processing a folder.
 const INPUT_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp"];
 
@@ -89,8 +96,10 @@ impl From<DeviceArg> for Device {
 enum Command {
     /// Remove the background of an image (or of every image in a folder) with local AI.
     Cut(CutArgs),
-    /// Upscale an image (Phase 2; not implemented yet).
-    Upscale(UpscaleArgs),
+    /// Upscale an image (or every image in a folder) with a local AI model.
+    Upscale(upscale_cmd::UpscaleArgs),
+    /// Chain steps in one go: cut, then upscale, then trim and export.
+    Process(process_cmd::ProcessArgs),
     /// Vectorize an image to SVG (Phase 3; not implemented yet).
     Vectorize(VectorizeArgs),
     /// Manage the model catalog and cache.
@@ -131,14 +140,15 @@ enum Toggle {
     Off,
 }
 
+/// Input and output selection shared by every image command.
 #[derive(Debug, Args)]
-struct CutArgs {
+struct IoArgs {
     /// Input image, or a folder (processes every jpg/jpeg/png/webp it contains).
     input: PathBuf,
 
     /// Output file (single input image only; for folders use --out-dir). Defaults to
-    /// `<name>_cut.<ext>` next to the original. Never overwrites anything: if the file exists,
-    /// `_1`, `_2`... is used.
+    /// `<name><suffix>.<ext>` next to the original. Never overwrites anything: if the file
+    /// exists, `_1`, `_2`... is used.
     #[arg(short, long = "out", conflicts_with = "out_dir")]
     out: Option<PathBuf>,
 
@@ -154,7 +164,11 @@ struct CutArgs {
     /// Quality 1-100 (WebP only; 100 = lossless).
     #[arg(short, long, default_value_t = 90, value_parser = clap::value_parser!(u8).range(1..=100))]
     quality: u8,
+}
 
+/// Background-removal flags shared by `cut` and `process`.
+#[derive(Debug, Args)]
+struct CutFlags {
     /// Crop the canvas to the subject (bounding box of the non-transparent pixels).
     #[arg(long)]
     trim: bool,
@@ -162,10 +176,6 @@ struct CutArgs {
     /// Margin in pixels around the subject (requires --trim).
     #[arg(long, default_value_t = 0, requires = "trim")]
     padding: u32,
-
-    /// Also write `<name>_preview.png`: the cutout side by side on white, black and a checkerboard.
-    #[arg(long)]
-    preview: bool,
 
     /// Replace the colors of semi-transparent edge pixels with the estimated true foreground
     /// color, removing the halo of the original background (straight alpha is always exported).
@@ -184,28 +194,26 @@ struct CutArgs {
     #[arg(long, default_value = "transparent", value_parser = parse_background)]
     bg: Background,
 
-    /// Model id (see `hasami models list`). Defaults to the task default model.
+    /// Background-removal model id (see `hasami models list`). Defaults to the task default.
     #[arg(short, long)]
     model: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct CutArgs {
+    #[command(flatten)]
+    io: IoArgs,
+
+    #[command(flatten)]
+    flags: CutFlags,
+
+    /// Also write `<name>_preview.png`: the cutout side by side on white, black and a checkerboard.
+    #[arg(long)]
+    preview: bool,
 }
 
 fn parse_background(s: &str) -> Result<Background, String> {
     s.parse::<Background>().map_err(|e| e.to_string())
-}
-
-#[derive(Debug, Args)]
-struct UpscaleArgs {
-    /// Input image.
-    input: PathBuf,
-    /// Output file.
-    #[arg(short, long)]
-    output: Option<PathBuf>,
-    /// Model id (see `hasami models list`).
-    #[arg(short, long)]
-    model: Option<String>,
-    /// Scale factor (2-8).
-    #[arg(short, long, default_value_t = 4)]
-    scale: u32,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -316,7 +324,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
 
     match cli.command {
         Command::Cut(args) => cmd_cut(config, args).await,
-        Command::Upscale(args) => cmd_upscale(args),
+        Command::Upscale(args) => upscale_cmd::run(config, args).await,
+        Command::Process(args) => process_cmd::run(config, args).await,
         Command::Vectorize(args) => cmd_vectorize(args),
         Command::Models(cmd) => cmd_models(config, cmd).await,
         Command::Doctor(args) => cmd_doctor(config, args),
@@ -469,7 +478,7 @@ struct Plan {
 ///
 /// The destinations are the *desired* ones: when writing, [`export_image_unique`] adds `_1`, `_2`... if
 /// they already exist, so nothing is overwritten.
-fn plan_jobs(args: &CutArgs, format: ExportFormat) -> Result<Plan> {
+fn plan_jobs(args: &IoArgs, suffix: &str, format: ExportFormat) -> Result<Plan> {
     let batch = args.input.is_dir();
 
     if batch && args.out.is_some() {
@@ -498,7 +507,7 @@ fn plan_jobs(args: &CutArgs, format: ExportFormat) -> Result<Plan> {
         .files
         .into_iter()
         .map(|input| {
-            let output = resolve_output_path(&input, target, CUT_SUFFIX, format)?;
+            let output = resolve_output_path(&input, target, suffix, format)?;
             Ok(Job { input, output })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -718,28 +727,14 @@ fn select_background_model<'a>(
     Ok(entry)
 }
 
-async fn cmd_cut(config: Config, args: CutArgs) -> Result<()> {
-    let device = config.device;
-    let manager = FsModelManager::from_config(config)?.with_progress(download_progress());
-    let entry = select_background_model(&manager, args.model.as_deref())?.clone();
-
-    let batch = args.input.is_dir();
-    let format = determine_format(args.format, args.out.as_deref(), batch)?;
-    let Plan {
-        jobs,
-        skipped_results,
-    } = plan_jobs(&args, format)?;
-    if skipped_results > 0 {
-        eprintln!(
-            "{}",
-            t!(
-                "cut.skipped_results",
-                count = skipped_results,
-                patterns = result_patterns()
-            )
-        );
-    }
-
+/// Downloads (if needed) and opens the background-removal model, telling the user what is
+/// happening. Shared by `cut` and `process`.
+async fn open_cut_session(
+    manager: &FsModelManager,
+    device: Device,
+    requested: Option<&str>,
+) -> Result<CutSession> {
+    let entry = select_background_model(manager, requested)?.clone();
     if matches!(manager.status(&entry.id)?, ModelStatus::NotInstalled) {
         let size = entry
             .size_bytes
@@ -758,7 +753,7 @@ async fn cmd_cut(config: Config, args: CutArgs) -> Result<()> {
     let model_path = manager.ensure_model(&entry.id).await?;
 
     let spec = entry.segmentation_spec()?;
-    let mut session = CutSession::open(&model_path, device, &spec)?;
+    let session = CutSession::open(&model_path, device, &spec)?;
     let backend = session.backend();
     eprintln!(
         "{}",
@@ -772,22 +767,58 @@ async fn cmd_cut(config: Config, args: CutArgs) -> Result<()> {
     if device == Device::Auto && backend == Backend::Cpu {
         eprintln!("{}", t!("cut.warn_cpu_fallback"));
     }
+    Ok(session)
+}
 
-    let cut_opts = CutOptions {
-        trim: args.trim,
-        padding: args.padding,
-        background: args.bg,
-        decontaminate: args.decontaminate == Toggle::On,
-        shrink: args.shrink,
-        feather: args.feather,
+/// Cut options for a command's flags (`trim` is applied by the caller when it must come later).
+fn cut_options(flags: &CutFlags, trim: bool) -> CutOptions {
+    CutOptions {
+        trim,
+        padding: flags.padding,
+        background: flags.bg,
+        decontaminate: flags.decontaminate == Toggle::On,
+        shrink: flags.shrink,
+        feather: flags.feather,
         ..CutOptions::default()
-    };
+    }
+}
+
+/// Prints the "ignoring N previous results" note.
+fn announce_skipped(skipped_results: usize) {
+    if skipped_results > 0 {
+        eprintln!(
+            "{}",
+            t!(
+                "cut.skipped_results",
+                count = skipped_results,
+                patterns = result_patterns()
+            )
+        );
+    }
+}
+
+async fn cmd_cut(config: Config, args: CutArgs) -> Result<()> {
+    let device = config.device;
+    let manager = FsModelManager::from_config(config)?.with_progress(download_progress());
+    // Fail early on a bad model id, before planning or downloading anything.
+    select_background_model(&manager, args.flags.model.as_deref())?;
+
+    let batch = args.io.input.is_dir();
+    let format = determine_format(args.io.format, args.io.out.as_deref(), batch)?;
+    let Plan {
+        jobs,
+        skipped_results,
+    } = plan_jobs(&args.io, CUT_SUFFIX, format)?;
+    announce_skipped(skipped_results);
+
+    let mut session = open_cut_session(&manager, device, args.flags.model.as_deref()).await?;
+    let cut_opts = cut_options(&args.flags, args.flags.trim);
     let export_opts = ExportOptions {
         format,
-        quality: args.quality,
+        quality: args.io.quality,
     };
 
-    let mut backend_in_use = backend;
+    let mut backend_in_use = session.backend();
     let announce = jobs.len() > 1;
     let summary = run_batch(
         &jobs,
@@ -874,18 +905,6 @@ fn load_image_to(path: &Path, warnings: &mut impl Write) -> Result<image::Dynami
 
 fn load_image(path: &Path) -> Result<image::DynamicImage> {
     load_image_to(path, &mut std::io::stderr())
-}
-
-fn cmd_upscale(args: UpscaleArgs) -> Result<()> {
-    let img = load_image(&args.input)?;
-    let options = UpscaleOptions {
-        model: args.model,
-        scale: args.scale,
-        ..UpscaleOptions::default()
-    };
-    let _ = args.output;
-    let _out = OnnxUpscaler.upscale(&img, &options)?;
-    Ok(())
 }
 
 fn cmd_vectorize(args: VectorizeArgs) -> Result<()> {
@@ -1235,20 +1254,20 @@ mod tests {
         let Command::Cut(a) = cli.command else {
             panic!("se esperaba `cut`")
         };
-        assert_eq!(a.quality, 75);
-        assert!(a.trim);
-        assert_eq!(a.padding, 8);
-        assert_eq!(a.bg, Background::Solid([255, 255, 255]));
-        assert_eq!(a.model.as_deref(), Some("birefnet-lite"));
-        assert_eq!(a.format, Some(FormatArg::Webp));
+        assert_eq!(a.io.quality, 75);
+        assert!(a.flags.trim);
+        assert_eq!(a.flags.padding, 8);
+        assert_eq!(a.flags.bg, Background::Solid([255, 255, 255]));
+        assert_eq!(a.flags.model.as_deref(), Some("birefnet-lite"));
+        assert_eq!(a.io.format, Some(FormatArg::Webp));
     }
 
     #[test]
     fn cut_defaults_and_validation() {
         let a = cut_args(Path::new("x.png"));
-        assert_eq!(a.quality, 90);
-        assert!(!a.trim);
-        assert_eq!(a.bg, Background::Transparent);
+        assert_eq!(a.io.quality, 90);
+        assert!(!a.flags.trim);
+        assert_eq!(a.flags.bg, Background::Transparent);
         assert!(Cli::try_parse_from(["hasami", "cut", "x.png", "--quality", "0"]).is_err());
         assert!(Cli::try_parse_from(["hasami", "cut", "x.png", "--quality", "101"]).is_err());
         assert!(Cli::try_parse_from(["hasami", "cut", "x.png", "--bg", "rojo"]).is_err());
@@ -1372,7 +1391,7 @@ mod tests {
         touch(tmp.path(), "b.png");
         touch(tmp.path(), "b_cut.png"); // previous result: ignored
         let args = cut_args(tmp.path());
-        let plan = plan_jobs(&args, ExportFormat::Webp).unwrap();
+        let plan = plan_jobs(&args.io, CUT_SUFFIX, ExportFormat::Webp).unwrap();
         assert_eq!(plan.skipped_results, 1);
         assert_eq!(
             plan.jobs,
@@ -1395,14 +1414,14 @@ mod tests {
         touch(tmp.path(), "a.png");
         let dir = tmp.path().join("resultados");
         let args = cut_args_with(tmp.path(), &["--out-dir", dir.to_str().unwrap()]);
-        let plan = plan_jobs(&args, ExportFormat::Png).unwrap();
+        let plan = plan_jobs(&args.io, CUT_SUFFIX, ExportFormat::Png).unwrap();
         assert_eq!(plan.jobs[0].output, dir.join("a_cut.png"));
         assert!(dir.is_dir(), "--out-dir se crea");
 
         // --out pointing to the original itself: error.
         let input = tmp.path().join("a.png");
         let args = cut_args_with(&input, &["--out", input.to_str().unwrap()]);
-        assert!(plan_jobs(&args, ExportFormat::Png).is_err());
+        assert!(plan_jobs(&args.io, CUT_SUFFIX, ExportFormat::Png).is_err());
     }
 
     #[test]
@@ -1420,17 +1439,20 @@ mod tests {
         );
         // --out with an input folder: error (use --out-dir).
         let args = cut_args_with(tmp.path(), &["--out", "todo.png"]);
-        assert!(plan_jobs(&args, ExportFormat::Png).is_err());
+        assert!(plan_jobs(&args.io, CUT_SUFFIX, ExportFormat::Png).is_err());
         // --out that is a folder: error (use --out-dir).
         let args = cut_args_with(&file, &["--out", dir.to_str().unwrap()]);
-        assert!(plan_jobs(&args, ExportFormat::Png).is_err());
+        assert!(plan_jobs(&args.io, CUT_SUFFIX, ExportFormat::Png).is_err());
         // --out-dir that is a file: error.
         let args = cut_args_with(tmp.path(), &["--out-dir", file.to_str().unwrap()]);
-        assert!(plan_jobs(&args, ExportFormat::Png).is_err());
+        assert!(plan_jobs(&args.io, CUT_SUFFIX, ExportFormat::Png).is_err());
         // --out with a file and a single image: fine.
         let args = cut_args_with(&file, &["--out", dir.join("x.png").to_str().unwrap()]);
         assert_eq!(
-            plan_jobs(&args, ExportFormat::Png).unwrap().jobs[0].output,
+            plan_jobs(&args.io, CUT_SUFFIX, ExportFormat::Png)
+                .unwrap()
+                .jobs[0]
+                .output,
             dir.join("x.png")
         );
     }
@@ -1568,7 +1590,9 @@ mod tests {
 
     // --- `hasami cut` end to end with a synthetic ONNX model (no downloads) ------
 
-    /// Isolated environment with a `probe` model (minimal in-memory ONNX) as the only one in the catalog.
+    /// Isolated environment with a `probe` background-removal model and an `up-probe`
+    /// upscaling model (minimal in-memory ONNX files) as the only ones in the catalog. The
+    /// upscaling model is *not* installed: it is a placeholder entry like the real, unpublished one.
     fn probe_config(root: &Path) -> Config {
         use hasami_core::{models::Dtype, probe::mean_over_channels};
 
@@ -1590,10 +1614,53 @@ mod tests {
                 "download_url": "TODO_VERIFY_URL", "sha256": "TODO_VERIFY_SHA256",
                 "input_size": [32, 32], "mean": [0, 0, 0], "std": [1, 1, 1],
                 "output": "probability", "dtype": {"input": "fp32", "output": "fp32"}
+            }, {
+                "id": "up-probe", "task": "upscale", "license": "MIT",
+                "commercial_use": true, "default": true, "repo": "local/up-probe",
+                "file_name": "up.onnx", "revision": "local",
+                "download_url": "TODO_VERIFY_URL", "sha256": "TODO_VERIFY_SHA256",
+                "scale": 4, "dtype": {"input": "fp32", "output": "fp32"}
             }]}"#,
         )
         .unwrap();
         config
+    }
+
+    /// Writes the synthetic x4 "nearest" upscaling model and returns its path.
+    fn write_upscale_model(dir: &Path) -> PathBuf {
+        use hasami_core::{
+            models::Dtype,
+            probe::{UpsampleMode, upsample},
+        };
+        let path = dir.join("up.onnx");
+        std::fs::write(
+            &path,
+            upsample(4, UpsampleMode::Nearest, Dtype::Fp32, Dtype::Fp32),
+        )
+        .unwrap();
+        path
+    }
+
+    /// Installs the upscaling model in the models folder (so no `--model-path` is needed).
+    fn install_upscale_model(config: &Config) {
+        let path = write_upscale_model(&config.models_dir);
+        assert_eq!(path, config.model_path("up.onnx"));
+    }
+
+    fn run_command(config: &Config, argv: &[&str]) -> Result<()> {
+        let mut full = vec!["hasami"];
+        full.extend_from_slice(argv);
+        let cli = Cli::try_parse_from(full).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        match cli.command {
+            Command::Cut(args) => runtime.block_on(cmd_cut(config.clone(), args)),
+            Command::Upscale(args) => runtime.block_on(upscale_cmd::run(config.clone(), args)),
+            Command::Process(args) => runtime.block_on(process_cmd::run(config.clone(), args)),
+            _ => unreachable!("only image commands are run in these tests"),
+        }
     }
 
     /// 64x48: white rectangle over a black background.
@@ -1735,6 +1802,399 @@ mod tests {
             .unwrap()
             .to_rgba8();
         assert!(!sheet.pixels().any(|p| p.0 == [255, 0, 0, 255]));
+    }
+
+    // --- `hasami upscale` and `hasami process` ----------------------------------------------
+
+    fn rgba(path: &Path) -> image::RgbaImage {
+        image::open(path).unwrap().to_rgba8()
+    }
+
+    #[test]
+    fn upscale_writes_x4_and_x2_files_next_to_the_original() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = probe_config(tmp.path());
+        install_upscale_model(&config);
+        let input = tmp.path().join("s.png");
+        write_subject(&input);
+
+        run_command(&config, &["upscale", input.to_str().unwrap()]).unwrap();
+        run_command(
+            &config,
+            &["upscale", input.to_str().unwrap(), "--scale", "2"],
+        )
+        .unwrap();
+        assert_eq!(file_names(tmp.path()), ["s.png", "s_x2.png", "s_x4.png"]);
+        let (src, x4, x2) = (
+            rgba(&input),
+            rgba(&tmp.path().join("s_x4.png")),
+            rgba(&tmp.path().join("s_x2.png")),
+        );
+        assert_eq!(x4.dimensions(), (256, 192));
+        assert_eq!(x2.dimensions(), (128, 96));
+        // The synthetic model repeats every pixel in a 4x4 block.
+        for (x, y, p) in x4.enumerate_pixels() {
+            assert_eq!(p, src.get_pixel(x / 4, y / 4));
+        }
+        // A second run never overwrites.
+        run_command(&config, &["upscale", input.to_str().unwrap()]).unwrap();
+        assert!(tmp.path().join("s_x4_1.png").exists());
+    }
+
+    #[test]
+    fn upscale_tiling_flags_do_not_change_the_picture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = probe_config(tmp.path());
+        install_upscale_model(&config);
+        let input = tmp.path().join("s.png");
+        write_subject(&input);
+        let (a, b) = (tmp.path().join("a.png"), tmp.path().join("b.png"));
+        run_command(
+            &config,
+            &[
+                "upscale",
+                input.to_str().unwrap(),
+                "-o",
+                a.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        run_command(
+            &config,
+            &[
+                "upscale",
+                input.to_str().unwrap(),
+                "-o",
+                b.to_str().unwrap(),
+                "--tile",
+                "32",
+                "--overlap",
+                "8",
+            ],
+        )
+        .unwrap();
+        assert_eq!(rgba(&a), rgba(&b));
+
+        // An overlap that leaves no room for the tile is a clear error.
+        let err = run_command(
+            &config,
+            &[
+                "upscale",
+                input.to_str().unwrap(),
+                "--tile",
+                "32",
+                "--overlap",
+                "16",
+            ],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--overlap (16)"), "{err}");
+    }
+
+    #[test]
+    fn unpublished_model_needs_model_path_and_a_missing_file_is_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = probe_config(tmp.path());
+        let input = tmp.path().join("s.png");
+        write_subject(&input);
+
+        // Not installed and the catalog entry is still a placeholder: explain what to do.
+        let err = run_command(&config, &["upscale", input.to_str().unwrap()]).unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("not been published") && text.contains("--model-path"),
+            "{text}"
+        );
+        assert!(!tmp.path().join("s_x4.png").exists());
+
+        // A local file works without touching the catalog.
+        let local = write_upscale_model(tmp.path());
+        run_command(
+            &config,
+            &[
+                "upscale",
+                input.to_str().unwrap(),
+                "--model-path",
+                local.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(rgba(&tmp.path().join("s_x4.png")).dimensions(), (256, 192));
+
+        let err = run_command(
+            &config,
+            &[
+                "upscale",
+                input.to_str().unwrap(),
+                "--model-path",
+                "/nonexistent/m.onnx",
+            ],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("/nonexistent/m.onnx"), "{err}");
+    }
+
+    #[test]
+    fn upscale_batch_ignores_every_kind_of_previous_result() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = probe_config(tmp.path());
+        install_upscale_model(&config);
+        let dir = tmp.path().join("in");
+        std::fs::create_dir(&dir).unwrap();
+        write_subject(&dir.join("a.png"));
+        for stale in [
+            "a_x4.png",
+            "a_x2.png",
+            "a_cut.png",
+            "a_preview.png",
+            "a_processed.png",
+        ] {
+            std::fs::write(dir.join(stale), b"previous result").unwrap();
+        }
+        run_command(&config, &["upscale", dir.to_str().unwrap()]).unwrap();
+        assert!(dir.join("a_x4_1.png").exists(), "{:?}", file_names(&dir));
+        // The stale files were neither read nor touched.
+        assert_eq!(
+            std::fs::read(dir.join("a_x4.png")).unwrap(),
+            b"previous result"
+        );
+        assert_eq!(file_names(&dir).len(), 7);
+    }
+
+    #[test]
+    fn upscale_rejects_unsupported_scales_and_non_upscale_models() {
+        assert!(Cli::try_parse_from(["hasami", "upscale", "x.png", "--scale", "3"]).is_err());
+        assert!(Cli::try_parse_from(["hasami", "upscale", "x.png", "-s", "8"]).is_err());
+        assert!(Cli::try_parse_from(["hasami", "upscale", "x.png", "--tile", "8"]).is_err());
+        let tmp = tempfile::tempdir().unwrap();
+        let config = probe_config(tmp.path());
+        let input = tmp.path().join("s.png");
+        write_subject(&input);
+        let err = run_command(
+            &config,
+            &["upscale", input.to_str().unwrap(), "-m", "probe"],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("not `upscale`"), "{err}");
+        let err =
+            run_command(&config, &["upscale", input.to_str().unwrap(), "-m", "nope"]).unwrap_err();
+        assert!(err.to_string().contains("nope"), "{err}");
+    }
+
+    #[test]
+    fn the_cli_alpha_default_matches_the_engine_default() {
+        use hasami_core::pipeline::upscale::{AlphaMode, UpscaleOptions};
+        assert_eq!(
+            AlphaMode::from(upscale_cmd::AlphaModeArg::engine_default()),
+            UpscaleOptions::default().alpha_mode
+        );
+    }
+
+    #[test]
+    fn process_is_cut_then_upscale_with_the_cut_at_the_original_resolution() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = probe_config(tmp.path());
+        install_upscale_model(&config);
+        let input = tmp.path().join("s.png");
+        write_subject(&input);
+
+        run_command(
+            &config,
+            &[
+                "process",
+                input.to_str().unwrap(),
+                "--cut",
+                "--upscale",
+                "4",
+            ],
+        )
+        .unwrap();
+        let processed = rgba(&tmp.path().join("s_processed.png"));
+        assert_eq!(processed.dimensions(), (256, 192));
+
+        // Same result as running the two commands one after the other.
+        run_command(&config, &["cut", input.to_str().unwrap()]).unwrap();
+        run_command(
+            &config,
+            &["upscale", tmp.path().join("s_cut.png").to_str().unwrap()],
+        )
+        .unwrap();
+        let manual = rgba(&tmp.path().join("s_cut_x4.png"));
+        assert_eq!(processed, manual);
+        // And it really is a cutout: transparent corner, opaque subject.
+        assert_eq!(processed.get_pixel(2, 2)[3], 0);
+        assert!(processed.get_pixel(128, 80)[3] > 250);
+    }
+
+    #[test]
+    fn process_trims_after_the_upscale_and_paints_the_background_last() {
+        use hasami_core::pipeline::cut::subject_bounds;
+        let tmp = tempfile::tempdir().unwrap();
+        let config = probe_config(tmp.path());
+        install_upscale_model(&config);
+        let input = tmp.path().join("s.png");
+        write_subject(&input);
+        let out = |name: &str| tmp.path().join(name);
+
+        run_command(
+            &config,
+            &[
+                "process",
+                input.to_str().unwrap(),
+                "--cut",
+                "--upscale",
+                "2",
+                "-o",
+                out("plain.png").to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        run_command(
+            &config,
+            &[
+                "process",
+                input.to_str().unwrap(),
+                "--cut",
+                "--upscale",
+                "2",
+                "--trim",
+                "--padding",
+                "5",
+                "-o",
+                out("trimmed.png").to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let plain = rgba(&out("plain.png"));
+        let (_, _, w, h) = subject_bounds(&plain, 0).unwrap();
+        // The padding is in output pixels (after the upscale).
+        assert_eq!(rgba(&out("trimmed.png")).dimensions(), (w + 10, h + 10));
+
+        run_command(
+            &config,
+            &[
+                "process",
+                input.to_str().unwrap(),
+                "--cut",
+                "--bg",
+                "#ff0000",
+                "-o",
+                out("red.png").to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let red = rgba(&out("red.png"));
+        assert_eq!(red.dimensions(), (64, 48));
+        assert_eq!(*red.get_pixel(1, 1), image::Rgba([255, 0, 0, 255]));
+    }
+
+    #[test]
+    fn process_works_with_only_upscale_and_with_only_cut() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = probe_config(tmp.path());
+        install_upscale_model(&config);
+        let input = tmp.path().join("s.png");
+        write_subject(&input);
+        let up = tmp.path().join("up.png");
+        run_command(
+            &config,
+            &[
+                "process",
+                input.to_str().unwrap(),
+                "--upscale",
+                "4",
+                "-o",
+                up.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(rgba(&up).dimensions(), (256, 192));
+        assert!(
+            rgba(&up).pixels().all(|p| p[3] == 255),
+            "no cut: still opaque"
+        );
+        let cut = tmp.path().join("cut.png");
+        run_command(
+            &config,
+            &[
+                "process",
+                input.to_str().unwrap(),
+                "--cut",
+                "-o",
+                cut.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(rgba(&cut).dimensions(), (64, 48));
+        assert_eq!(rgba(&cut).get_pixel(2, 2)[3], 0);
+    }
+
+    #[test]
+    fn process_refuses_combinations_that_would_ignore_flags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = probe_config(tmp.path());
+        let input = tmp.path().join("s.png");
+        write_subject(&input);
+        let i = input.to_str().unwrap();
+        for (argv, needle) in [
+            (vec!["process", i], "Nothing to do"),
+            (
+                vec!["process", i, "--upscale", "4", "--trim"],
+                "only apply together with --cut",
+            ),
+            (
+                vec!["process", i, "--upscale", "4", "--bg", "#fff"],
+                "only apply together with --cut",
+            ),
+            (
+                vec!["process", i, "--cut", "--upscale-model", "up-probe"],
+                "only apply together with --upscale",
+            ),
+        ] {
+            let err = run_command(&config, &argv).unwrap_err();
+            assert!(err.to_string().contains(needle), "{argv:?}: {err}");
+        }
+        assert!(
+            Cli::try_parse_from(["hasami", "process", "x.png", "--cut", "--upscale", "3"]).is_err()
+        );
+        assert!(!tmp.path().join("s_processed.png").exists());
+    }
+
+    #[test]
+    fn process_batch_ignores_its_own_outputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = probe_config(tmp.path());
+        let dir = tmp.path().join("in");
+        std::fs::create_dir(&dir).unwrap();
+        write_subject(&dir.join("a.png"));
+        write_subject(&dir.join("b.jpg"));
+        run_command(&config, &["process", dir.to_str().unwrap(), "--cut"]).unwrap();
+        assert_eq!(
+            file_names(&dir),
+            ["a.png", "a_processed.png", "b.jpg", "b_processed.png"]
+        );
+        // A second pass processes only the two originals again, never the results.
+        run_command(&config, &["process", dir.to_str().unwrap(), "--cut"]).unwrap();
+        assert_eq!(file_names(&dir).len(), 6, "{:?}", file_names(&dir));
+    }
+
+    #[test]
+    fn engine_events_have_localized_text() {
+        use hasami_core::pipeline::upscale::UpscaleEvent;
+        let reduced =
+            upscale_cmd::event_message(&UpscaleEvent::TileReduced { from: 256, to: 128 }).unwrap();
+        assert!(
+            reduced.contains("128") && reduced.contains("256"),
+            "{reduced}"
+        );
+        assert!(
+            upscale_cmd::event_message(&UpscaleEvent::FellBackToCpu)
+                .unwrap()
+                .contains("CPU")
+        );
+        assert!(
+            upscale_cmd::event_message(&UpscaleEvent::Progress { done: 1, total: 2 }).is_none()
+        );
     }
 
     #[test]
