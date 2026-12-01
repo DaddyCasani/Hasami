@@ -43,7 +43,7 @@ The first `cut` downloads the default model automatically if it is missing.
 ### `hasami cut`
 
 ```text
-hasami cut <INPUT> [--out <PATH>] [--format png|webp] [--quality 90]
+hasami cut <INPUT> [--out <FILE> | --out-dir <DIR>] [--format png|webp] [--quality 90]
                    [--trim] [--padding 0] [--bg transparent|#ffffff]
                    [--model ben2-base] [--device auto|gpu|cpu]
 ```
@@ -51,7 +51,8 @@ hasami cut <INPUT> [--out <PATH>] [--format png|webp] [--quality 90]
 | Option        | Meaning                                                                                  |
 |---------------|------------------------------------------------------------------------------------------|
 | `INPUT`       | A single image, or a folder (every `jpg`, `jpeg`, `png`, `webp` inside; not recursive)   |
-| `--out`       | Output file, or an output folder (existing, or ending in `/`). Created if needed         |
+| `--out`       | Output **file** (single image only). Cannot be combined with `--out-dir`                 |
+| `--out-dir`   | Output **folder**, created if needed. Works for one image or a whole folder              |
 | `--format`    | `png` (default) or `webp`. If omitted it is deduced from the extension of `--out`        |
 | `--quality`   | 1-100, WebP only, default 90. `100` switches to lossless WebP. PNG is always lossless    |
 | `--trim`      | Crop the canvas to the bounding box of the non-transparent pixels                        |
@@ -62,9 +63,9 @@ hasami cut <INPUT> [--out <PATH>] [--format png|webp] [--quality 90]
 
 Output rules:
 
-- The original file is never overwritten. Without `--out`, results are written next to the source as `<name>_cut.<ext>`; in folder mode they go to `--out` if given.
-- When scanning a folder, files whose name already ends in `_cut` are skipped so previous results are not reprocessed.
-- In folder mode a failing image does not stop the batch; the command reports the failures at the end and exits with an error code.
+- **Nothing is ever overwritten**, neither the original nor an earlier result. Without `--out`/`--out-dir`, results are written next to the source as `<name>_cut.<ext>`; if that file already exists the next free name is used (`<name>_cut_1.<ext>`, `_2`, ...). The same applies to `--out`.
+- When scanning a folder (not recursive), files whose name ends in `_cut` are skipped, so previous results are not reprocessed, and nothing inside the `--out-dir` folder is picked up as input. The number of skipped results is reported.
+- Folder mode shows progress as `[n/total]`. A failing image does not stop the batch: errors are listed in a summary at the end and the exit code is non-zero.
 - Formats are detected from file contents, so a `.jpg` that is really a PNG still loads.
 - **EXIF orientation is applied on load**, before any processing, so photos stored sideways by phones and cameras are segmented (and exported) the way you see them. Supported for JPEG, PNG (`eXIf`) and WebP.
 - WebP keeps the alpha channel (compressed losslessly) at any `--quality`.

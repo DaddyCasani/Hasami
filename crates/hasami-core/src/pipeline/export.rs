@@ -136,18 +136,91 @@ pub fn encode_image(img: &RgbaImage, opts: &ExportOptions) -> Result<Vec<u8>> {
     }
 }
 
-/// Codifica y escribe `img` en `out` (crea los directorios intermedios).
-pub fn export_image(img: &RgbaImage, opts: &ExportOptions, out: &Path) -> Result<ExportReport> {
-    let bytes = encode_image(img, opts)?;
+/// Crea `path` solo si no existe (`create_new`, sin carreras) y escribe `bytes`.
+///
+/// Si la escritura falla a medias se borra el archivo parcial.
+fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn ensure_parent_dir(out: &Path) -> Result<()> {
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| HasamiError::io(parent, e))?;
     }
-    std::fs::write(out, &bytes).map_err(|e| HasamiError::io(out, e))?;
-    Ok(ExportReport {
-        path: out.to_path_buf(),
-        format: opts.format,
-        bytes: bytes.len() as u64,
-    })
+    Ok(())
+}
+
+/// Codifica y escribe `img` en `out` (crea los directorios intermedios).
+///
+/// **No sobrescribe**: si `out` ya existe devuelve [`HasamiError::OutputExists`]. Para elegir un
+/// nombre libre automáticamente usa [`export_image_unique`].
+pub fn export_image(img: &RgbaImage, opts: &ExportOptions, out: &Path) -> Result<ExportReport> {
+    let bytes = encode_image(img, opts)?;
+    ensure_parent_dir(out)?;
+    match write_new(out, &bytes) {
+        Ok(()) => Ok(ExportReport {
+            path: out.to_path_buf(),
+            format: opts.format,
+            bytes: bytes.len() as u64,
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(HasamiError::OutputExists(out.to_path_buf()))
+        }
+        Err(e) => Err(HasamiError::io(out, e)),
+    }
+}
+
+/// Máximo de sufijos numéricos que se prueban en [`export_image_unique`].
+const MAX_UNIQUE_SUFFIX: u32 = 9_999;
+
+/// `foto_cut.png` + `n = 2` -> `foto_cut_2.png` (`n = 0` devuelve la ruta sin cambios).
+pub fn numbered_path(path: &Path, n: u32) -> PathBuf {
+    if n == 0 {
+        return path.to_path_buf();
+    }
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let name = match path.extension() {
+        Some(ext) => format!("{stem}_{n}.{}", ext.to_string_lossy()),
+        None => format!("{stem}_{n}"),
+    };
+    path.with_file_name(name)
+}
+
+/// Como [`export_image`], pero si `desired` existe prueba `_1`, `_2`... hasta hallar un nombre
+/// libre. Nunca sobrescribe; la ruta realmente escrita va en [`ExportReport::path`].
+pub fn export_image_unique(
+    img: &RgbaImage,
+    opts: &ExportOptions,
+    desired: &Path,
+) -> Result<ExportReport> {
+    let bytes = encode_image(img, opts)?;
+    ensure_parent_dir(desired)?;
+    for n in 0..=MAX_UNIQUE_SUFFIX {
+        let candidate = numbered_path(desired, n);
+        match write_new(&candidate, &bytes) {
+            Ok(()) => {
+                return Ok(ExportReport {
+                    path: candidate,
+                    format: opts.format,
+                    bytes: bytes.len() as u64,
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(HasamiError::io(candidate, e)),
+        }
+    }
+    Err(HasamiError::OutputExists(desired.to_path_buf()))
 }
 
 /// Resuelve la ruta de salida para `input` y garantiza que **nunca** sea el propio original.
@@ -537,5 +610,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn numbered_paths() {
+        let p = Path::new("/o/foto_cut.png");
+        assert_eq!(numbered_path(p, 0), p);
+        assert_eq!(numbered_path(p, 1), Path::new("/o/foto_cut_1.png"));
+        assert_eq!(numbered_path(p, 12), Path::new("/o/foto_cut_12.png"));
+        assert_eq!(
+            numbered_path(Path::new("/o/sin_ext"), 2),
+            Path::new("/o/sin_ext_2")
+        );
+    }
+
+    #[test]
+    fn export_image_never_overwrites() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("a.png");
+        std::fs::write(&out, b"original").unwrap();
+        let err = export_image(&sample(), &ExportOptions::default(), &out).unwrap_err();
+        assert!(matches!(err, HasamiError::OutputExists(_)), "{err}");
+        assert_eq!(std::fs::read(&out).unwrap(), b"original");
+    }
+
+    #[test]
+    fn export_image_unique_picks_the_next_free_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let desired = tmp.path().join("a_cut.png");
+        let opts = ExportOptions::default();
+
+        let first = export_image_unique(&sample(), &opts, &desired).unwrap();
+        assert_eq!(first.path, desired);
+        let second = export_image_unique(&sample(), &opts, &desired).unwrap();
+        assert_eq!(second.path, tmp.path().join("a_cut_1.png"));
+        // Un hueco: `_1` ocupado, `_2` libre.
+        let third = export_image_unique(&sample(), &opts, &desired).unwrap();
+        assert_eq!(third.path, tmp.path().join("a_cut_2.png"));
+        assert!(first.path.is_file() && second.path.is_file() && third.path.is_file());
+    }
+
+    #[test]
+    fn export_image_unique_keeps_foreign_files_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let desired = tmp.path().join("a_cut.png");
+        std::fs::write(&desired, b"de otro programa").unwrap();
+        std::fs::write(tmp.path().join("a_cut_1.png"), b"otro mas").unwrap();
+
+        let report = export_image_unique(&sample(), &ExportOptions::default(), &desired).unwrap();
+        assert_eq!(report.path, tmp.path().join("a_cut_2.png"));
+        assert_eq!(std::fs::read(&desired).unwrap(), b"de otro programa");
+        assert_eq!(
+            std::fs::read(tmp.path().join("a_cut_1.png")).unwrap(),
+            b"otro mas"
+        );
     }
 }

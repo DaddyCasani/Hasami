@@ -16,7 +16,7 @@ use hasami_core::{
     models::{DownloadProgress, ModelStatus},
     pipeline::{
         cut::{Background, CutOptions, CutSession},
-        export::{ExportFormat, ExportOptions, export_image, resolve_output_path},
+        export::{ExportFormat, ExportOptions, export_image_unique, resolve_output_path},
         upscale::{OnnxUpscaler, UpscaleOptions, Upscaler},
         vectorize::{VectorizeOptions, VectorizePreset, Vectorizer, VtracerVectorizer},
     },
@@ -110,10 +110,16 @@ struct CutArgs {
     /// Imagen de entrada, o carpeta (procesa todos los jpg/jpeg/png/webp que contenga).
     input: PathBuf,
 
-    /// Archivo de salida, o carpeta si ya existe / termina en `/`. Por defecto
-    /// `<nombre>_cut.<ext>` junto al original. Nunca sobrescribe el original.
-    #[arg(short, long = "out")]
+    /// Archivo de salida (solo con una imagen de entrada; para carpetas usa --out-dir).
+    /// Por defecto `<nombre>_cut.<ext>` junto al original. Nunca sobrescribe nada: si el
+    /// archivo existe se usa `_1`, `_2`...
+    #[arg(short, long = "out", conflicts_with = "out_dir")]
     out: Option<PathBuf>,
+
+    /// Carpeta de salida (se crea si no existe). Sirve para una imagen o para una carpeta de
+    /// entrada. Nunca sobrescribe nada: si un archivo existe se usa `_1`, `_2`...
+    #[arg(long)]
+    out_dir: Option<PathBuf>,
 
     /// Formato de salida. Por defecto se deduce de la extensión de `--out`, o `png`.
     #[arg(short, long, value_enum)]
@@ -277,32 +283,67 @@ fn is_supported_input(path: &Path) -> bool {
         .is_some_and(|e| INPUT_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
-/// Archivo único, o imágenes de una carpeta (sin recursión, ordenadas, ignorando `*_cut.*`
-/// para no reprocesar resultados de ejecuciones anteriores).
-fn collect_inputs(input: &Path) -> Result<Vec<PathBuf>> {
+/// Imágenes encontradas y cuántas se descartaron por ser resultados previos.
+#[derive(Debug, PartialEq, Eq)]
+struct Inputs {
+    files: Vec<PathBuf>,
+    /// Archivos `*_cut.*` ignorados (resultados de ejecuciones anteriores).
+    skipped_results: usize,
+}
+
+/// `true` si `path` está dentro de `dir` (o es `dir`), resolviendo enlaces y `..`.
+fn is_inside(path: &Path, dir: &Path) -> bool {
+    match (path.canonicalize(), dir.canonicalize()) {
+        (Ok(path), Ok(dir)) => path.starts_with(dir),
+        _ => false,
+    }
+}
+
+/// Archivo único, o imágenes de una carpeta (sin recursión, ordenadas).
+///
+/// En modo carpeta se ignoran los `*_cut.*` (para no reprocesar resultados anteriores) y todo lo
+/// que esté dentro de `exclude_dir` (la carpeta de salida, si es distinta de la de entrada).
+fn collect_inputs(input: &Path, exclude_dir: Option<&Path>) -> Result<Inputs> {
     if input.is_file() {
-        return Ok(vec![input.to_path_buf()]);
+        return Ok(Inputs {
+            files: vec![input.to_path_buf()],
+            skipped_results: 0,
+        });
     }
     if !input.is_dir() {
         bail!("`{}` no existe", input.display());
     }
+    let exclude = exclude_dir.filter(|d| !same_dir(d, input));
+
+    let mut skipped_results = 0;
     let mut files: Vec<PathBuf> = std::fs::read_dir(input)
         .with_context(|| format!("no se pudo leer la carpeta `{}`", input.display()))?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.is_file() && is_supported_input(p))
+        .filter(|p| !exclude.is_some_and(|dir| is_inside(p, dir)))
         .filter(|p| {
-            !p.file_stem()
-                .is_some_and(|s| s.to_string_lossy().ends_with(CUT_SUFFIX))
+            let is_result = p
+                .file_stem()
+                .is_some_and(|s| s.to_string_lossy().ends_with(CUT_SUFFIX));
+            skipped_results += usize::from(is_result);
+            !is_result
         })
         .collect();
     files.sort();
     if files.is_empty() {
         bail!(
-            "no hay imágenes jpg/jpeg/png/webp en `{}` (los `*{CUT_SUFFIX}.*` se ignoran)",
+            "no hay imágenes jpg/jpeg/png/webp nuevas en `{}` (los `*{CUT_SUFFIX}.*` se ignoran)",
             input.display()
         );
     }
-    Ok(files)
+    Ok(Inputs {
+        files,
+        skipped_results,
+    })
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Formato de salida: `--format`, o la extensión de `--out` (si es un archivo), o PNG.
@@ -341,29 +382,143 @@ fn determine_format(
     }
 }
 
+/// Plan de trabajo: qué imágenes procesar y cuántos resultados previos se ignoraron.
+#[derive(Debug, PartialEq, Eq)]
+struct Plan {
+    jobs: Vec<Job>,
+    skipped_results: usize,
+}
+
 /// Resuelve (y valida) todas las rutas de salida antes de cargar el modelo.
-fn plan_jobs(args: &CutArgs, format: ExportFormat) -> Result<Vec<Job>> {
-    let inputs = collect_inputs(&args.input)?;
+///
+/// Los destinos son los *deseados*: al escribir, [`export_image_unique`] añade `_1`, `_2`... si
+/// ya existen, de modo que nada se sobrescribe.
+fn plan_jobs(args: &CutArgs, format: ExportFormat) -> Result<Plan> {
     let batch = args.input.is_dir();
 
-    if batch && let Some(out) = &args.out {
-        if out.is_file() {
+    if batch && args.out.is_some() {
+        bail!("con una carpeta de entrada usa --out-dir (--out es para un único archivo)");
+    }
+    if let Some(out) = &args.out {
+        let ends_with_sep = out
+            .as_os_str()
+            .to_string_lossy()
+            .ends_with(std::path::is_separator);
+        if out.is_dir() || ends_with_sep {
             bail!(
-                "con una carpeta de entrada, --out debe ser una carpeta (`{}` es un archivo)",
+                "--out debe ser un archivo (`{}` es una carpeta); para una carpeta usa --out-dir",
                 out.display()
             );
         }
-        std::fs::create_dir_all(out)
-            .with_context(|| format!("no se pudo crear `{}`", out.display()))?;
+    }
+    if let Some(dir) = &args.out_dir {
+        if dir.is_file() {
+            bail!(
+                "--out-dir `{}` es un archivo, no una carpeta",
+                dir.display()
+            );
+        }
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("no se pudo crear `{}`", dir.display()))?;
     }
 
-    inputs
+    let inputs = collect_inputs(&args.input, args.out_dir.as_deref())?;
+    let target = args.out_dir.as_deref().or(args.out.as_deref());
+    let jobs = inputs
+        .files
         .into_iter()
         .map(|input| {
-            let output = resolve_output_path(&input, args.out.as_deref(), CUT_SUFFIX, format)?;
+            let output = resolve_output_path(&input, target, CUT_SUFFIX, format)?;
             Ok(Job { input, output })
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Plan {
+        jobs,
+        skipped_results: inputs.skipped_results,
+    })
+}
+
+/// Resultado de procesar una lista de trabajos.
+#[derive(Debug, Default)]
+struct BatchSummary {
+    total: usize,
+    succeeded: usize,
+    /// Entrada y mensaje de cada fallo.
+    failures: Vec<(PathBuf, String)>,
+}
+
+/// Ejecuta `process` sobre cada trabajo mostrando el progreso `n/total`.
+///
+/// Un fallo no detiene el lote: se anota y se continúa. `announce` imprime (en `err`) qué
+/// imagen se empieza, útil porque cada una puede tardar varios segundos.
+fn run_batch(
+    jobs: &[Job],
+    announce: bool,
+    out: &mut impl Write,
+    err: &mut impl Write,
+    mut process: impl FnMut(&Job) -> Result<hasami_core::pipeline::export::ExportReport>,
+) -> BatchSummary {
+    let total = jobs.len();
+    let mut summary = BatchSummary {
+        total,
+        ..BatchSummary::default()
+    };
+    for (i, job) in jobs.iter().enumerate() {
+        let n = i + 1;
+        if announce {
+            let _ = writeln!(err, "[{n}/{total}] procesando {}", job.input.display());
+        }
+        let started = Instant::now();
+        match process(job) {
+            Ok(report) => {
+                summary.succeeded += 1;
+                let _ = writeln!(
+                    out,
+                    "[{n}/{total}] {} -> {} ({:.1} KiB, {:.2}s)",
+                    job.input.display(),
+                    report.path.display(),
+                    report.bytes as f64 / 1024.0,
+                    started.elapsed().as_secs_f64()
+                );
+            }
+            Err(e) => {
+                // Con una sola imagen el error se muestra una vez, al terminar.
+                if total > 1 {
+                    let _ = writeln!(err, "[{n}/{total}] {}: error: {e:#}", job.input.display());
+                }
+                summary.failures.push((job.input.clone(), format!("{e:#}")));
+            }
+        }
+    }
+    summary
+}
+
+impl BatchSummary {
+    /// Escribe el resumen de errores y devuelve `Err` si algo falló (código de salida != 0).
+    fn finish(&self, err: &mut impl Write) -> Result<()> {
+        if self.failures.is_empty() {
+            return Ok(());
+        }
+        if self.total == 1 {
+            // Con una sola imagen el error ya se mostró: se propaga tal cual.
+            bail!("{}", self.failures[0].1);
+        }
+        let _ = writeln!(
+            err,
+            "\nResumen: {} de {} imágenes procesadas, {} con error:",
+            self.succeeded,
+            self.total,
+            self.failures.len()
+        );
+        for (input, message) in &self.failures {
+            let _ = writeln!(err, "  - {}: {message}", input.display());
+        }
+        bail!(
+            "{} de {} imágenes fallaron",
+            self.failures.len(),
+            self.total
+        );
+    }
 }
 
 fn mib(bytes: u64) -> f64 {
@@ -426,7 +581,15 @@ async fn cmd_cut(config: Config, args: CutArgs) -> Result<()> {
 
     let batch = args.input.is_dir();
     let format = determine_format(args.format, args.out.as_deref(), batch)?;
-    let jobs = plan_jobs(&args, format)?;
+    let Plan {
+        jobs,
+        skipped_results,
+    } = plan_jobs(&args, format)?;
+    if skipped_results > 0 {
+        eprintln!(
+            "Se ignoran {skipped_results} archivos `*{CUT_SUFFIX}.*` (resultados anteriores)."
+        );
+    }
 
     if matches!(manager.status(&entry.id)?, ModelStatus::NotInstalled) {
         let size = entry
@@ -465,43 +628,30 @@ async fn cmd_cut(config: Config, args: CutArgs) -> Result<()> {
         quality: args.quality,
     };
 
-    let total = jobs.len();
-    let mut failures = 0usize;
     let mut backend_in_use = backend;
-    for (i, job) in jobs.iter().enumerate() {
-        let started = Instant::now();
-        let result = (|| -> Result<_> {
-            let img = load_image(&job.input)?;
-            let cut = session.cut(&img, &cut_opts)?;
-            Ok(export_image(&cut, &export_opts, &job.output)?)
-        })();
-        if session.backend() != backend_in_use {
-            backend_in_use = session.backend();
-            eprintln!(
-                "Aviso: WebGPU falló durante la inferencia; se continúa en CPU \
-                 (usa -vv para ver el error)."
-            );
-        }
-        match result {
-            Ok(report) => println!(
-                "[{}/{total}] {} -> {} ({:.1} KiB, {:.2}s)",
-                i + 1,
-                job.input.display(),
-                report.path.display(),
-                report.bytes as f64 / 1024.0,
-                started.elapsed().as_secs_f64()
-            ),
-            Err(e) if total == 1 => return Err(e),
-            Err(e) => {
-                failures += 1;
-                eprintln!("[{}/{total}] {}: error: {e:#}", i + 1, job.input.display());
+    let announce = jobs.len() > 1;
+    let summary = run_batch(
+        &jobs,
+        announce,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+        |job| {
+            let result = (|| -> Result<_> {
+                let img = load_image(&job.input)?;
+                let cut = session.cut(&img, &cut_opts)?;
+                Ok(export_image_unique(&cut, &export_opts, &job.output)?)
+            })();
+            if session.backend() != backend_in_use {
+                backend_in_use = session.backend();
+                eprintln!(
+                    "Aviso: WebGPU falló durante la inferencia; se continúa en CPU \
+                     (usa -vv para ver el error)."
+                );
             }
-        }
-    }
-    if failures > 0 {
-        bail!("{failures} de {total} imágenes fallaron");
-    }
-    Ok(())
+            result
+        },
+    );
+    summary.finish(&mut std::io::stderr())
 }
 
 // ---------------------------------------------------------------------------------------
@@ -784,10 +934,16 @@ mod tests {
     }
 
     fn cut_args(input: &Path) -> CutArgs {
+        cut_args_with(input, &[])
+    }
+
+    fn cut_args_with(input: &Path, extra: &[&str]) -> CutArgs {
+        let mut argv = vec!["hasami", "cut", input.to_str().unwrap()];
+        argv.extend_from_slice(extra);
         let Cli {
             command: Command::Cut(args),
             ..
-        } = Cli::try_parse_from(["hasami", "cut", input.to_str().unwrap()]).unwrap()
+        } = Cli::try_parse_from(argv).unwrap()
         else {
             unreachable!()
         };
@@ -882,20 +1038,55 @@ mod tests {
         std::fs::create_dir(tmp.path().join("sub")).unwrap();
         touch(&tmp.path().join("sub"), "nested.png");
 
-        let names: Vec<String> = collect_inputs(tmp.path())
-            .unwrap()
+        let found = collect_inputs(tmp.path(), None).unwrap();
+        let names: Vec<String> = found
+            .files
             .iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         // Ordenadas, sin recursión, sin otros formatos y sin resultados previos (*_cut.*).
         assert_eq!(names, ["a.jpg", "b.PNG", "c.jpeg", "d.webp"]);
+        assert_eq!(found.skipped_results, 2);
 
         let single = tmp.path().join("e.gif");
-        assert_eq!(collect_inputs(&single).unwrap(), vec![single]);
-        assert!(collect_inputs(&tmp.path().join("nope")).is_err());
+        assert_eq!(collect_inputs(&single, None).unwrap().files, vec![single]);
+        assert!(collect_inputs(&tmp.path().join("nope"), None).is_err());
 
         let empty = tempfile::tempdir().unwrap();
-        assert!(collect_inputs(empty.path()).is_err());
+        assert!(collect_inputs(empty.path(), None).is_err());
+        // Solo resultados previos: nada nuevo que procesar.
+        let only_results = tempfile::tempdir().unwrap();
+        touch(only_results.path(), "a_cut.png");
+        assert!(collect_inputs(only_results.path(), None).is_err());
+    }
+
+    #[test]
+    fn output_folder_contents_are_never_inputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        touch(tmp.path(), "a.png");
+        let out = tmp.path().join("salida");
+        std::fs::create_dir(&out).unwrap();
+        touch(&out, "previo.png");
+
+        let names = |inputs: Inputs| -> Vec<String> {
+            inputs
+                .files
+                .iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(
+            names(collect_inputs(tmp.path(), Some(&out)).unwrap()),
+            ["a.png"]
+        );
+
+        // Si la carpeta de salida es la propia de entrada no se excluye nada.
+        assert_eq!(
+            names(collect_inputs(tmp.path(), Some(tmp.path())).unwrap()),
+            ["a.png"]
+        );
+        assert!(is_inside(&out.join("previo.png"), &out));
+        assert!(!is_inside(&tmp.path().join("a.png"), &out));
     }
 
     #[test]
@@ -931,10 +1122,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         touch(tmp.path(), "a.jpg");
         touch(tmp.path(), "b.png");
+        touch(tmp.path(), "b_cut.png"); // resultado previo: se ignora
         let args = cut_args(tmp.path());
-        let jobs = plan_jobs(&args, ExportFormat::Webp).unwrap();
+        let plan = plan_jobs(&args, ExportFormat::Webp).unwrap();
+        assert_eq!(plan.skipped_results, 1);
         assert_eq!(
-            jobs,
+            plan.jobs,
             vec![
                 Job {
                     input: tmp.path().join("a.jpg"),
@@ -949,25 +1142,293 @@ mod tests {
     }
 
     #[test]
-    fn plans_jobs_into_output_folder_and_never_onto_originals() {
+    fn plans_jobs_into_out_dir_and_never_onto_originals() {
         let tmp = tempfile::tempdir().unwrap();
         touch(tmp.path(), "a.png");
-        let mut args = cut_args(tmp.path());
-        args.out = Some(tmp.path().join("resultados"));
-        let jobs = plan_jobs(&args, ExportFormat::Png).unwrap();
-        assert_eq!(jobs[0].output, tmp.path().join("resultados/a_cut.png"));
-        assert!(tmp.path().join("resultados").is_dir());
+        let dir = tmp.path().join("resultados");
+        let args = cut_args_with(tmp.path(), &["--out-dir", dir.to_str().unwrap()]);
+        let plan = plan_jobs(&args, ExportFormat::Png).unwrap();
+        assert_eq!(plan.jobs[0].output, dir.join("a_cut.png"));
+        assert!(dir.is_dir(), "--out-dir se crea");
 
-        // Archivo único con --out apuntando al propio original: error.
+        // --out apuntando al propio original: error.
         let input = tmp.path().join("a.png");
-        let mut args = cut_args(&input);
-        args.out = Some(input);
+        let args = cut_args_with(&input, &["--out", input.to_str().unwrap()]);
         assert!(plan_jobs(&args, ExportFormat::Png).is_err());
+    }
 
-        // Carpeta de entrada con --out que es un archivo: error.
-        let mut args = cut_args(tmp.path());
-        args.out = Some(tmp.path().join("a.png"));
+    #[test]
+    fn out_and_out_dir_have_distinct_roles() {
+        let tmp = tempfile::tempdir().unwrap();
+        touch(tmp.path(), "a.png");
+        let file = tmp.path().join("a.png");
+        let dir = tmp.path().join("d");
+        std::fs::create_dir(&dir).unwrap();
+
+        // No se pueden combinar.
+        assert!(
+            Cli::try_parse_from(["hasami", "cut", "x.png", "--out", "a", "--out-dir", "b"])
+                .is_err()
+        );
+        // --out con una carpeta de entrada: error (usa --out-dir).
+        let args = cut_args_with(tmp.path(), &["--out", "todo.png"]);
         assert!(plan_jobs(&args, ExportFormat::Png).is_err());
+        // --out que es una carpeta: error (usa --out-dir).
+        let args = cut_args_with(&file, &["--out", dir.to_str().unwrap()]);
+        assert!(plan_jobs(&args, ExportFormat::Png).is_err());
+        // --out-dir que es un archivo: error.
+        let args = cut_args_with(tmp.path(), &["--out-dir", file.to_str().unwrap()]);
+        assert!(plan_jobs(&args, ExportFormat::Png).is_err());
+        // --out con un archivo y una sola imagen: bien.
+        let args = cut_args_with(&file, &["--out", dir.join("x.png").to_str().unwrap()]);
+        assert_eq!(
+            plan_jobs(&args, ExportFormat::Png).unwrap().jobs[0].output,
+            dir.join("x.png")
+        );
+    }
+
+    // --- run_batch: progreso, continuar tras errores, resumen ---------------------------------
+
+    fn job(name: &str) -> Job {
+        Job {
+            input: PathBuf::from(name),
+            output: PathBuf::from(format!("{name}.out")),
+        }
+    }
+
+    fn fake_report(path: &str) -> hasami_core::pipeline::export::ExportReport {
+        hasami_core::pipeline::export::ExportReport {
+            path: PathBuf::from(path),
+            format: ExportFormat::Png,
+            bytes: 2048,
+        }
+    }
+
+    #[test]
+    fn batch_reports_progress_continues_after_errors_and_summarizes() {
+        let jobs = [job("a.png"), job("rota.png"), job("c.png")];
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let summary = run_batch(&jobs, true, &mut out, &mut err, |job| {
+            if job.input.to_str() == Some("rota.png") {
+                bail!("imagen corrupta")
+            }
+            Ok(fake_report(job.output.to_str().unwrap()))
+        });
+        let (out, err) = (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        );
+
+        assert_eq!((summary.total, summary.succeeded), (3, 2));
+        assert_eq!(summary.failures.len(), 1);
+        // Progreso n/total antes de cada imagen y resultado de las correctas.
+        assert!(err.contains("[1/3] procesando a.png") && err.contains("[3/3] procesando c.png"));
+        assert!(
+            out.contains("[1/3] a.png -> a.png.out") && out.contains("[3/3] c.png -> c.png.out")
+        );
+        assert!(!out.contains("rota.png"));
+        assert!(err.contains("[2/3] rota.png: error: imagen corrupta"));
+
+        // El resumen lista los fallos y el resultado es un error (código de salida != 0).
+        let mut summary_text = Vec::new();
+        let result = summary.finish(&mut summary_text);
+        let text = String::from_utf8(summary_text).unwrap();
+        assert!(
+            text.contains("2 de 3 imágenes procesadas, 1 con error"),
+            "{text}"
+        );
+        assert!(text.contains("- rota.png: imagen corrupta"), "{text}");
+        assert_eq!(result.unwrap_err().to_string(), "1 de 3 imágenes fallaron");
+    }
+
+    #[test]
+    fn batch_without_failures_is_ok_and_single_failure_propagates_the_error() {
+        let ok = run_batch(
+            &[job("a.png")],
+            false,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            |j| Ok(fake_report(j.output.to_str().unwrap())),
+        );
+        assert!(ok.finish(&mut Vec::new()).is_ok());
+
+        let mut err = Vec::new();
+        let single = run_batch(&[job("a.png")], false, &mut Vec::new(), &mut err, |_| {
+            bail!("no se pudo abrir")
+        });
+        assert!(err.is_empty(), "un solo error no se duplica en el log");
+        assert_eq!(
+            single.finish(&mut Vec::new()).unwrap_err().to_string(),
+            "no se pudo abrir"
+        );
+    }
+
+    // --- `hasami cut` de extremo a extremo con un modelo ONNX sintético (sin descargas) ------
+
+    /// Entorno aislado con un modelo `probe` (ONNX mínimo en memoria) como único del catálogo.
+    fn probe_config(root: &Path) -> Config {
+        use hasami_core::{models::Dtype, probe::mean_over_channels};
+
+        let mut config = Config::with_data_dir(root.join("data"));
+        config.device = Device::Cpu;
+        std::fs::create_dir_all(&config.models_dir).unwrap();
+        std::fs::write(
+            config.model_path("probe.onnx"),
+            mean_over_channels(32, 32, Dtype::Fp32, Dtype::Fp32),
+        )
+        .unwrap();
+        std::fs::create_dir_all(config.catalog_override_path().parent().unwrap()).unwrap();
+        std::fs::write(
+            config.catalog_override_path(),
+            r#"{"schema_version": 2, "models": [{
+                "id": "probe", "task": "background_removal", "license": "MIT",
+                "commercial_use": true, "default": true, "repo": "local/probe",
+                "file_name": "probe.onnx", "revision": "local",
+                "download_url": "TODO_VERIFY_URL", "sha256": "TODO_VERIFY_SHA256",
+                "input_size": [32, 32], "mean": [0, 0, 0], "std": [1, 1, 1],
+                "output": "probability", "dtype": {"input": "fp32", "output": "fp32"}
+            }]}"#,
+        )
+        .unwrap();
+        config
+    }
+
+    /// 64x48: rectángulo blanco sobre fondo negro.
+    fn write_subject(path: &Path) {
+        let mut img = image::RgbImage::new(64, 48);
+        for y in 10..30 {
+            for x in 16..48 {
+                img.put_pixel(x, y, image::Rgb([255, 255, 255]));
+            }
+        }
+        img.save(path).unwrap();
+    }
+
+    fn run_cut(config: &Config, input: &Path, extra: &[&str]) -> Result<()> {
+        let args = cut_args_with(input, extra);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(cmd_cut(config.clone(), args))
+    }
+
+    fn file_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_file())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn batch_ignores_previous_results_and_never_overwrites() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = probe_config(tmp.path());
+        let photos = tmp.path().join("fotos");
+        std::fs::create_dir(&photos).unwrap();
+        write_subject(&photos.join("a.png"));
+        write_subject(&photos.join("b.jpg"));
+        std::fs::write(photos.join("notas.txt"), b"no es imagen").unwrap();
+        // Un resultado previo de otro momento: no debe procesarse ni tocarse.
+        std::fs::write(photos.join("vieja_cut.png"), b"resultado anterior").unwrap();
+
+        run_cut(&config, &photos, &[]).unwrap();
+        assert_eq!(
+            file_names(&photos),
+            [
+                "a.png",
+                "a_cut.png",
+                "b.jpg",
+                "b_cut.png",
+                "notas.txt",
+                "vieja_cut.png"
+            ]
+        );
+        assert_eq!(
+            std::fs::read(photos.join("vieja_cut.png")).unwrap(),
+            b"resultado anterior"
+        );
+        let first = std::fs::read(photos.join("a_cut.png")).unwrap();
+        assert!(first.starts_with(b"\x89PNG"));
+
+        // Segunda pasada: los `*_cut.png` (incluidos los recién creados) se ignoran como
+        // entrada y los resultados nuevos no pisan a los anteriores.
+        run_cut(&config, &photos, &[]).unwrap();
+        assert_eq!(
+            file_names(&photos),
+            [
+                "a.png",
+                "a_cut.png",
+                "a_cut_1.png",
+                "b.jpg",
+                "b_cut.png",
+                "b_cut_1.png",
+                "notas.txt",
+                "vieja_cut.png"
+            ]
+        );
+        assert_eq!(std::fs::read(photos.join("a_cut.png")).unwrap(), first);
+        assert_eq!(
+            std::fs::read(photos.join("vieja_cut.png")).unwrap(),
+            b"resultado anterior"
+        );
+    }
+
+    #[test]
+    fn batch_with_out_dir_writes_there_and_does_not_overwrite_between_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = probe_config(tmp.path());
+        let photos = tmp.path().join("fotos");
+        std::fs::create_dir(&photos).unwrap();
+        write_subject(&photos.join("a.png"));
+        let out = photos.join("recortes"); // dentro de la carpeta de entrada
+        let out_arg = out.to_str().unwrap();
+
+        run_cut(&config, &photos, &["--out-dir", out_arg]).unwrap();
+        run_cut(&config, &photos, &["--out-dir", out_arg]).unwrap();
+        assert_eq!(
+            file_names(&photos),
+            ["a.png"],
+            "nada junto a los originales"
+        );
+        assert_eq!(file_names(&out), ["a_cut.png", "a_cut_1.png"]);
+    }
+
+    #[test]
+    fn batch_continues_after_a_failure_and_exits_with_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = probe_config(tmp.path());
+        let photos = tmp.path().join("fotos");
+        std::fs::create_dir(&photos).unwrap();
+        write_subject(&photos.join("a.png"));
+        std::fs::write(photos.join("b_rota.png"), b"esto no es un png").unwrap();
+        write_subject(&photos.join("c.png"));
+
+        let err = run_cut(&config, &photos, &[]).unwrap_err();
+        assert_eq!(err.to_string(), "1 de 3 imágenes fallaron");
+        // Las buenas se procesaron, antes y después de la rota.
+        assert_eq!(
+            file_names(&photos),
+            ["a.png", "a_cut.png", "b_rota.png", "c.png", "c_cut.png"]
+        );
+    }
+
+    #[test]
+    fn single_image_with_existing_output_gets_a_numbered_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = probe_config(tmp.path());
+        let input = tmp.path().join("x.png");
+        write_subject(&input);
+        let out = tmp.path().join("resultado.png");
+        std::fs::write(&out, b"importante").unwrap();
+
+        run_cut(&config, &input, &["--out", out.to_str().unwrap()]).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"importante");
+        assert!(tmp.path().join("resultado_1.png").is_file());
     }
 
     #[test]

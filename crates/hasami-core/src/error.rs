@@ -81,6 +81,9 @@ pub enum HasamiError {
     #[error("la ruta de salida `{0}` es el propio archivo original; elige otra con --out")]
     OutputIsInput(PathBuf),
 
+    #[error("el archivo de salida `{0}` ya existe y no se sobrescribe")]
+    OutputExists(PathBuf),
+
     #[error("salida inesperada del modelo: {0}")]
     ModelOutput(String),
 

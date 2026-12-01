@@ -17,7 +17,8 @@ pub mod error;
 pub mod imageio;
 pub mod models;
 pub mod pipeline;
-pub(crate) mod probe;
+#[doc(hidden)]
+pub mod probe;
 pub mod runtime;
 
 pub use config::{Config, Device};
