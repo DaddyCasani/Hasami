@@ -90,6 +90,20 @@ Reglas de salida:
 - **Los colores se convierten a sRGB al cargar.** Si la entrada trae un perfil ICC distinto de sRGB (Display P3, Adobe RGB, un perfil de grises...), sus píxeles se convierten a sRGB con [moxcms](https://crates.io/crates/moxcms) (Rust puro) antes de procesar. Un perfil equivalente a sRGB deja los píxeles intactos, y una imagen sin perfil se asume sRGB. Se soportan perfiles RGB y de grises. Si el perfil no se puede leer o es de un tipo no soportado (CMYK, Lab, datos corruptos), Hasami muestra un aviso y continúa asumiendo sRGB. Las imágenes convertidas se procesan a 8 bits por canal.
 - **No se escriben metadatos en la salida.** Los archivos se codifican a partir de los píxeles, así que el EXIF, la ubicación GPS, el XMP y los perfiles ICC del original nunca se copian. Junto con el punto anterior, el resultado es siempre sRGB sin perfil incrustado.
 
+### `hasami process`
+
+```text
+hasami process <ENTRADA> [--cut] [--upscale 2|4] [--trim] [--bg ...] [--format png|webp] ...
+```
+
+Encadena varios pasos de una vez: la imagen se decodifica una sola vez y no se escribe ningún archivo intermedio. Se necesita al menos `--cut` o `--upscale`. Acepta las opciones de `cut` (`--decontaminate`, `--shrink`, `--feather`, `--trim`, `--padding`, `--bg`, `--model`) y de `upscale` (`--upscale-model`, `--tile`, `--overlap`, `--alpha-mode`, `--model-path`); las opciones de un paso que no se pide se rechazan en lugar de ignorarse. Los resultados se escriben como `<nombre>_processed.<ext>`. Las reglas de lote son las de `cut`: no se sobrescribe nada, nunca se toman como entrada `*_cut.*`, `*_preview.*`, `*_x2.*`, `*_x4.*` ni `*_processed.*`, y los fallos se listan en un resumen.
+
+El orden es fijo, y es el único que da buenos resultados:
+
+1. **Recorte a la resolución original.** Los modelos de segmentación trabajan sobre una copia reducida de todos modos, así que una entrada más grande solo cuesta tiempo, y recortar primero evita que el escalador gaste esfuerzo en píxeles que se descartan.
+2. **Descontaminar antes de escalar.** Los colores del borde se reparan cuando el halo mide uno o dos píxeles; tras un escalado 4x serían 4-8 píxeles que la red afilaría fielmente en el resultado.
+3. **Escalar RGB y alfa, y después recortar y exportar.** La máscara se escala junto con los colores para que sigan alineados, el recorte (`--trim`) va al final sobre los píxeles definitivos para que el margen sea exacto, y `--bg` se compone después del escalado para que la red nunca vea un color plano que pueda confundir con contenido.
+
 ### Otros comandos
 
 ```bash

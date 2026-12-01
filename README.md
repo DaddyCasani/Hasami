@@ -90,6 +90,20 @@ Output rules:
 - **Colors are converted to sRGB on load.** If the input carries an ICC profile that is not sRGB (Display P3, Adobe RGB, a gray profile...), its pixels are converted to sRGB with [moxcms](https://crates.io/crates/moxcms) (pure Rust) before processing. A profile that is equivalent to sRGB leaves the pixels untouched, and an image without a profile is assumed to be sRGB. RGB and gray profiles are supported. If the profile cannot be read or is of an unsupported kind (CMYK, Lab, corrupt data), Hasami prints a warning and continues assuming sRGB. Converted images are processed at 8 bits per channel.
 - **No metadata is written to the output.** Files are encoded from raw pixels, so EXIF, GPS location, XMP and ICC profiles from the original are never copied. Together with the previous point, the result is always plain sRGB with no embedded profile.
 
+### `hasami process`
+
+```text
+hasami process <INPUT> [--cut] [--upscale 2|4] [--trim] [--bg ...] [--format png|webp] ...
+```
+
+Runs several steps in one go, so the image is decoded once and no intermediate file is written. At least one of `--cut` or `--upscale` is required. It accepts the flags of `cut` (`--decontaminate`, `--shrink`, `--feather`, `--trim`, `--padding`, `--bg`, `--model`) and of `upscale` (`--upscale-model`, `--tile`, `--overlap`, `--alpha-mode`, `--model-path`); flags of a step that is not requested are rejected instead of ignored. Results are written as `<name>_processed.<ext>`. Batch rules are those of `cut`: nothing is overwritten, `*_cut.*`, `*_preview.*`, `*_x2.*`, `*_x4.*` and `*_processed.*` are never taken as input, and failures are listed in a summary.
+
+The order is fixed, and it is the only one that gives good results:
+
+1. **Cut at the original resolution.** The segmentation models work on a downscaled copy anyway, so a larger input only costs time, and cutting first means the upscaler never spends effort on pixels that are thrown away.
+2. **Decontaminate before upscaling.** The edge colors are repaired while the halo is still one or two pixels wide; after a 4x upscale it would be a 4-8 pixel band that the network would faithfully sharpen into the result.
+3. **Upscale RGB and alpha, then trim and export.** The mask is scaled together with the colors so both stay aligned, trimming is done last on the final pixels so the padding is exact, and `--bg` is composited after the upscale so the network never sees a flat color it could misread as content.
+
 ### Other commands
 
 ```bash
