@@ -4,15 +4,27 @@ use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 use clap::Args;
-use hasami_core::pipeline::analyze::{Analysis, ImageKind, Reason, analyze};
+use hasami_core::pipeline::analyze::{
+    Analysis, AnalyzeThresholds, ImageKind, Reason, analyze_with,
+};
 use hasami_core::pipeline::vectorize::VectorizePreset;
 
-use crate::{i18n::t, load_image};
+use crate::{calibrate_cmd, i18n::t, load_image};
 
 #[derive(Debug, Args)]
 pub struct AnalyzeArgs {
-    /// Image to analyze (a single file).
+    /// Image to analyze, or a folder of images when `--labels` is given.
     pub input: PathBuf,
+
+    /// CSV file (`file,kind`) with your own label for each image of the folder. Instead of one
+    /// report, prints the accuracy, a confusion matrix and the images that were misclassified.
+    #[arg(long, value_name = "CSV")]
+    pub labels: Option<PathBuf>,
+
+    /// JSON file with `AnalyzeThresholds` (any subset; the rest keep their defaults) to try other
+    /// thresholds without recompiling.
+    #[arg(long, value_name = "JSON")]
+    pub thresholds: Option<PathBuf>,
 
     /// Print the result as JSON (keys are always in English) instead of text.
     #[arg(long)]
@@ -20,11 +32,21 @@ pub struct AnalyzeArgs {
 }
 
 pub fn run(args: AnalyzeArgs) -> Result<()> {
+    let thresholds = match &args.thresholds {
+        Some(path) => calibrate_cmd::load_thresholds(path)?,
+        None => AnalyzeThresholds::default(),
+    };
+    if let Some(labels) = &args.labels {
+        return calibrate_cmd::run(&args.input, labels, &thresholds, args.json);
+    }
     if args.input.is_dir() {
-        bail!(t!("analyze.err_not_file", path = args.input.display()));
+        bail!(t!(
+            "analyze.err_folder_needs_labels",
+            path = args.input.display()
+        ));
     }
     let img = load_image(&args.input)?.to_rgba8();
-    let analysis = analyze(&img);
+    let analysis = analyze_with(&img, &thresholds);
     if args.json {
         println!("{}", to_json(&args.input, &analysis)?);
     } else {
@@ -280,6 +302,14 @@ fn print_report(path: &std::path::Path, a: &Analysis) {
     println!(
         "  {}",
         t!(
+            "analyze.stat.gradient",
+            soft = pct(s.soft_gradient_ratio),
+            blockiness = format!("{:.2}", s.jpeg_blockiness)
+        )
+    );
+    println!(
+        "  {}",
+        t!(
             "analyze.stat.noise",
             value = format!("{:.1}", s.noise_level)
         )
@@ -317,7 +347,11 @@ mod tests {
     #[test]
     fn every_reason_code_has_a_localized_text() {
         // Candidates give `close_call` the kind names it prints.
-        let analysis = analyze(&RgbaImage::from_pixel(32, 32, Rgba([10, 20, 30, 255])));
+        let analysis = hasami_core::pipeline::analyze::analyze(&RgbaImage::from_pixel(
+            32,
+            32,
+            Rgba([10, 20, 30, 255]),
+        ));
         let mut analysis = analysis;
         analysis.candidates = vec![
             hasami_core::pipeline::analyze::Candidate {
@@ -385,7 +419,7 @@ mod tests {
     #[test]
     fn json_keys_are_english_and_include_the_path() {
         let img = RgbaImage::from_pixel(32, 32, Rgba([255, 0, 0, 255]));
-        let analysis = analyze(&img);
+        let analysis = hasami_core::pipeline::analyze::analyze(&img);
         let json = to_json(std::path::Path::new("in.png"), &analysis).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         for key in [
@@ -405,13 +439,15 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_directory() {
+    fn a_folder_needs_labels() {
         let dir = tempfile::tempdir().unwrap();
         let err = run(AnalyzeArgs {
             input: dir.path().to_path_buf(),
+            labels: None,
+            thresholds: None,
             json: false,
         })
         .unwrap_err();
-        assert!(err.to_string().contains("not a file"));
+        assert!(err.to_string().contains("--labels"));
     }
 }

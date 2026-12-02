@@ -8,6 +8,7 @@
 //! ```
 
 pub mod analyze;
+pub mod calibration;
 pub mod cut;
 pub mod export;
 pub mod preview;

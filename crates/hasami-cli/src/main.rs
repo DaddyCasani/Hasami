@@ -1,6 +1,7 @@
 //! `hasami` binary: CLI on top of `hasami-core` and `hasami-mcp`.
 
 mod analyze_cmd;
+mod calibrate_cmd;
 mod errors;
 mod i18n;
 mod process_cmd;
