@@ -51,7 +51,7 @@ impl From<PresetArg> for VectorizePreset {
 }
 
 /// Tracing flags shared by `vectorize` and `process --vectorize`.
-#[derive(Debug, Args, Clone, Default)]
+#[derive(Debug, Args, Clone, Default, PartialEq, Eq)]
 pub struct VectorTuning {
     /// Number of colors in the SVG, 2 to 256 (default depends on the preset: logo 8, flat 24,
     /// photo-poster 16; pixelart keeps its exact colors). The lineart preset is always black and
@@ -103,6 +103,13 @@ pub struct VectorizeArgs {
 
     #[command(flatten)]
     pub tuning: VectorTuning,
+}
+
+impl VectorTuning {
+    /// True when no tracing flag was given (used to reject them without `--vectorize`).
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// The `.svg` check for `--out`.

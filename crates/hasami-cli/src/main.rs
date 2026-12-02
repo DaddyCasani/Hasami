@@ -2511,6 +2511,165 @@ mod tests {
     }
 
     #[test]
+    fn process_vectorize_runs_cut_then_upscale_then_traces() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = probe_config(tmp.path());
+        install_upscale_model(&config);
+        let input = tmp.path().join("s.png");
+        write_subject(&input);
+        let path = input.to_str().unwrap();
+
+        run_command(
+            &config,
+            &[
+                "process",
+                path,
+                "--cut",
+                "--upscale",
+                "4",
+                "--vectorize",
+                "logo",
+            ],
+        )
+        .unwrap();
+        // Only the SVG is written: no raster result.
+        assert_eq!(file_names(tmp.path()), ["s.png", "s_vector.svg"]);
+        let svg = std::fs::read_to_string(tmp.path().join("s_vector.svg")).unwrap();
+        // The size is that of the upscaled picture and the black background is gone.
+        assert!(svg.contains("viewBox=\"0 0 256 192\""), "{svg}");
+        assert!(svg.contains("#ffffff"), "{svg}");
+        assert!(
+            !svg.contains("#000000"),
+            "the cut background must not be traced: {svg}"
+        );
+
+        // Never overwrites.
+        run_command(&config, &["process", path, "--cut", "--vectorize", "logo"]).unwrap();
+        let second = std::fs::read_to_string(tmp.path().join("s_vector_1.svg")).unwrap();
+        assert!(second.contains("viewBox=\"0 0 64 48\""), "{second}");
+        assert!(tmp.path().join("s_vector.svg").exists());
+    }
+
+    #[test]
+    fn process_vectorize_alone_traces_the_image_as_given() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = probe_config(tmp.path());
+        let input = tmp.path().join("s.png");
+        write_subject(&input);
+        let out = tmp.path().join("x.svg");
+
+        run_command(
+            &config,
+            &[
+                "process",
+                input.to_str().unwrap(),
+                "--vectorize",
+                "flat",
+                "--colors",
+                "4",
+                "-o",
+                out.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let svg = std::fs::read_to_string(&out).unwrap();
+        // Nothing was cut, so the black background is traced too.
+        assert!(svg.contains("#000000") && svg.contains("#ffffff"), "{svg}");
+    }
+
+    #[test]
+    fn process_vectorize_rejects_flags_that_would_be_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = probe_config(tmp.path());
+        let input = tmp.path().join("s.png");
+        write_subject(&input);
+        let path = input.to_str().unwrap();
+        let fails = |argv: &[&str]| {
+            let mut full = vec!["process", path];
+            full.extend_from_slice(argv);
+            let err = run_command(&config, &full).unwrap_err().to_string();
+            assert_eq!(file_names(tmp.path()), ["s.png"], "{argv:?} wrote files");
+            err
+        };
+
+        for flag in [
+            &["--format", "webp"][..],
+            &["--quality", "80"],
+            &["--speed", "4"],
+        ] {
+            let mut argv = vec!["--vectorize", "logo"];
+            argv.extend_from_slice(flag);
+            assert!(fails(&argv).contains("do not apply with --vectorize"));
+        }
+        assert!(fails(&["--vectorize", "logo", "-o", "x.png"]).contains(".svg"));
+        // Tracing flags need --vectorize.
+        for flag in [
+            &["--colors", "8"][..],
+            &["--precision", "1"],
+            &["--smooth"],
+            &["--despeckle", "5"],
+            &["--max-size-kb", "10"],
+            &["--force"],
+        ] {
+            let mut argv = vec!["--cut"];
+            argv.extend_from_slice(flag);
+            assert!(
+                fails(&argv).contains("only apply together with --vectorize"),
+                "{flag:?}"
+            );
+        }
+        // --vectorize is an action on its own, but an unknown preset is a parse error.
+        assert!(Cli::try_parse_from(["hasami", "process", path, "--vectorize", "nope"]).is_err());
+        assert!(fails(&[]).contains("Nothing to do"));
+    }
+
+    #[test]
+    fn process_vectorize_follows_the_batch_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = probe_config(tmp.path());
+        let dir = tmp.path().join("in");
+        std::fs::create_dir(&dir).unwrap();
+        write_subject(&dir.join("a.png"));
+        // A noisy "photo" that the analysis refuses.
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        image::RgbImage::from_fn(96, 96, |_, _| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            image::Rgb([state as u8, (state >> 8) as u8, (state >> 16) as u8])
+        })
+        .save(dir.join("photo.png"))
+        .unwrap();
+        for stale in [
+            "a_cut.png",
+            "a_preview.png",
+            "a_vector.svg",
+            "a_processed.png",
+        ] {
+            std::fs::write(dir.join(stale), b"previous result").unwrap();
+        }
+
+        let err = run_command(
+            &config,
+            &["process", dir.to_str().unwrap(), "--vectorize", "logo"],
+        )
+        .unwrap_err()
+        .to_string();
+        // The good image was processed, the photo is reported, nothing stale was touched.
+        assert!(err.contains("1 of 2"), "{err}");
+        assert!(
+            dir.join("a_vector_1.svg").exists(),
+            "{:?}",
+            file_names(&dir)
+        );
+        assert!(!file_names(&dir).iter().any(|n| n.starts_with("photo_")));
+        assert_eq!(
+            std::fs::read(dir.join("a_vector.svg")).unwrap(),
+            b"previous result"
+        );
+    }
+
+    #[test]
     fn process_trims_after_the_upscale_and_paints_the_background_last() {
         use hasami_core::pipeline::cut::subject_bounds;
         let tmp = tempfile::tempdir().unwrap();
