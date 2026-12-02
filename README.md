@@ -85,7 +85,10 @@ The first `cut` downloads the default model automatically if it is missing.
 hasami cut <INPUT> [--out <FILE> | --out-dir <DIR>] [--format png|webp|avif] [--quality 90] [--speed 6]
                    [--decontaminate on|off] [--max-memory 1.5GiB] [--shrink 0] [--feather 0] [--preview]
                    [--trim] [--padding 0] [--bg transparent|#ffffff]
-                   [--model ben2-base] [--device auto|gpu|cpu] [--lang en|es]
+                   [--model ben2-base | --compare <id1,id2,...>]
+                   [--prep none|shadow-lift|auto] [--prep-strength 0.5]
+                   [--method ai|key|auto] [--key-color auto|#000000] [--key-tolerance 0.03] [--key-softness 0.03]
+                   [--device auto|gpu|cpu] [--lang en|es]
 ```
 
 | Option        | Meaning                                                                                  |
@@ -104,14 +107,32 @@ hasami cut <INPUT> [--out <FILE> | --out-dir <DIR>] [--format png|webp|avif] [--
 | `--trim`      | Crop the canvas to the bounding box of the non-transparent pixels                        |
 | `--padding`   | Extra margin in pixels around the subject (requires `--trim`)                            |
 | `--bg`        | `transparent` (default) or a hex color (`#ffffff`, `fff`) to composite onto              |
-| `--model`     | Model id from the catalog. Defaults to the default `background_removal` model            |
+| `--model`     | Model id from the catalog (`ben2-base`, `birefnet-lite`, `isnet-anime`). Defaults to the default `background_removal` model |
+| `--compare`   | Comma-separated list of model ids to run side by side into a single `<name>_compare.png` sheet (white, black, checkerboard columns with model, device, and time per row) |
+| `--prep`      | `none` (default), `shadow-lift` or `auto`: brighten dark areas **only for model input** (`auto` triggers when dark); final cutout preserves original RGB colors |
+| `--prep-strength` | Strength in `0..1` (default `0.5`) for `--prep shadow-lift` / `auto`                |
+| `--method`    | `auto` (default), `ai` or `key`: use AI segmentation, solid-background border keying, or auto-select from border uniformity (always logged) |
+| `--key-color` | Background key color as `auto` (default, robust border median) or hex (`#000000`)       |
+| `--key-tolerance` | Distance tolerance in `0..1` (default `0.03`) for border-connected flood fill in `key` mode |
+| `--key-softness`  | Edge ramp width in `0..1` (default `0.03`) for smooth transitions in `key` mode     |
 | `--device`    | `auto` (default), `gpu` or `cpu`. Also readable from the `HASAMI_DEVICE` variable        |
 | `--lang`      | Interface language, `en` or `es` (see [Language / Idioma](#language--idioma))            |
 
 Output rules:
 
 - **Nothing is ever overwritten**, neither the original nor an earlier result. Without `--out`/`--out-dir`, results are written next to the source as `<name>_cut.<ext>`; if that file already exists the next free name is used (`<name>_cut_1.<ext>`, `_2`, ...). The same applies to `--out`.
-- When scanning a folder (not recursive), files whose name ends in `_cut` are skipped, so previous results are not reprocessed, and nothing inside the `--out-dir` folder is picked up as input. The number of skipped results is reported.
+- When scanning a folder (not recursive), files whose name ends in `_cut`, `_preview`, `_compare`, `_vector`, or `_upscaled` (including numbered variants) are skipped, so previous results are not reprocessed, and nothing inside the `--out-dir` folder is picked up as input. The number of skipped results is reported.
+
+#### When a cutout goes wrong
+
+See [docs/CUT_TIPS.md](docs/CUT_TIPS.md) for the full troubleshooting workflow:
+
+```bash
+hasami analyze character.png
+hasami cut character.png --compare ben2-base,birefnet-lite,isnet-anime --out-dir ./out
+hasami cut dark-subject.jpg --model isnet-anime --prep shadow-lift --preview --out-dir ./out
+hasami cut sprite.png --method key --key-tolerance 0.05 --preview --out-dir ./out
+```
 - Folder mode shows progress as `[n/total]`. A failing image does not stop the batch: errors are listed in a summary at the end and the exit code is non-zero.
 - Formats are detected from file contents, so a `.jpg` that is really a PNG still loads.
 - **EXIF orientation is applied on load**, before any processing, so photos stored sideways by phones and cameras are segmented (and exported) the way you see them. Supported for JPEG, PNG (`eXIf`) and WebP.
@@ -419,7 +440,7 @@ hasami/
 ├── models.json               # Official model catalog (no weights)
 ├── tools/convert_nomos_to_onnx.py  # Dev-only: PyTorch -> ONNX converter (not part of the build)
 ├── docs/CONVERT_MODELS.md    # How the upscaling ONNX is reproduced and published
-├── docs/ANALYZE.md, VECTORIZE.md, FIGMA_CHECKLIST.md  # Heuristics, tracing pipeline, manual Figma test
+├── docs/ANALYZE.md, CUT_TIPS.md, VECTORIZE.md, FIGMA_CHECKLIST.md  # Heuristics, troubleshooting, tracing, Figma test
 ├── crates/
 │   ├── hasami-core/          # Pure engine (no CLI or UI dependency)
 │   │   ├── config.rs         #   OS cache paths, Device (auto/gpu/cpu)
@@ -427,8 +448,9 @@ hasami/
 │   │   ├── models.rs         #   Catalog + ModelManager (streaming download, SHA-256)
 │   │   ├── runtime.rs        #   ONNX Runtime sessions: WebGPU with CPU fallback
 │   │   └── pipeline/
-│   │       ├── cut.rs        #   Preprocess, inference, mask, edge decontamination, trim, background
-│   │       ├── preview.rs    #   White / black / checkerboard preview sheet
+│   │       ├── cut.rs        #   Preprocess, shadow lift, inference, mask, decontamination, trim, background
+│   │       ├── key.rs        #   Border color keying and auto method selection
+│   │       ├── preview.rs    #   White / black / checkerboard preview and compare sheets
 │   │       ├── export.rs     #   PNG/WebP/AVIF export, output path rules
 │   │       ├── upscale.rs    #   Tiled super-resolution, alpha modes, scale 2/4
 │   │       ├── analyze.rs    #   Image statistics and classification
@@ -490,6 +512,7 @@ Models keep their original licenses and are credited in [NOTICE](NOTICE):
 
 - BEN2 Base by Prama LLC (MIT).
 - BiRefNet Lite by ZhengPeng7 (MIT), ONNX export by onnx-community.
+- IS-Net Anime (`isnet-anime`) by SkyTNT (Apache-2.0; training-data copyright/provenance unclarified — see [NOTICE](NOTICE)).
 - 4xNomosUni_span_multijpg by Philip Hofmann (CC-BY-4.0), used for upscaling. Converted to ONNX, no weight changes.
 
 Hasami is built on open source libraries such as ONNX Runtime and Dawn, libwebp, the Rust `image` crate, `rav1e` and `ravif` (AVIF), `moxcms` and [VTracer](https://github.com/visioncortex/vtracer) (vectorization, MIT OR Apache-2.0); see `Cargo.lock` for the full list.
