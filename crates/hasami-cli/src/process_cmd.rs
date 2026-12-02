@@ -17,8 +17,8 @@ use hasami_core::{
 };
 
 use crate::{
-    CutFlags, Done, IoArgs, Plan, announce_skipped, cut_options, determine_format, device_for,
-    download_progress,
+    CutFlags, Done, IoArgs, Plan, PrepArg, announce_skipped, cut_options, determine_format,
+    device_for, download_progress,
     i18n::t,
     load_image, open_cut_session, plan_jobs, run_batch,
     upscale_cmd::{self, EventPrinter, UpscaleTuning, parse_scale},
@@ -82,7 +82,9 @@ impl ProcessArgs {
                 || f.bg != Background::Transparent
                 || f.shrink > 0
                 || f.feather > 0
-                || f.model.is_some())
+                || f.model.is_some()
+                || f.prep != PrepArg::None
+                || (f.prep_strength - 0.5).abs() > 1e-6)
         {
             bail!(t!("process.err_cut_flags_without_cut"));
         }

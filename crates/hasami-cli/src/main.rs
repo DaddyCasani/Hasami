@@ -26,7 +26,7 @@ use hasami_core::{
     imageio::IccOutcome,
     models::{DownloadProgress, ModelStatus},
     pipeline::{
-        cut::{Background, CutOptions, CutSession, composite_over},
+        cut::{Background, CutOptions, CutSession, PrepMode, composite_over},
         export::{
             AVIF_DEFAULT_QUALITY, AVIF_DEFAULT_SPEED, EncoderTuning, ExportFormat, ExportOptions,
             ExportReport, export_image_unique_tuned, resolve_output_path,
@@ -164,6 +164,23 @@ enum Toggle {
     Off,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum PrepArg {
+    None,
+    ShadowLift,
+    Auto,
+}
+
+impl From<PrepArg> for PrepMode {
+    fn from(value: PrepArg) -> Self {
+        match value {
+            PrepArg::None => PrepMode::None,
+            PrepArg::ShadowLift => PrepMode::ShadowLift,
+            PrepArg::Auto => PrepMode::Auto,
+        }
+    }
+}
+
 /// Input and output selection shared by every image command.
 #[derive(Debug, Args)]
 struct IoArgs {
@@ -291,6 +308,15 @@ struct CutFlags {
     /// Background-removal model id (see `hasami models list`). Defaults to the task default.
     #[arg(short, long)]
     model: Option<String>,
+
+    /// Preprocess only the model's input copy to reveal dark subjects (`none`, `shadow-lift`,
+    /// `auto`); the mask is still applied to the original image colors.
+    #[arg(long, value_enum, default_value_t = PrepArg::None)]
+    prep: PrepArg,
+
+    /// Shadow-lift intensity in `0..=1` (used with `--prep shadow-lift` or `--prep auto`).
+    #[arg(long, default_value_t = 0.5, value_parser = parse_unit_f32)]
+    prep_strength: f32,
 }
 
 #[derive(Debug, Args)]
@@ -351,6 +377,17 @@ fn parse_size(s: &str) -> Result<u64, String> {
 
 fn parse_background(s: &str) -> Result<Background, String> {
     s.parse::<Background>().map_err(|e| e.to_string())
+}
+
+fn parse_unit_f32(s: &str) -> Result<f32, String> {
+    let v: f32 = s
+        .trim()
+        .parse()
+        .map_err(|_| format!("`{s}` is not a number in 0..=1"))?;
+    if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+        return Err(format!("`{s}` must be between 0.0 and 1.0"));
+    }
+    Ok(v)
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -911,6 +948,8 @@ fn cut_options(flags: &CutFlags, trim: bool) -> CutOptions {
         shrink: flags.shrink,
         feather: flags.feather,
         max_memory: flags.max_memory,
+        prep: PrepMode::from(flags.prep),
+        prep_strength: flags.prep_strength,
         ..CutOptions::default()
     }
 }
@@ -1681,6 +1720,25 @@ mod tests {
         assert_eq!(a.io.quality, None);
         assert!(!a.flags.trim);
         assert_eq!(a.flags.bg, Background::Transparent);
+        assert_eq!(a.flags.prep, PrepArg::None);
+        assert!((a.flags.prep_strength - 0.5).abs() < 1e-6);
+        assert!(
+            Cli::try_parse_from([
+                "hasami",
+                "cut",
+                "x.png",
+                "--prep",
+                "shadow-lift",
+                "--prep-strength",
+                "0.8"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["hasami", "cut", "x.png", "--prep", "auto"]).is_ok());
+        assert!(Cli::try_parse_from(["hasami", "cut", "x.png", "--prep-strength", "1.2"]).is_err());
+        assert!(
+            Cli::try_parse_from(["hasami", "cut", "x.png", "--prep-strength", "-0.1"]).is_err()
+        );
         assert!(Cli::try_parse_from(["hasami", "cut", "x.png", "--quality", "0"]).is_err());
         assert!(Cli::try_parse_from(["hasami", "cut", "x.png", "--quality", "101"]).is_err());
         assert!(Cli::try_parse_from(["hasami", "cut", "x.png", "--bg", "red"]).is_err());
@@ -3077,6 +3135,10 @@ mod tests {
             ),
             (
                 vec!["process", i, "--upscale", "4", "--bg", "#fff"],
+                "only apply together with --cut",
+            ),
+            (
+                vec!["process", i, "--upscale", "4", "--prep", "shadow-lift"],
                 "only apply together with --cut",
             ),
             (

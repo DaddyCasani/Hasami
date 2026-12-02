@@ -77,6 +77,48 @@ impl FromStr for Background {
     }
 }
 
+/// Preprocessing applied **only** to the copy fed to the segmentation model; the output mask is
+/// always applied to the original image colors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrepMode {
+    /// Pass the original colors unchanged (default).
+    #[default]
+    None,
+    /// Lift dark shadows via a luminance-preserving gamma curve before inference.
+    ShadowLift,
+    /// Apply [`Self::ShadowLift`] when the image is predominantly dark (see [`PrepThresholds`]).
+    Auto,
+}
+
+/// Objective thresholds deciding when [`PrepMode::Auto`] treats an image as predominantly dark.
+///
+/// An image triggers shadow lifting when both its median Rec.709 luminance is below
+/// `max_median_luma` (at least half the pixels lie in the shadows) and its overall mean luminance
+/// is below `max_mean_luma`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PrepThresholds {
+    /// Maximum mean Rec.709 luminance in `[0, 1]` to count as predominantly dark.
+    pub max_mean_luma: f64,
+    /// Maximum median Rec.709 luminance in `[0, 1]` to count as predominantly dark.
+    pub max_median_luma: f64,
+}
+
+impl Default for PrepThresholds {
+    fn default() -> Self {
+        Self {
+            max_mean_luma: 0.35,
+            max_median_luma: 0.25,
+        }
+    }
+}
+
+/// Luminance summary used by [`PrepMode::Auto`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LumaStats {
+    pub mean_luma: f64,
+    pub median_luma: f64,
+}
+
 /// Background-removal options (independent of the model).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CutOptions {
@@ -98,6 +140,12 @@ pub struct CutOptions {
     /// Memory budget in bytes for the edge decontamination (image included). Above it the image
     /// is processed in horizontal bands ([`decontaminate_with_limit`]).
     pub max_memory: u64,
+    /// Preprocessing applied only to the model input copy (`none`, `shadow-lift` or `auto`).
+    pub prep: PrepMode,
+    /// Strength of shadow lifting in `[0.0, 1.0]` (gamma = `1.0 + 2.0 * strength`).
+    pub prep_strength: f32,
+    /// Thresholds used by [`PrepMode::Auto`].
+    pub prep_thresholds: PrepThresholds,
 }
 
 impl Default for CutOptions {
@@ -111,6 +159,9 @@ impl Default for CutOptions {
             shrink: 0,
             feather: 0,
             max_memory: DEFAULT_MAX_MEMORY,
+            prep: PrepMode::None,
+            prep_strength: 0.5,
+            prep_thresholds: PrepThresholds::default(),
         }
     }
 }
@@ -679,6 +730,107 @@ pub fn composite_over(img: &RgbaImage, color: [u8; 3]) -> RgbaImage {
     out
 }
 
+/// Computes mean and median Rec.709 luminance in `[0, 1]` over the RGB pixels of `input`.
+pub fn compute_luma_stats(input: &DynamicImage) -> LumaStats {
+    let rgb = input.to_rgb8();
+    let n = rgb.pixels().len();
+    if n == 0 {
+        return LumaStats {
+            mean_luma: 0.0,
+            median_luma: 0.0,
+        };
+    }
+    let mut hist = [0u64; 256];
+    let mut sum = 0.0f64;
+    for p in rgb.pixels() {
+        let y = (0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]))
+            / 255.0;
+        sum += y;
+        let bin = (y * 255.0).round().clamp(0.0, 255.0) as usize;
+        hist[bin] += 1;
+    }
+    let half = (n as u64).div_ceil(2);
+    let mut acc = 0u64;
+    let mut median_bin = 0usize;
+    for (bin, &count) in hist.iter().enumerate() {
+        acc += count;
+        if acc >= half {
+            median_bin = bin;
+            break;
+        }
+    }
+    LumaStats {
+        mean_luma: sum / n as f64,
+        median_luma: median_bin as f64 / 255.0,
+    }
+}
+
+/// `true` when `stats` satisfies [`PrepThresholds`].
+pub fn is_predominantly_dark(stats: LumaStats, th: &PrepThresholds) -> bool {
+    stats.mean_luma < th.max_mean_luma && stats.median_luma < th.max_median_luma
+}
+
+/// Returns a shadow-lifted RGB copy using a luminance-preserving gamma curve (`gamma = 1 + 2 * strength`).
+///
+/// Scaling all three RGB channels by the same factor `min(y^(1/gamma) / y, 1 / max(r, g, b))`
+/// boosts dark regions while preserving the original hue ratios without channel clipping.
+pub fn lift_shadows(input: &DynamicImage, strength: f32) -> DynamicImage {
+    let strength = strength.clamp(0.0, 1.0);
+    if strength <= 0.0 {
+        return input.clone();
+    }
+    let gamma = 1.0 + 2.0 * strength;
+    let inv_gamma = 1.0 / gamma;
+    let mut rgb = input.to_rgb8();
+    for p in rgb.pixels_mut() {
+        let r = f32::from(p[0]) / 255.0;
+        let g = f32::from(p[1]) / 255.0;
+        let b = f32::from(p[2]) / 255.0;
+        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        if y <= 1e-6 {
+            continue;
+        }
+        let max_c = r.max(g).max(b);
+        if max_c <= 0.0 {
+            continue;
+        }
+        let y_lifted = y.powf(inv_gamma);
+        let scale = (y_lifted / y).min(1.0 / max_c);
+        p[0] = (r * scale * 255.0).round().clamp(0.0, 255.0) as u8;
+        p[1] = (g * scale * 255.0).round().clamp(0.0, 255.0) as u8;
+        p[2] = (b * scale * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+    DynamicImage::ImageRgb8(rgb)
+}
+
+/// Chooses and prepares the image passed to the model according to `opts.prep` and returns
+/// `(model_input, lifted)`.
+pub fn prepare_model_input<'a>(
+    input: &'a DynamicImage,
+    opts: &CutOptions,
+) -> (Cow<'a, DynamicImage>, bool) {
+    let apply = match opts.prep {
+        PrepMode::None => false,
+        PrepMode::ShadowLift => true,
+        PrepMode::Auto => {
+            let stats = compute_luma_stats(input);
+            let dark = is_predominantly_dark(stats, &opts.prep_thresholds);
+            tracing::info!(
+                mean_luma = format_args!("{:.3}", stats.mean_luma),
+                median_luma = format_args!("{:.3}", stats.median_luma),
+                shadow_lift = dark,
+                "prep=auto evaluated image darkness"
+            );
+            dark
+        }
+    };
+    if apply && opts.prep_strength > 0.0 {
+        (Cow::Owned(lift_shadows(input, opts.prep_strength)), true)
+    } else {
+        (Cow::Borrowed(input), false)
+    }
+}
+
 /// Removes the background of `input` with the model of `session`.
 ///
 /// Returns the RGBA image at the original resolution (or cropped with `opts.trim`), transparent or
@@ -689,7 +841,8 @@ pub fn cut_background(
     spec: &SegmentationSpec,
     opts: &CutOptions,
 ) -> Result<RgbaImage> {
-    let mask = infer_mask(input, session, spec)?;
+    let (model_input, _) = prepare_model_input(input, opts);
+    let mask = infer_mask(model_input.as_ref(), session, spec)?;
     let mask = refine_mask(&fit_mask(&mask, input.width(), input.height()), opts);
     let mut result = apply_mask(input, &mask);
     if opts.decontaminate {
@@ -1443,5 +1596,132 @@ mod tests {
             .unwrap();
         assert!(out.get_pixel(32, 18)[3] > 250);
         assert_eq!(session.backend(), Backend::Cpu);
+    }
+
+    fn iou_binary(cutout: &RgbaImage, expected_fg: &dyn Fn(u32, u32) -> bool) -> f64 {
+        let (mut inter, mut union) = (0u64, 0u64);
+        for (x, y, p) in cutout.enumerate_pixels() {
+            let pred = p[3] >= 128;
+            let gt = expected_fg(x, y);
+            if pred && gt {
+                inter += 1;
+            }
+            if pred || gt {
+                union += 1;
+            }
+        }
+        if union == 0 {
+            1.0
+        } else {
+            inter as f64 / union as f64
+        }
+    }
+
+    #[test]
+    fn shadow_lift_improves_dark_subject_iou_and_preserves_original_colors() {
+        use crate::probe::contrast_sensitive_mask;
+
+        let dir = tempfile::tempdir().unwrap();
+        let model_path = dir.path().join("contrast.onnx");
+        std::fs::write(&model_path, contrast_sensitive_mask(32, 32, 0.15, 40.0)).unwrap();
+        let spec = fp32_spec();
+        let mut session = create_session(&model_path, Device::Cpu).unwrap();
+
+        // Dark red [45, 5, 5] square at (16..48, 12..36) over pitch-black [0, 0, 0] background.
+        let subject_rgb = [45u8, 5, 5];
+        let mut rgb = image::RgbImage::new(64, 48);
+        let in_fg = |x: u32, y: u32| (16..48).contains(&x) && (12..36).contains(&y);
+        for (x, y, p) in rgb.enumerate_pixels_mut() {
+            if in_fg(x, y) {
+                *p = image::Rgb(subject_rgb);
+            }
+        }
+        let input = DynamicImage::ImageRgb8(rgb);
+
+        let no_prep = cut_background(
+            &input,
+            &mut session,
+            &spec,
+            &CutOptions {
+                prep: PrepMode::None,
+                decontaminate: false,
+                ..CutOptions::default()
+            },
+        )
+        .unwrap();
+        let with_prep = cut_background(
+            &input,
+            &mut session,
+            &spec,
+            &CutOptions {
+                prep: PrepMode::ShadowLift,
+                prep_strength: 0.8,
+                decontaminate: false,
+                ..CutOptions::default()
+            },
+        )
+        .unwrap();
+        let with_auto = cut_background(
+            &input,
+            &mut session,
+            &spec,
+            &CutOptions {
+                prep: PrepMode::Auto,
+                prep_strength: 0.8,
+                decontaminate: false,
+                ..CutOptions::default()
+            },
+        )
+        .unwrap();
+
+        let iou_none = iou_binary(&no_prep, &in_fg);
+        let iou_lift = iou_binary(&with_prep, &in_fg);
+        let iou_auto = iou_binary(&with_auto, &in_fg);
+        assert!(
+            iou_none < 0.05,
+            "expected miss without prep, got IoU={iou_none}"
+        );
+        assert!(
+            iou_lift > 0.85,
+            "expected clean mask with prep, got IoU={iou_lift}"
+        );
+        assert!(iou_lift > iou_none + 0.8);
+        assert!((iou_auto - iou_lift).abs() < 1e-6);
+
+        // The output RGB inside the subject must remain the exact original dark red, never lifted.
+        for y in 16..32 {
+            for x in 20..44 {
+                let px = with_prep.get_pixel(x, y);
+                assert!(px[3] >= 250, "interior pixel ({x},{y}) alpha={}", px[3]);
+                assert_eq!(px.0[..3], subject_rgb, "color altered at ({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn prep_auto_triggers_only_on_predominantly_dark_images() {
+        let dark = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            16,
+            16,
+            image::Rgb([20, 10, 10]),
+        ));
+        let bright = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            16,
+            16,
+            image::Rgb([180, 180, 180]),
+        ));
+
+        let auto_opts = CutOptions {
+            prep: PrepMode::Auto,
+            prep_strength: 0.7,
+            ..CutOptions::default()
+        };
+        let (dark_in, dark_lifted) = prepare_model_input(&dark, &auto_opts);
+        let (bright_in, bright_lifted) = prepare_model_input(&bright, &auto_opts);
+
+        assert!(dark_lifted);
+        assert!(dark_in.to_rgb8().get_pixel(0, 0)[0] > 40);
+        assert!(!bright_lifted);
+        assert_eq!(bright_in.to_rgb8().get_pixel(0, 0).0, [180, 180, 180]);
     }
 }

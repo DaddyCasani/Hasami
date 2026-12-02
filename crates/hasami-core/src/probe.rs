@@ -133,6 +133,91 @@ pub fn mean_over_channels(height: i64, width: i64, input: Dtype, output: Dtype) 
     model
 }
 
+fn f32_scalar_initializer(name: &str, value: f32) -> Vec<u8> {
+    let mut tensor = Vec::new();
+    int(2, 1, &mut tensor); // data_type = FLOAT (empty dims = scalar)
+    string(8, name, &mut tensor);
+    bytes(9, &value.to_le_bytes(), &mut tensor);
+    tensor
+}
+
+fn binary_node(op: &str, a: &str, b: &str, out_name: &str, node_name: &str) -> Vec<u8> {
+    let mut node = Vec::new();
+    string(1, a, &mut node);
+    string(1, b, &mut node);
+    string(2, out_name, &mut node);
+    string(3, node_name, &mut node);
+    string(4, op, &mut node);
+    node
+}
+
+fn unary_node(op: &str, a: &str, out_name: &str, node_name: &str) -> Vec<u8> {
+    let mut node = Vec::new();
+    string(1, a, &mut node);
+    string(2, out_name, &mut node);
+    string(3, node_name, &mut node);
+    string(4, op, &mut node);
+    node
+}
+
+/// Contrast-sensitive segmentation model:
+/// `y = Sigmoid((ReduceMean(x, axes=[1], keepdims=1) - threshold) * gain)` (`[1,3,H,W] -> [1,1,H,W]`).
+///
+/// Pixels whose channel mean is below `threshold` output near 0; pixels above `threshold` output
+/// near 1. Used to test shadow-lift preprocessing on dark-on-black inputs.
+pub fn contrast_sensitive_mask(height: i64, width: i64, threshold: f32, gain: f32) -> Vec<u8> {
+    let mut axes = Vec::new();
+    string(1, "axes", &mut axes);
+    int(20, 7, &mut axes); // type = INTS
+    int(8, 1, &mut axes);
+    let mut keepdims = Vec::new();
+    string(1, "keepdims", &mut keepdims);
+    int(20, 2, &mut keepdims);
+    int(3, 1, &mut keepdims);
+
+    let mut mean_node = Vec::new();
+    string(1, "x", &mut mean_node);
+    string(2, "m", &mut mean_node);
+    string(3, "mean", &mut mean_node);
+    string(4, "ReduceMean", &mut mean_node);
+    bytes(5, &axes, &mut mean_node);
+    bytes(5, &keepdims, &mut mean_node);
+
+    let mut graph = Vec::new();
+    bytes(1, &mean_node, &mut graph);
+    bytes(
+        1,
+        &binary_node("Sub", "m", "thresh", "d", "sub"),
+        &mut graph,
+    );
+    bytes(1, &binary_node("Mul", "d", "gain", "s", "mul"), &mut graph);
+    bytes(1, &unary_node("Sigmoid", "s", "y", "sig"), &mut graph);
+    string(2, "g", &mut graph);
+    bytes(5, &f32_scalar_initializer("thresh", threshold), &mut graph);
+    bytes(5, &f32_scalar_initializer("gain", gain), &mut graph);
+    bytes(
+        11,
+        &value_info("x", elem_type(Dtype::Fp32), &[1, 3, height, width]),
+        &mut graph,
+    );
+    bytes(
+        12,
+        &value_info("y", elem_type(Dtype::Fp32), &[1, 1, height, width]),
+        &mut graph,
+    );
+
+    let mut opset = Vec::new();
+    string(1, "", &mut opset);
+    int(2, 13, &mut opset);
+
+    let mut model = Vec::new();
+    int(1, 7, &mut model);
+    string(2, "hasami-probe-contrast", &mut model);
+    bytes(7, &graph, &mut model);
+    bytes(8, &opset, &mut model);
+    model
+}
+
 /// A tensor dimension: fixed, or dynamic with a symbolic name.
 #[derive(Debug, Clone, Copy)]
 enum Dim {

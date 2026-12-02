@@ -59,7 +59,7 @@
   "upscale.warn_tile_reduced": "Warning: the GPU ran out of buffer space; retrying with {to} px tiles instead of {from} px. A smaller --tile avoids this.",
   "upscale.warn_cpu_fallback_runtime": "Warning: WebGPU kept failing while upscaling; continuing on the CPU, which is slower (use -vv to see the error).",
   "process.err_nothing_to_do": "Nothing to do: pass --cut, --upscale <2|4> and/or --vectorize <preset>.",
-  "process.err_cut_flags_without_cut": "--trim, --padding, --bg, --shrink, --feather and --model only apply together with --cut.",
+  "process.err_cut_flags_without_cut": "--trim, --padding, --bg, --shrink, --feather, --model, --prep and --prep-strength only apply together with --cut.",
   "process.err_upscale_flags_without_upscale": "--upscale-model and --model-path only apply together with --upscale.",
   "process.err_vector_flags_without_vectorize": "--colors, --precision, --smooth, --despeckle, --max-size-kb and --force only apply together with --vectorize.",
   "process.err_svg_with_raster_flags": "--format, --quality and --speed do not apply with --vectorize: the output is an SVG file.",
