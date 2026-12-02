@@ -17,60 +17,114 @@ use super::vectorize::VectorizePreset;
 
 /// Pixels with alpha below this count as transparent (invisible).
 pub const VISIBLE_ALPHA: u8 = 16;
-/// Largest channel difference between neighbors that counts as an edge.
-pub const EDGE_STEP: u8 = 24;
-/// Edge steps at least this large are "hard" (a one-pixel jump, no anti-aliasing).
-pub const HARD_STEP: u8 = 96;
-/// Side of the blocks used to tell flat, smooth and busy areas apart.
+/// Side of the blocks used to tell flat, smooth and busy areas apart (the JPEG block size).
 pub const BLOCK: u32 = 8;
-/// A block whose channel range is at most this is flat (tolerates JPEG noise).
-pub const FLAT_RANGE: u8 = 4;
-/// A color bin (4 bits per channel) is a "palette color" above this share of visible pixels.
-pub const PALETTE_SHARE: f64 = 0.005;
 /// The exact-color counter stops here (it only has to tell "few" from "many").
 pub const EXACT_COLOR_CAP: usize = 65_536;
-/// Estimated noise sigma (levels) at or above which non-edge areas count as noisy.
-pub const NOISY_SIGMA: f64 = 2.5;
 /// For white noise of standard deviation sigma the 4-neighbor Laplacian has mean absolute value
 /// `sqrt(20) * sqrt(2 / pi) * sigma`, about 3.57 sigma.
 const LAPLACIAN_TO_SIGMA: f64 = 3.57;
 
-/// Photo signals (any of them makes the image a photo).
-pub const PHOTO_MIN_SMOOTH_BLOCKS: f64 = 0.20;
-pub const PHOTO_MIN_PALETTE: u32 = 48;
-pub const PHOTO_MIN_ENTROPY: f64 = 6.5;
+/// Every number that decides what the analysis measures and what it concludes, in one place.
+///
+/// The defaults are the values documented in `docs/ANALYZE.md`. They were set on synthetic images
+/// and a very small set of real ones, so they are provisional: pass another set to
+/// [`analyze_with`] (the CLI reads it from a JSON file) instead of editing the code. Fields that
+/// are missing from a JSON file keep their default.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AnalyzeThresholds {
+    // --- Measurement parameters ---------------------------------------------------------
+    /// Largest channel difference between neighbors that counts as an edge.
+    pub edge_step: u8,
+    /// Edge steps at least this large are "hard" (a one-pixel jump, no anti-aliasing).
+    pub hard_step: u8,
+    /// A block whose channel range is at most this is flat (tolerates JPEG noise).
+    pub flat_range: u8,
+    /// A color bin (4 bits per channel) is a "palette color" above this share of visible pixels.
+    pub palette_share: f64,
+    /// Max channel distance to the background / ink color for a pixel to count as that tone.
+    pub tone_distance: u8,
+    /// Largest block size the run analysis looks for.
+    pub max_block_size: u32,
+    /// Share of same-color runs that must be multiples of k for a block size k to be detected.
+    pub pixel_min_run_fraction: f64,
 
-/// Pixel art.
-pub const PIXEL_MAX_EXACT_COLORS: u32 = 256;
-pub const PIXEL_MIN_BLOCK: u32 = 2;
-pub const PIXEL_MIN_RUN_FRACTION: f64 = 0.98;
-pub const PIXEL_MIN_BLOCK_CHANGE: f64 = 0.08;
-pub const PIXEL_MIN_GRID_SIDE: u32 = 12;
-pub const NATIVE_PIXEL_MAX_SIDE: u32 = 128;
-pub const NATIVE_PIXEL_MAX_COLORS: u32 = 32;
-pub const NATIVE_PIXEL_MIN_CHANGE: f64 = 0.15;
-pub const NATIVE_PIXEL_MIN_SHARPNESS: f64 = 0.9;
-/// Largest block size the run analysis looks for.
-pub const MAX_BLOCK_SIZE: u32 = 64;
+    // --- Photo signals (any of them makes the image a photo) ----------------------------
+    /// Share of smooth (gradient or texture) blocks.
+    pub photo_min_smooth_blocks: f64,
+    /// Palette colors above which the image counts as photographic.
+    pub photo_min_palette: u32,
+    /// Color entropy in bits.
+    pub photo_min_entropy: f64,
+    /// Estimated noise sigma (levels) at or above which non-edge areas count as noisy.
+    pub noisy_sigma: f64,
 
-/// Line art.
-pub const LINE_MIN_TWO_TONE: f64 = 0.92;
-pub const LINE_MAX_INK: f64 = 0.35;
-pub const LINE_MIN_STROKE_PX: f64 = 4.0;
-pub const LINE_MAX_STROKE_REL: f64 = 0.006;
-/// Max channel distance to the background / ink color for a pixel to count as that tone.
-pub const TONE_DISTANCE: u8 = 96;
+    // --- Pixel art ------------------------------------------------------------------------
+    pub pixel_max_exact_colors: u32,
+    pub pixel_min_block: u32,
+    pub pixel_min_block_change: f64,
+    pub pixel_min_grid_side: u32,
+    pub native_pixel_max_side: u32,
+    pub native_pixel_max_colors: u32,
+    pub native_pixel_min_change: f64,
+    pub native_pixel_min_sharpness: f64,
 
-/// Logo and flat illustration.
-pub const LOGO_MAX_PALETTE: u32 = 8;
-pub const LOGO_MIN_FLAT_BLOCKS: f64 = 0.50;
-pub const LOGO_MIN_DOMINANT: f64 = 0.35;
-pub const LOGO_MIN_TRANSPARENT: f64 = 0.20;
-pub const FLAT_MAX_PALETTE: u32 = 48;
-pub const FLAT_MIN_FLAT_BLOCKS: f64 = 0.40;
+    // --- Line art -------------------------------------------------------------------------
+    pub line_min_two_tone: f64,
+    pub line_max_ink: f64,
+    pub line_min_stroke_px: f64,
+    pub line_max_stroke_rel: f64,
 
-/// Images with a side shorter than this are too small for the statistics to mean much.
-pub const TINY_SIDE: u32 = 8;
+    // --- Logo and flat illustration -------------------------------------------------------
+    pub logo_max_palette: u32,
+    pub logo_min_flat_blocks: f64,
+    pub logo_min_dominant: f64,
+    pub logo_min_transparent: f64,
+    pub flat_max_palette: u32,
+    pub flat_min_flat_blocks: f64,
+
+    // --- Degenerate inputs ----------------------------------------------------------------
+    /// Images with a side shorter than this are too small for the statistics to mean much.
+    pub tiny_side: u32,
+}
+
+impl Default for AnalyzeThresholds {
+    fn default() -> Self {
+        Self {
+            edge_step: 24,
+            hard_step: 96,
+            flat_range: 4,
+            palette_share: 0.005,
+            tone_distance: 96,
+            max_block_size: 64,
+            pixel_min_run_fraction: 0.98,
+            photo_min_smooth_blocks: 0.20,
+            photo_min_palette: 48,
+            photo_min_entropy: 6.5,
+            noisy_sigma: 2.5,
+            pixel_max_exact_colors: 256,
+            pixel_min_block: 2,
+            pixel_min_block_change: 0.08,
+            pixel_min_grid_side: 12,
+            native_pixel_max_side: 128,
+            native_pixel_max_colors: 32,
+            native_pixel_min_change: 0.15,
+            native_pixel_min_sharpness: 0.9,
+            line_min_two_tone: 0.92,
+            line_max_ink: 0.35,
+            line_min_stroke_px: 4.0,
+            line_max_stroke_rel: 0.006,
+            logo_max_palette: 8,
+            logo_min_flat_blocks: 0.50,
+            logo_min_dominant: 0.35,
+            logo_min_transparent: 0.20,
+            flat_max_palette: 48,
+            flat_min_flat_blocks: 0.40,
+            tiny_side: 8,
+        }
+    }
+}
 
 /// What the image looks like.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -112,15 +166,15 @@ pub struct ImageStats {
     /// Distinct RGB values among visible pixels, capped at [`EXACT_COLOR_CAP`].
     pub exact_colors: u32,
     pub exact_colors_capped: bool,
-    /// Color bins (4 bits per channel) holding at least [`PALETTE_SHARE`] of the visible pixels.
+    /// Color bins (4 bits per channel) holding at least [`th.palette_share`] of the visible pixels.
     pub palette_colors: u32,
     /// Shannon entropy in bits of the 5-bit-per-channel color histogram (0 to 15).
     pub color_entropy: f64,
     /// Share of visible pixels in the most common color bin.
     pub dominant_color_ratio: f64,
-    /// Share of pixels with a neighbor differing by at least [`EDGE_STEP`].
+    /// Share of pixels with a neighbor differing by at least [`th.edge_step`].
     pub edge_density: f64,
-    /// Share of those edges that are hard steps (at least [`HARD_STEP`]).
+    /// Share of those edges that are hard steps (at least [`th.hard_step`]).
     pub edge_sharpness: f64,
     /// Share of 8x8 blocks that are flat.
     pub flat_block_ratio: f64,
@@ -131,7 +185,7 @@ pub struct ImageStats {
     /// Noise sigma (levels) estimated from the mean absolute Laplacian over the pixels of flat
     /// and smooth blocks (0 for perfectly flat art, 1 to 2 for typical JPEG, more for grain).
     pub noise_level: f64,
-    /// Share of visible pixels within [`TONE_DISTANCE`] of the background or the ink color.
+    /// Share of visible pixels within [`th.tone_distance`] of the background or the ink color.
     pub two_tone_ratio: f64,
     /// Share of the canvas covered by ink (non-background pixels).
     pub ink_ratio: f64,
@@ -239,6 +293,11 @@ fn ratio(n: u64, d: u64) -> f64 {
 
 /// Computes every statistic. Total on any size, including empty images.
 pub fn compute_stats(img: &RgbaImage) -> ImageStats {
+    compute_stats_with(img, &AnalyzeThresholds::default())
+}
+
+/// [`compute_stats`] with explicit measurement parameters.
+pub fn compute_stats_with(img: &RgbaImage, th: &AnalyzeThresholds) -> ImageStats {
     let (w, h) = (img.width(), img.height());
     let total = u64::from(w) * u64::from(h);
     let mut stats = ImageStats {
@@ -297,7 +356,7 @@ pub fn compute_stats(img: &RgbaImage) -> ImageStats {
     if visible == 0 {
         return stats;
     }
-    let min_count = (PALETTE_SHARE * visible as f64).ceil().max(1.0) as u32;
+    let min_count = (th.palette_share * visible as f64).ceil().max(1.0) as u32;
     stats.palette_colors = hist4.iter().filter(|&&c| c >= min_count).count() as u32;
     stats.color_entropy = hist5
         .iter()
@@ -327,9 +386,9 @@ pub fn compute_stats(img: &RgbaImage) -> ImageStats {
             if y + 1 < h {
                 d = d.max(diff(p, img.get_pixel(x, y + 1)));
             }
-            if d >= EDGE_STEP {
+            if d >= th.edge_step {
                 edges += 1;
-                if d >= HARD_STEP {
+                if d >= th.hard_step {
                     hard += 1;
                 }
             }
@@ -339,18 +398,18 @@ pub fn compute_stats(img: &RgbaImage) -> ImageStats {
     stats.edge_sharpness = ratio(hard, edges);
 
     // --- Pass 3: blocks and noise -----------------------------------------------------------
-    block_statistics(img, &mut stats);
+    block_statistics(img, &mut stats, th);
 
     // --- Pass 4: ink, tones and stroke width ------------------------------------------------
-    tone_statistics(img, &mut stats, dominant_bin, visible);
+    tone_statistics(img, &mut stats, dominant_bin, visible, th);
 
     // --- Pass 5: blocks of identical color (pixel art) --------------------------------------
-    pixel_block_statistics(img, &mut stats);
+    pixel_block_statistics(img, &mut stats, th);
     stats
 }
 
 /// Flat / smooth / busy classification of `BLOCK`x`BLOCK` blocks, and the noise level.
-fn block_statistics(img: &RgbaImage, stats: &mut ImageStats) {
+fn block_statistics(img: &RgbaImage, stats: &mut ImageStats, th: &AnalyzeThresholds) {
     let (w, h) = (img.width(), img.height());
     // Images smaller than a block get one block covering everything.
     let (bw, bh) = (BLOCK.min(w), BLOCK.min(h));
@@ -387,11 +446,11 @@ fn block_statistics(img: &RgbaImage, stats: &mut ImageStats) {
                 }
             }
             let range = (0..4).map(|c| hi[c] - lo[c]).max().unwrap_or(0);
-            if max_step >= EDGE_STEP {
+            if max_step >= th.edge_step {
                 busy += 1;
                 continue;
             }
-            if !any_visible || range <= FLAT_RANGE {
+            if !any_visible || range <= th.flat_range {
                 flat += 1;
             } else {
                 smooth += 1;
@@ -434,7 +493,13 @@ fn block_statistics(img: &RgbaImage, stats: &mut ImageStats) {
 }
 
 /// Background / ink separation: ink ratio, two-tone ratio and stroke width.
-fn tone_statistics(img: &RgbaImage, stats: &mut ImageStats, dominant_bin: usize, visible: u64) {
+fn tone_statistics(
+    img: &RgbaImage,
+    stats: &mut ImageStats,
+    dominant_bin: usize,
+    visible: u64,
+    th: &AnalyzeThresholds,
+) {
     let (w, h) = (img.width(), img.height());
     let total = u64::from(w) * u64::from(h);
     let transparent_background = stats.transparent_ratio >= 0.5;
@@ -466,7 +531,7 @@ fn tone_statistics(img: &RgbaImage, stats: &mut ImageStats, dominant_bin: usize,
     let (mut ink_n, mut ink_sum) = (0u64, [0f64; 3]);
     for (i, p) in img.pixels().enumerate() {
         let is_ink = p[3] >= VISIBLE_ALPHA
-            && background.is_none_or(|bg| color_distance(p, bg) > f64::from(TONE_DISTANCE));
+            && background.is_none_or(|bg| color_distance(p, bg) > f64::from(th.tone_distance));
         if is_ink {
             ink[i] = true;
             ink_n += 1;
@@ -495,7 +560,7 @@ fn tone_statistics(img: &RgbaImage, stats: &mut ImageStats, dominant_bin: usize,
         }
         let d_ink = color_distance(p, ink_color);
         let d_bg = background.map_or(f64::MAX, |bg| color_distance(p, bg));
-        if d_ink.min(d_bg) <= f64::from(TONE_DISTANCE) {
+        if d_ink.min(d_bg) <= f64::from(th.tone_distance) {
             near += 1;
         }
     }
@@ -527,7 +592,7 @@ fn tone_statistics(img: &RgbaImage, stats: &mut ImageStats, dominant_bin: usize,
 }
 
 /// Run-length analysis: finds the block size of nearest-neighbor enlarged pixel art.
-fn pixel_block_statistics(img: &RgbaImage, stats: &mut ImageStats) {
+fn pixel_block_statistics(img: &RgbaImage, stats: &mut ImageStats, th: &AnalyzeThresholds) {
     let (w, h) = (img.width() as usize, img.height() as usize);
     if w == 0 || h == 0 {
         return;
@@ -564,7 +629,7 @@ fn pixel_block_statistics(img: &RgbaImage, stats: &mut ImageStats) {
         weights[run] += run as u64;
     }
     let total: u64 = weights.iter().sum();
-    let max_k = (MAX_BLOCK_SIZE as usize).min(w.min(h));
+    let max_k = (th.max_block_size as usize).min(w.min(h));
     let mut best = 1usize;
     for k in 2..=max_k {
         let multiples: u64 = weights
@@ -573,7 +638,7 @@ fn pixel_block_statistics(img: &RgbaImage, stats: &mut ImageStats) {
             .filter(|&(len, _)| len % k == 0)
             .map(|(_, &wgt)| wgt)
             .sum();
-        if ratio(multiples, total) >= PIXEL_MIN_RUN_FRACTION {
+        if ratio(multiples, total) >= th.pixel_min_run_fraction {
             best = k;
         }
     }
@@ -639,15 +704,24 @@ fn pct(v: f64) -> f64 {
 
 /// Analyzes an image: statistics plus the verdict.
 pub fn analyze(img: &RgbaImage) -> Analysis {
-    let stats = compute_stats(img);
-    classify(stats)
+    analyze_with(img, &AnalyzeThresholds::default())
+}
+
+/// [`analyze`] with explicit thresholds.
+pub fn analyze_with(img: &RgbaImage, th: &AnalyzeThresholds) -> Analysis {
+    classify_with(compute_stats_with(img, th), th)
 }
 
 /// The decision rules, separated from the statistics so they can be tested on their own.
 pub fn classify(stats: ImageStats) -> Analysis {
+    classify_with(stats, &AnalyzeThresholds::default())
+}
+
+/// [`classify`] with explicit thresholds.
+pub fn classify_with(stats: ImageStats, th: &AnalyzeThresholds) -> Analysis {
     let s = &stats;
     let mut reasons = Reasons(Vec::new());
-    let tiny = s.width.min(s.height) < TINY_SIDE;
+    let tiny = s.width.min(s.height) < th.tiny_side;
 
     let verdict = |kind: ImageKind, confidence: f64, mut reasons: Reasons, stats: ImageStats| {
         if tiny {
@@ -695,19 +769,23 @@ pub fn classify(stats: ImageStats) -> Analysis {
 
     // --- Pixel art --------------------------------------------------------------------------
     let grid_side = s.width.min(s.height) / s.block_size.max(1);
-    if s.block_size >= PIXEL_MIN_BLOCK
-        && s.exact_colors <= PIXEL_MAX_EXACT_COLORS
-        && s.block_change_ratio >= PIXEL_MIN_BLOCK_CHANGE
-        && grid_side >= PIXEL_MIN_GRID_SIDE
+    if s.block_size >= th.pixel_min_block
+        && s.exact_colors <= th.pixel_max_exact_colors
+        && s.block_change_ratio >= th.pixel_min_block_change
+        && grid_side >= th.pixel_min_grid_side
     {
         let confidence = confidence_from(&[
-            margin_ge(s.block_change_ratio, PIXEL_MIN_BLOCK_CHANGE, 0.2),
+            margin_ge(s.block_change_ratio, th.pixel_min_block_change, 0.2),
             margin_le(
                 f64::from(s.exact_colors),
-                f64::from(PIXEL_MAX_EXACT_COLORS),
-                f64::from(PIXEL_MAX_EXACT_COLORS),
+                f64::from(th.pixel_max_exact_colors),
+                f64::from(th.pixel_max_exact_colors),
             ),
-            margin_ge(f64::from(grid_side), f64::from(PIXEL_MIN_GRID_SIDE), 16.0),
+            margin_ge(
+                f64::from(grid_side),
+                f64::from(th.pixel_min_grid_side),
+                16.0,
+            ),
         ]);
         reasons.add(
             "pixel_blocks",
@@ -722,16 +800,16 @@ pub fn classify(stats: ImageStats) -> Analysis {
         );
         return verdict(ImageKind::PixelArt, confidence, reasons, stats);
     }
-    if s.width.max(s.height) <= NATIVE_PIXEL_MAX_SIDE
-        && s.exact_colors <= NATIVE_PIXEL_MAX_COLORS
+    if s.width.max(s.height) <= th.native_pixel_max_side
+        && s.exact_colors <= th.native_pixel_max_colors
         && s.palette_colors >= 2
         && s.block_size == 1
-        && s.block_change_ratio >= NATIVE_PIXEL_MIN_CHANGE
-        && s.edge_sharpness >= NATIVE_PIXEL_MIN_SHARPNESS
+        && s.block_change_ratio >= th.native_pixel_min_change
+        && s.edge_sharpness >= th.native_pixel_min_sharpness
     {
         let confidence = confidence_from(&[
-            margin_ge(s.block_change_ratio, NATIVE_PIXEL_MIN_CHANGE, 0.3),
-            margin_ge(s.edge_sharpness, NATIVE_PIXEL_MIN_SHARPNESS, 0.1),
+            margin_ge(s.block_change_ratio, th.native_pixel_min_change, 0.3),
+            margin_ge(s.edge_sharpness, th.native_pixel_min_sharpness, 0.1),
         ])
         .min(0.8);
         reasons.add(
@@ -754,7 +832,7 @@ pub fn classify(stats: ImageStats) -> Analysis {
     let signals = [
         (
             "smooth_gradients",
-            margin_ge(s.smooth_block_ratio, PHOTO_MIN_SMOOTH_BLOCKS, 0.4),
+            margin_ge(s.smooth_block_ratio, th.photo_min_smooth_blocks, 0.4),
             format!(
                 "{:.1}% of the image varies softly (gradients, shading or texture) instead of being flat.",
                 pct(s.smooth_block_ratio)
@@ -765,15 +843,15 @@ pub fn classify(stats: ImageStats) -> Analysis {
             "many_colors",
             margin_ge(
                 f64::from(s.palette_colors),
-                f64::from(PHOTO_MIN_PALETTE),
-                f64::from(PHOTO_MIN_PALETTE),
+                f64::from(th.photo_min_palette),
+                f64::from(th.photo_min_palette),
             ),
             format!("The image uses {} significant colors.", s.palette_colors),
             vec![("palette_colors", f64::from(s.palette_colors))],
         ),
         (
             "high_entropy",
-            margin_ge(s.color_entropy, PHOTO_MIN_ENTROPY, 4.0),
+            margin_ge(s.color_entropy, th.photo_min_entropy, 4.0),
             format!(
                 "The color distribution is very spread out (entropy {:.1} bits).",
                 s.color_entropy
@@ -782,7 +860,7 @@ pub fn classify(stats: ImageStats) -> Analysis {
         ),
         (
             "noise",
-            margin_ge(s.noise_level, NOISY_SIGMA, 5.0),
+            margin_ge(s.noise_level, th.noisy_sigma, 5.0),
             format!(
                 "Fine noise or grain is present (estimated sigma {:.1} levels).",
                 s.noise_level
@@ -805,17 +883,18 @@ pub fn classify(stats: ImageStats) -> Analysis {
     }
 
     // --- Line art ---------------------------------------------------------------------------
-    let stroke_limit =
-        LINE_MIN_STROKE_PX.max(LINE_MAX_STROKE_REL * f64::from(s.width.max(s.height)));
+    let stroke_limit = th
+        .line_min_stroke_px
+        .max(th.line_max_stroke_rel * f64::from(s.width.max(s.height)));
     if let Some(stroke) = s.stroke_width
         && s.ink_ratio > 0.0
-        && s.ink_ratio <= LINE_MAX_INK
-        && s.two_tone_ratio >= LINE_MIN_TWO_TONE
+        && s.ink_ratio <= th.line_max_ink
+        && s.two_tone_ratio >= th.line_min_two_tone
         && stroke <= stroke_limit
     {
         let confidence = confidence_from(&[
-            margin_ge(s.two_tone_ratio, LINE_MIN_TWO_TONE, 0.08),
-            margin_le(s.ink_ratio, LINE_MAX_INK, LINE_MAX_INK),
+            margin_ge(s.two_tone_ratio, th.line_min_two_tone, 0.08),
+            margin_le(s.ink_ratio, th.line_max_ink, th.line_max_ink),
             margin_le(stroke, stroke_limit, stroke_limit),
         ]);
         reasons.add(
@@ -844,16 +923,16 @@ pub fn classify(stats: ImageStats) -> Analysis {
             margin_ge(s.flat_block_ratio, flat_min, flat_min),
             margin_le(
                 s.smooth_block_ratio,
-                PHOTO_MIN_SMOOTH_BLOCKS,
-                PHOTO_MIN_SMOOTH_BLOCKS,
+                th.photo_min_smooth_blocks,
+                th.photo_min_smooth_blocks,
             ),
-            margin_le(s.color_entropy, PHOTO_MIN_ENTROPY, PHOTO_MIN_ENTROPY),
+            margin_le(s.color_entropy, th.photo_min_entropy, th.photo_min_entropy),
         ]
     };
-    let plain_background =
-        s.dominant_color_ratio >= LOGO_MIN_DOMINANT || s.transparent_ratio >= LOGO_MIN_TRANSPARENT;
-    if s.palette_colors <= LOGO_MAX_PALETTE
-        && s.flat_block_ratio >= LOGO_MIN_FLAT_BLOCKS
+    let plain_background = s.dominant_color_ratio >= th.logo_min_dominant
+        || s.transparent_ratio >= th.logo_min_transparent;
+    if s.palette_colors <= th.logo_max_palette
+        && s.flat_block_ratio >= th.logo_min_flat_blocks
         && plain_background
     {
         reasons.add(
@@ -880,10 +959,11 @@ pub fn classify(stats: ImageStats) -> Analysis {
                 ("transparent_ratio", pct(s.transparent_ratio)),
             ],
         );
-        let confidence = confidence_from(&flat_margins(LOGO_MAX_PALETTE, LOGO_MIN_FLAT_BLOCKS));
+        let confidence =
+            confidence_from(&flat_margins(th.logo_max_palette, th.logo_min_flat_blocks));
         return verdict(ImageKind::Logo, confidence, reasons, stats);
     }
-    if s.palette_colors <= FLAT_MAX_PALETTE && s.flat_block_ratio >= FLAT_MIN_FLAT_BLOCKS {
+    if s.palette_colors <= th.flat_max_palette && s.flat_block_ratio >= th.flat_min_flat_blocks {
         reasons.add(
             "flat_areas",
             format!(
@@ -896,7 +976,8 @@ pub fn classify(stats: ImageStats) -> Analysis {
                 ("flat_block_ratio", pct(s.flat_block_ratio)),
             ],
         );
-        let confidence = confidence_from(&flat_margins(FLAT_MAX_PALETTE, FLAT_MIN_FLAT_BLOCKS));
+        let confidence =
+            confidence_from(&flat_margins(th.flat_max_palette, th.flat_min_flat_blocks));
         return verdict(ImageKind::FlatIllustration, confidence, reasons, stats);
     }
 
@@ -1239,7 +1320,10 @@ mod tests {
         assert!(!s.has_alpha);
         assert!(s.palette_colors >= 4); // white + three shapes
         assert!(s.exact_colors > s.palette_colors); // anti-aliasing adds exact colors
-        assert!(s.color_entropy > 0.0 && s.color_entropy < PHOTO_MIN_ENTROPY);
+        assert!(
+            s.color_entropy > 0.0
+                && s.color_entropy < AnalyzeThresholds::default().photo_min_entropy
+        );
         assert!(s.dominant_color_ratio > 0.4);
         for ratio in [
             s.edge_density,
@@ -1323,5 +1407,24 @@ mod tests {
         ] {
             assert!(k.preset().is_some());
         }
+    }
+
+    #[test]
+    fn thresholds_come_from_one_struct_and_can_be_overridden() {
+        // A partial JSON keeps every other default.
+        let th: AnalyzeThresholds = serde_json::from_str(r#"{ "logo_max_palette": 3 }"#).unwrap();
+        assert_eq!(th.logo_max_palette, 3);
+        assert_eq!(
+            th.flat_max_palette,
+            AnalyzeThresholds::default().flat_max_palette
+        );
+
+        // The override changes the verdict: a 4-color logo is no longer a logo.
+        let img = flat_logo(256, WHITE);
+        assert_eq!(analyze(&img).kind, ImageKind::Logo);
+        assert_ne!(analyze_with(&img, &th).kind, ImageKind::Logo);
+
+        // Unknown names are a mistake worth reporting, not ignoring.
+        assert!(serde_json::from_str::<AnalyzeThresholds>(r#"{ "logo_max_palete": 3 }"#).is_err());
     }
 }
