@@ -9,8 +9,9 @@ Toolkit open source, local-first y multiplataforma (primero Linux, luego Windows
 - Quitafondos con IA, con descontaminación del borde, auto-recorte, hoja de vista previa y fondos de color sólido opcionales
 - Upscaling (SPAN x4, 2x o 4x) con RGB y alfa procesados por separado, por teselas para que las imágenes grandes quepan en memoria
 - `process` en un paso: recorte, luego upscaling, luego recorte al sujeto y exportación
-- Vectorización SVG limpia para Figma, con VTracer y oxvg (planificado)
-- Exportación optimizada a PNG / WebP / AVIF (disponible), SVG (planificado)
+- Análisis de imagen (`analyze`): si es un logotipo, arte plano, line art, pixel art o una foto, y si merece vectorizarse
+- Vectorización SVG limpia pensada para Figma (`vectorize`), para logotipos, ilustraciones planas, line art y pixel art
+- Exportación optimizada a PNG / WebP / AVIF y SVG
 
 Incluye una CLI, un servidor MCP nativo (stdio) y, en una fase posterior, una app de escritorio hecha con Tauri v2. Todo se ejecuta en tu máquina: ninguna imagen se sube a ningún sitio.
 
@@ -21,12 +22,14 @@ Incluye una CLI, un servidor MCP nativo (stdio) y, en una fase posterior, una ap
 | 0    | Workspace, contratos, `models.json`, CI                                      | hecha         |
 | 1    | Quitafondos (ONNX + WebGPU/CPU), descarga de modelos, export PNG/WebP        | **hecha**     |
 | 2    | Calidad de borde, upscaling (SPAN x4), `process`, export AVIF                | **hecha**\*   |
-| 3    | Vectorización (VTracer + oxvg), export SVG                                   | planificada   |
+| 3    | Análisis de imagen, vectorización (VTracer), export SVG                      | **hecha**\*\*  |
 | 4    | App de escritorio: Tauri v2 + React + Vite                                   | planificada   |
 
 \* El modelo de upscaling aún no está publicado como archivo ONNX, así que `hasami upscale` no puede descargarlo: ejecútalo con `--model-path` y un archivo que hayas convertido tú ([docs/CONVERT_MODELS.md](docs/CONVERT_MODELS.md)). Todo lo demás de la Fase 2 funciona sin pasos extra.
 
-Las tools MCP `list_images` y `analyze_image` funcionan hoy; `cut_background`, `upscale`, `vectorize` y `export_assets` conservan su firma final pero aún no están conectadas al motor (el servidor MCP no se tocó en la Fase 2). El comando `vectorize` de la CLI responde "no implementado".
+\*\* La importación en Figma aún no la ha verificado el autor: sigue [docs/FIGMA_CHECKLIST.md](docs/FIGMA_CHECKLIST.md) y cuenta lo que veas. Los umbrales del análisis se ajustaron solo con imágenes sintéticas ([docs/ANALYZE.md](docs/ANALYZE.md)). El trazador, VTracer 1.0.0, es una versión estable pero con apenas unos días de vida al escribir esto; está fijado a esa versión exacta.
+
+Las tools MCP `list_images` y `analyze_image` funcionan hoy; `cut_background`, `upscale`, `vectorize` y `export_assets` conservan su firma final pero aún no están conectadas al motor (el servidor MCP se dejó intacto a propósito en las Fases 2 y 3). Para vectorizar usa la CLI.
 
 ## Instalación
 
@@ -68,6 +71,10 @@ hasami upscale foto.png --scale 2 --model-path 4xNomosUni_span_multijpg.onnx
 
 # Recorta, escala 4x, recorta al sujeto y escribe un AVIF pequeño, todo de una vez
 hasami process foto.jpg --cut --upscale 4 --trim --format avif --model-path 4xNomosUni_span_multijpg.onnx
+
+# Pregunta qué es una imagen y si se puede trazar, y trázala a un SVG para Figma
+hasami analyze logo.png
+hasami vectorize logo.png --colors 6
 ```
 
 El primer `cut` descarga automáticamente el modelo por defecto si falta.
@@ -177,13 +184,67 @@ En qué se diferencia de WebP:
 hasami process <ENTRADA> [--cut] [--upscale 2|4] [--trim] [--bg ...] [--format png|webp] ...
 ```
 
-Encadena varios pasos de una vez: la imagen se decodifica una sola vez y no se escribe ningún archivo intermedio. Se necesita al menos `--cut` o `--upscale`. Acepta las opciones de `cut` (`--decontaminate`, `--shrink`, `--feather`, `--trim`, `--padding`, `--bg`, `--model`) y de `upscale` (`--upscale-model`, `--tile`, `--overlap`, `--alpha-mode`, `--model-path`); las opciones de un paso que no se pide se rechazan en lugar de ignorarse. Los resultados se escriben como `<nombre>_processed.<ext>`. Las reglas de lote son las de `cut`: no se sobrescribe nada, nunca se toman como entrada `*_cut.*`, `*_preview.*`, `*_x2.*`, `*_x4.*` ni `*_processed.*`, y los fallos se listan en un resumen.
+Encadena varios pasos de una vez: la imagen se decodifica una sola vez y no se escribe ningún archivo intermedio. Se necesita al menos `--cut`, `--upscale` o `--vectorize` (ver [`hasami vectorize`](#hasami-vectorize) para este último). Acepta las opciones de `cut` (`--decontaminate`, `--shrink`, `--feather`, `--trim`, `--padding`, `--bg`, `--model`) y de `upscale` (`--upscale-model`, `--tile`, `--overlap`, `--alpha-mode`, `--model-path`); las opciones de un paso que no se pide se rechazan en lugar de ignorarse. Los resultados se escriben como `<nombre>_processed.<ext>`. Las reglas de lote son las de `cut`: no se sobrescribe nada, nunca se toman como entrada `*_cut.*`, `*_preview.*`, `*_x2.*`, `*_x4.*` ni `*_processed.*`, y los fallos se listan en un resumen.
 
 El orden es fijo, y es el único que da buenos resultados:
 
 1. **Recorte a la resolución original.** Los modelos de segmentación trabajan sobre una copia reducida de todos modos, así que una entrada más grande solo cuesta tiempo, y recortar primero evita que el escalador gaste esfuerzo en píxeles que se descartan.
 2. **Descontaminar antes de escalar.** Los colores del borde se reparan cuando el halo mide uno o dos píxeles; tras un escalado 4x serían 4-8 píxeles que la red afilaría fielmente en el resultado.
 3. **Escalar RGB y alfa, y después recortar y exportar.** La máscara se escala junto con los colores para que sigan alineados, el recorte (`--trim`) va al final sobre los píxeles definitivos para que el margen sea exacto, y `--bg` se compone después del escalado para que la red nunca vea un color plano que pueda confundir con contenido.
+
+### `hasami analyze`
+
+```text
+hasami analyze <ENTRADA> [--json]
+```
+
+Mide la imagen y dice qué es: `logotipo`, `ilustración plana`, `line art`, `pixel art` o `foto`, con una confianza, si merece vectorizarse, el preset recomendado y los motivos en lenguaje llano.
+
+```text
+logo.png (512x512 px)
+Tipo: logotipo (confianza 75 %)
+Vectorizable: sí (preset recomendado: logo)
+
+Por qué:
+  - Solo 4 colores planos significativos; el 92.7 % de la imagen es perfectamente plano.
+  - Un fondo liso (67.5 % de un solo color, 0 % transparente) alrededor de formas compactas.
+```
+
+`--json` imprime el mismo resultado con claves en inglés, para scripts. Las mediciones, los umbrales y sus límites están en [docs/ANALYZE.md](docs/ANALYZE.md). La clasificación es una heurística ajustada con imágenes sintéticas: una confianza baja significa "míralo tú".
+
+### `hasami vectorize`
+
+```text
+hasami vectorize <ENTRADA> [--preset logo|flat|lineart|pixelart|photo-poster] [--colors N]
+                 [--precision DECIMALES] [--smooth] [--despeckle PX] [--max-size-kb KB] [--force]
+```
+
+Traza una imagen, o todas las `jpg`/`jpeg`/`png`/`webp` de una carpeta, a `<nombre>_vector.svg`. Primero se analiza la imagen: sin `--preset` se usa el recomendado (y se avisa), y una imagen que el análisis rechaza (una foto) **no se traza**; el mensaje explica el motivo y sugiere el flujo alternativo. Las reglas de lote son las de `cut`: no se sobrescribe nada, nunca se toman como entrada `*_cut.*`, `*_preview.*` ni `*_vector.*`, y los fallos se listan en un resumen.
+
+| Preset | Para | Notas |
+| --- | --- | --- |
+| `logo` | pocos colores planos | 8 colores, curvas limpias |
+| `flat` | ilustración plana | 24 colores |
+| `lineart` | trazos finos | blanco y negro con umbral adaptativo, sin rectángulo de papel; `--colors` no se aplica |
+| `pixelart` | sprites | píxeles cuadrados exactos, sin curvas, colores originales; `--smooth` no se aplica |
+| `photo-poster` | solo si lo eliges | 16 colores; avisa siempre de que el SVG será grande; con una foto necesita `--force` |
+
+`--colors N` (2-256) limita la paleta, `--precision` fija los decimales de las coordenadas (0-4; menos decimales, archivo más pequeño), `--smooth` simplifica más las curvas, `--despeckle PX` descarta manchas menores de PX x PX píxeles, `--max-size-kb` avisa si el SVG es mayor (el archivo se escribe igualmente) y `--force` traza una imagen que el análisis rechaza, lo que además exige un `--preset` explícito. Las opciones que un preset no puede usar se avisan, no se ignoran en silencio.
+
+El SVG está pensado para Figma: lleva `viewBox`, un grupo `<g id="layer-N-rrggbb">` por capa de color, el relleno como atributo en cada trazado, y no tiene `<style>`, clases, comentarios, `<metadata>`, filtros ni transformaciones. Una imagen con transparencia (por ejemplo la salida de `cut`) da un SVG con fondo transparente y sin rectángulo de fondo. El alfa se endurece antes, así que los bordes semitransparentes suaves pasan a ser bordes duros en el SVG. Cómo funciona y por qué VTracer 1.0.0 y no oxvg: [docs/VECTORIZE.md](docs/VECTORIZE.md).
+
+`hasami process <ENTRADA> [--cut] [--upscale 2|4] --vectorize <PRESET>` hace antes el recorte y el escalado, y luego analiza y traza el resultado (`<nombre>_vector.svg`). `--format`, `--quality` y `--speed` se rechazan con `--vectorize`, y las opciones de trazado de arriba se rechazan sin él.
+
+**Limitaciones.** Las fotos dan SVG pesados que rara vez se parecen a la foto (en las pruebas, una foto sintética de 256 px trazada con `photo-poster` pesó más de 100 veces lo que un logotipo del mismo tamaño), por eso se rechazan por defecto. Los degradados se convierten en bandas de color plano. No se ha verificado que Figma importe el resultado como se espera; ver [docs/FIGMA_CHECKLIST.md](docs/FIGMA_CHECKLIST.md).
+
+#### Qué flujo usar
+
+| Tienes | Haz esto | Resultado |
+| --- | --- | --- |
+| Una foto de un producto o de una persona | `hasami process foto.jpg --cut --trim --format webp` (o `avif`) | Un archivo raster transparente, pequeño y exacto |
+| Un logotipo, un icono o una ilustración plana | `hasami vectorize logo.png` y luego importa el SVG en Figma | Formas editables, una capa por color |
+| Un logotipo con un fondo que quitar antes | `hasami process logo.png --cut --vectorize logo` | Un SVG con fondo transparente |
+| No estás seguro | `hasami analyze imagen.png` | El tipo y los motivos |
 
 ### Otros comandos
 
@@ -340,6 +401,7 @@ hasami/
 ├── models.json               # Catálogo oficial de modelos (sin pesos)
 ├── tools/convert_nomos_to_onnx.py  # Solo desarrollo: conversor PyTorch -> ONNX (no forma parte del build)
 ├── docs/CONVERT_MODELS.md    # Cómo se reproduce y se publica el ONNX de upscaling
+├── docs/ANALYZE.md, VECTORIZE.md, FIGMA_CHECKLIST.md  # Heurísticas, pipeline de trazado, prueba manual en Figma
 ├── crates/
 │   ├── hasami-core/          # Motor puro (sin dependencia de CLI ni UI)
 │   │   ├── config.rs         #   Rutas de caché por SO, Device (auto/gpu/cpu)
@@ -351,10 +413,12 @@ hasami/
 │   │       ├── preview.rs    #   Hoja de vista previa blanco / negro / ajedrezado
 │   │       ├── export.rs     #   Export PNG/WebP/AVIF, reglas de rutas de salida
 │   │       ├── upscale.rs    #   Super-resolución por teselas, modos de alfa, escala 2/4
-│   │       └── vectorize.rs  #   Contrato y presets (Fase 3)
+│   │       ├── analyze.rs    #   Estadísticas de imagen y clasificación
+│   │       └── vectorize.rs  #   Trazado con VTracer, presets, SVG para Figma (+ vectorize/)
 │   ├── hasami-mcp/           # Servidor MCP por stdio (rmcp)
 │   └── hasami-cli/           # Binario `hasami` (clap)
 │       ├── src/upscale_cmd.rs, process_cmd.rs  #   `hasami upscale` y `hasami process`
+│       ├── src/analyze_cmd.rs, vectorize_cmd.rs  #   `hasami analyze` y `hasami vectorize`
 │       ├── src/i18n.rs       #   Detección de idioma y búsqueda de mensajes
 │       ├── src/errors.rs     #   Error tipado -> mensaje localizado
 │       └── locales/          #   en.json, es.json
@@ -409,4 +473,4 @@ Los modelos conservan sus licencias originales y están acreditados en [NOTICE](
 - BiRefNet Lite de ZhengPeng7 (MIT), exportación ONNX de onnx-community.
 - 4xNomosUni_span_multijpg de Philip Hofmann (CC-BY-4.0), usado para el upscaling. Convertido a ONNX, sin cambios en los pesos.
 
-Hasami se apoya en librerías open source como ONNX Runtime y Dawn, libwebp, el crate `image` de Rust, `rav1e` y `ravif` (AVIF) y `moxcms`; consulta `Cargo.lock` para la lista completa.
+Hasami se apoya en librerías open source como ONNX Runtime y Dawn, libwebp, el crate `image` de Rust, `rav1e` y `ravif` (AVIF), `moxcms` y [VTracer](https://github.com/visioncortex/vtracer) (vectorización, MIT OR Apache-2.0); consulta `Cargo.lock` para la lista completa.

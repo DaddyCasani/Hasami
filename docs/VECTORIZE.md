@@ -119,9 +119,12 @@ Evaluated and **not adopted**:
 * Soft alpha becomes hard alpha.
 * Gradients are traced as bands of flat color.
 * Line art is always black; a colored ink is not preserved.
-* The color-count default can drop a small accent color (under about 0.5 % of the image) for
-  `logo`; raise `--colors` to keep it.
-* Tracing a very large image is slow and memory hungry (the raster is copied a few times and the
-  tracer clusters every pixel). Reduce the image first if it is much larger than the artwork needs.
+* The number of colors is a cap, not a target: `logo` (8) keeps small accents (a 22 px dot on a
+  512 px image survived), but art with more flat colors than the preset allows can lose the rarest
+  ones; raise `--colors` or use `flat`.
+* Time and memory grow with the pixel count. Measured on a synthetic two-shape logo with a release
+  build: 4 MP in 1.1 s and 133 MiB peak, 16 MP in 4.4 s and 466 MiB. Complex artwork with many
+  regions takes longer than these simple shapes; reduce an image that is much larger than the
+  artwork needs.
 * Whether Figma opens and edits the result as hoped has not been verified; see
   [FIGMA_CHECKLIST.md](FIGMA_CHECKLIST.md).
