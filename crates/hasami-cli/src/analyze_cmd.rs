@@ -450,4 +450,39 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("--labels"));
     }
+
+    #[test]
+    fn an_uncertain_photo_or_illustration_recommends_both_flows() {
+        use hasami_core::pipeline::analyze::Candidate;
+        let mut analysis = hasami_core::pipeline::analyze::analyze(&RgbaImage::from_pixel(
+            32,
+            32,
+            Rgba([10, 20, 30, 255]),
+        ));
+        analysis.kind = ImageKind::Uncertain;
+        analysis.candidates = vec![
+            Candidate {
+                kind: ImageKind::Photo,
+                score: 0.02,
+                vectorizable: false,
+                recommended_preset: None,
+            },
+            Candidate {
+                kind: ImageKind::Illustration,
+                score: 0.01,
+                vectorizable: true,
+                recommended_preset: Some(VectorizePreset::Illustration),
+            },
+        ];
+        let flows = flows(&analysis);
+        assert_eq!(flows.len(), 2);
+        assert!(
+            flows[0].contains("hasami cut") && flows[0].contains("WebP"),
+            "{flows:?}"
+        );
+        assert!(
+            flows[1].contains("--preset illustration") && flows[1].contains("large"),
+            "{flows:?}"
+        );
+    }
 }

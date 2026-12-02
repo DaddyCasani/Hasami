@@ -224,16 +224,28 @@ pub fn trace(
     tuning: &VectorTuning,
     notes: &mut impl Write,
 ) -> Result<VectorizeOutput> {
-    let analysis = analyze(img);
+    trace_analyzed(&analyze(img), img, path, preset, tuning, notes)
+}
+
+/// [`trace`] for an image that has already been analyzed (the caller may have used other
+/// thresholds, or wants to show the analysis itself).
+pub fn trace_analyzed(
+    analysis: &Analysis,
+    img: &image::RgbaImage,
+    path: &Path,
+    preset: Option<VectorizePreset>,
+    tuning: &VectorTuning,
+    notes: &mut impl Write,
+) -> Result<VectorizeOutput> {
     if !analysis.vectorizable && !tuning.force {
-        bail!(refusal(path, &analysis));
+        bail!(refusal(path, analysis));
     }
     let (preset, auto) = match (preset, analysis.recommended_preset) {
         (Some(p), _) => (p, false),
         (None, Some(p)) => (p, true),
         // An unclear image never gets a preset picked for it: the user chooses.
         (None, None) if analysis.kind == ImageKind::Uncertain => {
-            bail!(uncertain_refusal(path, &analysis))
+            bail!(uncertain_refusal(path, analysis))
         }
         // A forced photo never gets a preset picked for it.
         (None, None) => bail!(t!(
@@ -558,5 +570,46 @@ mod tests {
         assert!(crate::errors::explain(&err).contains('1'), "{err:#}");
         assert!(dir.path().join("a_logo_vector.svg").exists());
         assert!(!dir.path().join("b_noise_vector.svg").exists());
+    }
+
+    #[test]
+    fn an_uncertain_image_needs_a_preset_and_the_error_offers_both_flows() {
+        let img = logo();
+        // Ask for more margin than a plain logo has: both readings stay, none wins.
+        let strict = hasami_core::pipeline::analyze::AnalyzeThresholds {
+            uncertain_below: 0.99,
+            ..Default::default()
+        };
+        let analysis = hasami_core::pipeline::analyze::analyze_with(&img, &strict);
+        assert_eq!(analysis.kind, ImageKind::Uncertain);
+        let run = |preset| {
+            let mut notes = Vec::new();
+            trace_analyzed(
+                &analysis,
+                &img,
+                Path::new("in.png"),
+                preset,
+                &VectorTuning::default(),
+                &mut notes,
+            )
+        };
+
+        let message = run(None).unwrap_err().to_string();
+        // Both readings, each with its flow, and the way out.
+        assert!(message.contains("--preset"), "{message}");
+        for candidate in analysis.candidates.iter().take(2) {
+            assert!(
+                message.contains(&analyze_cmd::kind_label(candidate.kind)),
+                "{message}"
+            );
+        }
+
+        // Choosing a preset is enough: the user has decided what the image is.
+        assert!(
+            run(Some(VectorizePreset::Illustration))
+                .unwrap()
+                .svg
+                .contains("<svg")
+        );
     }
 }
