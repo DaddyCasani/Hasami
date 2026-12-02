@@ -97,6 +97,8 @@ pub struct AnalyzeThresholds {
     // --- Line art -------------------------------------------------------------------------
     pub line_min_two_tone: f64,
     pub line_max_ink: f64,
+    /// Ink must cover at least this share of the canvas (a few stray dark pixels are not a drawing).
+    pub line_min_ink: f64,
     pub line_min_stroke_px: f64,
     pub line_max_stroke_rel: f64,
 
@@ -147,7 +149,7 @@ impl Default for AnalyzeThresholds {
             pixel_max_exact_colors: 256,
             pixel_min_block: 2,
             pixel_min_block_change: 0.08,
-            pixel_min_grid_side: 12,
+            pixel_min_grid_side: 8,
             native_pixel_max_side: 128,
             native_pixel_max_colors: 32,
             native_pixel_min_change: 0.15,
@@ -155,6 +157,7 @@ impl Default for AnalyzeThresholds {
             native_pixel_fit_cap: 0.6,
             line_min_two_tone: 0.92,
             line_max_ink: 0.35,
+            line_min_ink: 0.005,
             line_min_stroke_px: 4.0,
             line_max_stroke_rel: 0.006,
             logo_max_palette: 8,
@@ -757,29 +760,34 @@ fn pixel_block_statistics(img: &RgbaImage, stats: &mut ImageStats, th: &AnalyzeT
         let i = (y * w + x) * 4;
         key(&image::Rgba([raw[i], raw[i + 1], raw[i + 2], raw[i + 3]]))
     };
+    // The first and the last run of every line are cut by the edge of the canvas (a crop of an
+    // enlarged sprite starts in the middle of a block), so their length says nothing about the
+    // block size: they are left out.
     for y in 0..h {
-        let mut run = 1usize;
+        let (mut run, mut first) = (1usize, true);
         for x in 1..w {
             if px(x, y) == px(x - 1, y) {
                 run += 1;
             } else {
-                weights[run] += run as u64;
-                run = 1;
+                if !first {
+                    weights[run] += run as u64;
+                }
+                (run, first) = (1, false);
             }
         }
-        weights[run] += run as u64;
     }
     for x in 0..w {
-        let mut run = 1usize;
+        let (mut run, mut first) = (1usize, true);
         for y in 1..h {
             if px(x, y) == px(x, y - 1) {
                 run += 1;
             } else {
-                weights[run] += run as u64;
-                run = 1;
+                if !first {
+                    weights[run] += run as u64;
+                }
+                (run, first) = (1, false);
             }
         }
-        weights[run] += run as u64;
     }
     let total: u64 = weights.iter().sum();
     let max_k = (th.max_block_size as usize).min(w.min(h));
@@ -983,7 +991,7 @@ fn line_fit(s: &ImageStats, th: &AnalyzeThresholds) -> f64 {
     };
     let limit = line_limit(s, th);
     min_of(&[
-        margin_ge(s.ink_ratio, 0.0, 0.01),
+        margin_ge(s.ink_ratio, th.line_min_ink, th.line_min_ink),
         margin_le(s.ink_ratio, th.line_max_ink, th.line_max_ink),
         margin_ge(s.two_tone_ratio, th.line_min_two_tone, 0.08),
         margin_le(stroke, limit, limit),
