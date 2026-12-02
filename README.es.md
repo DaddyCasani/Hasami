@@ -9,8 +9,8 @@ Toolkit open source, local-first y multiplataforma (primero Linux, luego Windows
 - Quitafondos con IA, con descontaminación del borde, auto-recorte, hoja de vista previa y fondos de color sólido opcionales
 - Upscaling (SPAN x4, 2x o 4x) con RGB y alfa procesados por separado, por teselas para que las imágenes grandes quepan en memoria
 - `process` en un paso: recorte, luego upscaling, luego recorte al sujeto y exportación
-- Análisis de imagen (`analyze`): si es un logotipo, arte plano, line art, pixel art o una foto, y si merece vectorizarse
-- Vectorización SVG limpia pensada para Figma (`vectorize`), para logotipos, ilustraciones planas, line art y pixel art
+- Análisis de imagen (`analyze`): si es una foto, un logotipo, arte plano, line art, pixel art o una ilustración, y qué flujo le conviene
+- Vectorización SVG limpia pensada para Figma (`vectorize`), para logotipos, ilustraciones planas, line art, pixel art e ilustraciones digitales
 - Exportación optimizada a PNG / WebP / AVIF y SVG
 
 Incluye una CLI, un servidor MCP nativo (stdio) y, en una fase posterior, una app de escritorio hecha con Tauri v2. Todo se ejecuta en tu máquina: ninguna imagen se sube a ningún sitio.
@@ -27,7 +27,7 @@ Incluye una CLI, un servidor MCP nativo (stdio) y, en una fase posterior, una ap
 
 \* El modelo de upscaling aún no está publicado como archivo ONNX, así que `hasami upscale` no puede descargarlo: ejecútalo con `--model-path` y un archivo que hayas convertido tú ([docs/CONVERT_MODELS.md](docs/CONVERT_MODELS.md)). Todo lo demás de la Fase 2 funciona sin pasos extra.
 
-\*\* La importación en Figma aún no la ha verificado el autor: sigue [docs/FIGMA_CHECKLIST.md](docs/FIGMA_CHECKLIST.md) y cuenta lo que veas. Los umbrales del análisis se ajustaron solo con imágenes sintéticas ([docs/ANALYZE.md](docs/ANALYZE.md)). El trazador, VTracer 1.0.0, es una versión estable pero con apenas unos días de vida al escribir esto; está fijado a esa versión exacta.
+\*\* La importación en Figma aún no la ha verificado el autor: sigue [docs/FIGMA_CHECKLIST.md](docs/FIGMA_CHECKLIST.md) y cuenta lo que veas. Los umbrales del análisis son provisionales: se fijaron con imágenes sintéticas y unas pocas reales, menos de 5 por clase ([docs/ANALYZE.md](docs/ANALYZE.md)). El trazador, VTracer 1.0.0, es una versión estable pero con apenas unos días de vida al escribir esto; está fijado a esa versión exacta.
 
 Las tools MCP `list_images` y `analyze_image` funcionan hoy; `cut_background`, `upscale`, `vectorize` y `export_assets` conservan su firma final pero aún no están conectadas al motor (el servidor MCP se dejó intacto a propósito en las Fases 2 y 3). Para vectorizar usa la CLI.
 
@@ -195,10 +195,21 @@ El orden es fijo, y es el único que da buenos resultados:
 ### `hasami analyze`
 
 ```text
-hasami analyze <ENTRADA> [--json]
+hasami analyze <ENTRADA> [--json] [--thresholds JSON]
+hasami analyze <CARPETA> --labels CSV [--json] [--thresholds JSON]
 ```
 
-Mide la imagen y dice qué es: `logotipo`, `ilustración plana`, `line art`, `pixel art` o `foto`, con una confianza, si merece vectorizarse, el preset recomendado y los motivos en lenguaje llano.
+Mide la imagen y dice qué es, con una confianza, si merece vectorizarse, el preset recomendado y los motivos en lenguaje llano. Distingue siete veredictos, cada uno con su flujo:
+
+| Tipo | Flujo |
+| --- | --- |
+| foto | `hasami cut` y exportar a WebP o AVIF |
+| logotipo | `hasami vectorize --preset logo` |
+| ilustración plana | `hasami vectorize --preset flat` |
+| line art | `hasami vectorize --preset lineart` |
+| pixel art | `hasami vectorize --preset pixelart` |
+| ilustración (arte digital, anime, cel shading, pintura, arte de videojuegos) | `hasami cut` (WebP o AVIF), o `hasami vectorize --preset illustration` (el SVG es grande) |
+| incierto | se listan las dos lecturas más cercanas con el flujo de cada una; elige tú el preset |
 
 ```text
 logo.png (512x512 px)
@@ -210,16 +221,18 @@ Por qué:
   - Un fondo liso (67.5 % de un solo color, 0 % transparente) alrededor de formas compactas.
 ```
 
-`--json` imprime el mismo resultado con claves en inglés, para scripts. Las mediciones, los umbrales y sus límites están en [docs/ANALYZE.md](docs/ANALYZE.md). La clasificación es una heurística ajustada con imágenes sintéticas: una confianza baja significa "míralo tú".
+`--json` imprime el mismo resultado con claves en inglés, para scripts. Las mediciones, los umbrales y sus límites están en [docs/ANALYZE.md](docs/ANALYZE.md). La clasificación es una heurística con umbrales provisionales (las imágenes reales con que se fijaron son menos de 5 por clase): una confianza baja, o un veredicto `uncertain`, significa "míralo tú".
+
+Con `--labels` el argumento es una carpeta y el comando compara el análisis con **tus** etiquetas (un CSV con líneas `file,kind`): exactitud, matriz de confusión, número de imágenes por clase (con un aviso por debajo de 5 por clase) y cada imagen mal clasificada con sus puntuaciones y medidas. Los archivos sin etiqueta se listan, nunca se adivinan. `--thresholds` carga un JSON de `AnalyzeThresholds` (cualquier subconjunto de campos) para probar otros umbrales sin recompilar. El formato del archivo de etiquetas está en [docs/ANALYZE.md](docs/ANALYZE.md#calibrating-on-your-images).
 
 ### `hasami vectorize`
 
 ```text
-hasami vectorize <ENTRADA> [--preset logo|flat|lineart|pixelart|photo-poster] [--colors N]
+hasami vectorize <ENTRADA> [--preset logo|flat|lineart|pixelart|illustration|photo-poster] [--colors N]
                  [--precision DECIMALES] [--smooth] [--despeckle PX] [--max-size-kb KB] [--force]
 ```
 
-Traza una imagen, o todas las `jpg`/`jpeg`/`png`/`webp` de una carpeta, a `<nombre>_vector.svg`. Primero se analiza la imagen: sin `--preset` se usa el recomendado (y se avisa), y una imagen que el análisis rechaza (una foto) **no se traza**; el mensaje explica el motivo y sugiere el flujo alternativo. Las reglas de lote son las de `cut`: no se sobrescribe nada, nunca se toman como entrada `*_cut.*`, `*_preview.*` ni `*_vector.*`, y los fallos se listan en un resumen.
+Traza una imagen, o todas las `jpg`/`jpeg`/`png`/`webp` de una carpeta, a `<nombre>_vector.svg`. Primero se analiza la imagen: sin `--preset` se usa el recomendado (y se avisa), y una imagen que el análisis rechaza (una foto) **no se traza**; el mensaje explica el motivo y sugiere el flujo alternativo. Una imagen `uncertain` tampoco se traza salvo que pases `--preset`; el mensaje lista entonces las dos lecturas y el flujo de cada una. Las reglas de lote son las de `cut`: no se sobrescribe nada, nunca se toman como entrada `*_cut.*`, `*_preview.*` ni `*_vector.*`, y los fallos se listan en un resumen.
 
 | Preset | Para | Notas |
 | --- | --- | --- |
@@ -227,6 +240,7 @@ Traza una imagen, o todas las `jpg`/`jpeg`/`png`/`webp` de una carpeta, a `<nomb
 | `flat` | ilustración plana | 24 colores |
 | `lineart` | trazos finos | blanco y negro con umbral adaptativo, sin rectángulo de papel; `--colors` no se aplica |
 | `pixelart` | sprites | píxeles cuadrados exactos, sin curvas, colores originales; `--smooth` no se aplica |
+| `illustration` | arte digital con sombreado | 32 colores (entre 16 y 48 va mejor), filtro de motas, curvas suaves; el SVG es grande (cientos de KiB); lo recomienda `analyze` para ilustraciones |
 | `photo-poster` | solo si lo eliges | 16 colores; avisa siempre de que el SVG será grande; con una foto necesita `--force` |
 
 `--colors N` (2-256) limita la paleta, `--precision` fija los decimales de las coordenadas (0-4; menos decimales, archivo más pequeño), `--smooth` simplifica más las curvas, `--despeckle PX` descarta manchas menores de PX x PX píxeles, `--max-size-kb` avisa si el SVG es mayor (el archivo se escribe igualmente) y `--force` traza una imagen que el análisis rechaza, lo que además exige un `--preset` explícito. Las opciones que un preset no puede usar se avisan, no se ignoran en silencio.
@@ -243,6 +257,7 @@ El SVG está pensado para Figma: lleva `viewBox`, un grupo `<g id="layer-N-rrggb
 | --- | --- | --- |
 | Una foto de un producto o de una persona | `hasami process foto.jpg --cut --trim --format webp` (o `avif`) | Un archivo raster transparente, pequeño y exacto |
 | Un logotipo, un icono o una ilustración plana | `hasami vectorize logo.png` y luego importa el SVG en Figma | Formas editables, una capa por color |
+| Una ilustración digital (anime, cel shading, pintura, arte de videojuegos) | `hasami process arte.png --cut --format webp`, o `hasami vectorize arte.png --preset illustration` | Un raster pequeño, o un SVG grande con el sombreado en capas planas |
 | Un logotipo con un fondo que quitar antes | `hasami process logo.png --cut --vectorize logo` | Un SVG con fondo transparente |
 | No estás seguro | `hasami analyze imagen.png` | El tipo y los motivos |
 
@@ -414,11 +429,12 @@ hasami/
 │   │       ├── export.rs     #   Export PNG/WebP/AVIF, reglas de rutas de salida
 │   │       ├── upscale.rs    #   Super-resolución por teselas, modos de alfa, escala 2/4
 │   │       ├── analyze.rs    #   Estadísticas de imagen y clasificación
+│   │       ├── calibration.rs #   Evaluación de `analyze` con tus propias etiquetas
 │   │       └── vectorize.rs  #   Trazado con VTracer, presets, SVG para Figma (+ vectorize/)
 │   ├── hasami-mcp/           # Servidor MCP por stdio (rmcp)
 │   └── hasami-cli/           # Binario `hasami` (clap)
 │       ├── src/upscale_cmd.rs, process_cmd.rs  #   `hasami upscale` y `hasami process`
-│       ├── src/analyze_cmd.rs, vectorize_cmd.rs  #   `hasami analyze` y `hasami vectorize`
+│       ├── src/analyze_cmd.rs, calibrate_cmd.rs, vectorize_cmd.rs  #   `hasami analyze` y `hasami vectorize`
 │       ├── src/i18n.rs       #   Detección de idioma y búsqueda de mensajes
 │       ├── src/errors.rs     #   Error tipado -> mensaje localizado
 │       └── locales/          #   en.json, es.json

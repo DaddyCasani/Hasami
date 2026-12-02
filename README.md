@@ -9,8 +9,8 @@ Open-source, local-first and cross-platform (Linux first, then Windows and macOS
 - AI background removal with edge decontamination, auto-trim, a preview sheet and optional solid-color backgrounds
 - Upscaling (SPAN x4, 2x or 4x) with RGB and alpha processed separately, tiled so large images fit in memory
 - One-step `process`: cut, then upscale, then trim and export
-- Image analysis (`analyze`): is it a logo, flat art, line art, pixel art or a photo, and is it worth vectorizing
-- Clean SVG vectorization meant for Figma (`vectorize`), for logos, flat illustrations, line art and pixel art
+- Image analysis (`analyze`): is it a photo, a logo, flat art, line art, pixel art or an illustration, and which flow suits it
+- Clean SVG vectorization meant for Figma (`vectorize`), for logos, flat illustrations, line art, pixel art and digital illustrations
 - Optimized export to PNG / WebP / AVIF and SVG
 
 It ships a CLI, a native MCP server (stdio) and, in a later phase, a desktop app built with Tauri v2. Everything runs on your machine: no image is ever uploaded anywhere.
@@ -27,7 +27,7 @@ It ships a CLI, a native MCP server (stdio) and, in a later phase, a desktop app
 
 \* The upscaling model is not published as an ONNX file yet, so `hasami upscale` cannot download it: run it with `--model-path` and a file you converted yourself ([docs/CONVERT_MODELS.md](docs/CONVERT_MODELS.md)). Everything else in Phase 2 works out of the box.
 
-\*\* Figma import has not been verified by the author yet: follow [docs/FIGMA_CHECKLIST.md](docs/FIGMA_CHECKLIST.md) and report what you see. The analysis thresholds were tuned on synthetic images only ([docs/ANALYZE.md](docs/ANALYZE.md)). The tracer, VTracer 1.0.0, is a stable release but only a few days old at the time of writing; it is pinned to that exact version.
+\*\* Figma import has not been verified by the author yet: follow [docs/FIGMA_CHECKLIST.md](docs/FIGMA_CHECKLIST.md) and report what you see. The analysis thresholds are provisional: they were set on synthetic images and a handful of real ones, with fewer than 5 per class ([docs/ANALYZE.md](docs/ANALYZE.md)). The tracer, VTracer 1.0.0, is a stable release but only a few days old at the time of writing; it is pinned to that exact version.
 
 The MCP tools `list_images` and `analyze_image` work today; `cut_background`, `upscale`, `vectorize` and `export_assets` keep their final signatures but are not wired to the engine yet (the MCP server was deliberately left untouched in Phases 2 and 3). Use the CLI for vectorizing.
 
@@ -195,10 +195,21 @@ The order is fixed, and it is the only one that gives good results:
 ### `hasami analyze`
 
 ```text
-hasami analyze <INPUT> [--json]
+hasami analyze <INPUT> [--json] [--thresholds JSON]
+hasami analyze <FOLDER> --labels CSV [--json] [--thresholds JSON]
 ```
 
-Measures the image and says what it is: `logo`, `flat illustration`, `line art`, `pixel art` or `photo`, with a confidence, whether it is worth vectorizing, the recommended preset and the reasons in plain words.
+Measures the image and says what it is, with a confidence, whether it is worth vectorizing, the recommended preset and the reasons in plain words. It tells seven verdicts apart, each with its flow:
+
+| Type | Flow |
+| --- | --- |
+| photo | `hasami cut`, then export WebP or AVIF |
+| logo | `hasami vectorize --preset logo` |
+| flat illustration | `hasami vectorize --preset flat` |
+| line art | `hasami vectorize --preset lineart` |
+| pixel art | `hasami vectorize --preset pixelart` |
+| illustration (digital art, anime, cel shading, painting, game art) | `hasami cut` (WebP or AVIF), or `hasami vectorize --preset illustration` (the SVG is large) |
+| uncertain | the two closest readings are listed with the flow of each; choose a preset yourself |
 
 ```text
 logo.png (512x512 px)
@@ -210,16 +221,18 @@ Why:
   - A plain background (67.5 % in one color, 0 % transparent) around compact shapes.
 ```
 
-`--json` prints the same result with English keys, for scripts. The measurements, thresholds and their limits are in [docs/ANALYZE.md](docs/ANALYZE.md). The classification is a heuristic: it was tuned on synthetic images, so treat a low confidence as "look at it yourself".
+`--json` prints the same result with English keys, for scripts. The measurements, thresholds and their limits are in [docs/ANALYZE.md](docs/ANALYZE.md). The classification is a heuristic with provisional thresholds (the real images used to set them are fewer than 5 per class), so treat a low confidence, or an `uncertain` verdict, as "look at it yourself".
+
+With `--labels` the argument is a folder and the command checks the analysis against **your** labels (a CSV with `file,kind` lines): accuracy, a confusion matrix, the number of images per class (with a warning below 5 per class) and every misclassified image with its scores and measures. Files without a label are listed, never guessed. `--thresholds` loads an `AnalyzeThresholds` JSON (any subset of fields) to try other thresholds without recompiling. The label file format is in [docs/ANALYZE.md](docs/ANALYZE.md#calibrating-on-your-images).
 
 ### `hasami vectorize`
 
 ```text
-hasami vectorize <INPUT> [--preset logo|flat|lineart|pixelart|photo-poster] [--colors N]
+hasami vectorize <INPUT> [--preset logo|flat|lineart|pixelart|illustration|photo-poster] [--colors N]
                  [--precision DECIMALS] [--smooth] [--despeckle PX] [--max-size-kb KB] [--force]
 ```
 
-Traces an image, or every `jpg`/`jpeg`/`png`/`webp` in a folder, to `<name>_vector.svg`. The image is analyzed first: without `--preset` the recommended preset is used (and announced), and an image that the analysis rejects (a photo) is **not traced**; the message explains why and suggests the alternative flow. Batch rules are those of `cut`: nothing is overwritten, `*_cut.*`, `*_preview.*` and `*_vector.*` are never taken as input, and failures are listed in a summary.
+Traces an image, or every `jpg`/`jpeg`/`png`/`webp` in a folder, to `<name>_vector.svg`. The image is analyzed first: without `--preset` the recommended preset is used (and announced), and an image that the analysis rejects (a photo) is **not traced**; the message explains why and suggests the alternative flow. An `uncertain` image is not traced either unless you pass `--preset`; the message then lists the two readings and the flow of each. Batch rules are those of `cut`: nothing is overwritten, `*_cut.*`, `*_preview.*` and `*_vector.*` are never taken as input, and failures are listed in a summary.
 
 | Preset | For | Notes |
 | --- | --- | --- |
@@ -227,6 +240,7 @@ Traces an image, or every `jpg`/`jpeg`/`png`/`webp` in a folder, to `<name>_vect
 | `flat` | flat illustration | 24 colors |
 | `lineart` | thin strokes | black and white with an adaptive threshold, no paper rectangle; `--colors` does not apply |
 | `pixelart` | sprites | exact square pixels, no curves, original colors; `--smooth` does not apply |
+| `illustration` | digital art with shading | 32 colors (16 to 48 work best), speckle filter, smooth curves; the SVG is large (hundreds of KiB); recommended by `analyze` for illustrations |
 | `photo-poster` | explicit opt-in | 16 colors; always warns that the SVG is large; needs `--force` for a photo |
 
 `--colors N` (2-256) caps the palette, `--precision` sets the decimals of path coordinates (0-4; fewer decimals, smaller file), `--smooth` simplifies curves more, `--despeckle PX` drops patches smaller than PX x PX pixels, `--max-size-kb` warns when the SVG is larger (the file is still written) and `--force` traces an image that the analysis rejects, which also needs an explicit `--preset`. Flags that a preset cannot use are reported, not ignored silently.
@@ -243,6 +257,7 @@ The SVG is written for Figma: a `viewBox`, one `<g id="layer-N-rrggbb">` group p
 | --- | --- | --- |
 | A photo of a product or a person | `hasami process photo.jpg --cut --trim --format webp` (or `avif`) | A transparent raster file, small and exact |
 | A logo, an icon or a flat illustration | `hasami vectorize logo.png`, then import the SVG into Figma | Editable shapes, one layer per color |
+| A digital illustration (anime, cel shading, painting, game art) | `hasami process art.png --cut --format webp`, or `hasami vectorize art.png --preset illustration` | A small raster, or a large SVG with the shading as flat layers |
 | A logo with a background to remove first | `hasami process logo.png --cut --vectorize logo` | An SVG with a transparent background |
 | Not sure | `hasami analyze image.png` | The type and the reasons |
 
@@ -414,11 +429,12 @@ hasami/
 │   │       ├── export.rs     #   PNG/WebP/AVIF export, output path rules
 │   │       ├── upscale.rs    #   Tiled super-resolution, alpha modes, scale 2/4
 │   │       ├── analyze.rs    #   Image statistics and classification
+│   │       ├── calibration.rs #   Scoring of `analyze` against your own labels
 │   │       └── vectorize.rs  #   VTracer tracing, presets, Figma-oriented SVG (+ vectorize/)
 │   ├── hasami-mcp/           # MCP server over stdio (rmcp)
 │   └── hasami-cli/           # `hasami` binary (clap)
 │       ├── src/upscale_cmd.rs, process_cmd.rs  #   `hasami upscale` and `hasami process`
-│       ├── src/analyze_cmd.rs, vectorize_cmd.rs  #   `hasami analyze` and `hasami vectorize`
+│       ├── src/analyze_cmd.rs, calibrate_cmd.rs, vectorize_cmd.rs  #   `hasami analyze` and `hasami vectorize`
 │       ├── src/i18n.rs       #   Language detection and message lookup
 │       ├── src/errors.rs     #   Typed error -> localized message
 │       └── locales/          #   en.json, es.json
