@@ -5,6 +5,7 @@ mod errors;
 mod i18n;
 mod process_cmd;
 mod upscale_cmd;
+mod vectorize_cmd;
 
 use std::{
     io::{IsTerminal, Write},
@@ -30,7 +31,6 @@ use hasami_core::{
             ExportReport, export_image_unique_tuned, resolve_output_path,
         },
         preview::render_preview,
-        vectorize::{VectorizeOptions, VectorizePreset, Vectorizer, VtracerVectorizer},
     },
 };
 use i18n::{Lang, t};
@@ -47,6 +47,7 @@ const RESULT_SUFFIXES: &[&str] = &[
     upscale_cmd::UPSCALE_SUFFIXES[0],
     upscale_cmd::UPSCALE_SUFFIXES[1],
     process_cmd::PROCESS_SUFFIX,
+    vectorize_cmd::VECTOR_SUFFIX,
 ];
 /// Input extensions accepted when processing a folder.
 const INPUT_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp"];
@@ -107,8 +108,8 @@ enum Command {
     Process(process_cmd::ProcessArgs),
     /// Measure an image and say whether (and with which preset) it is worth vectorizing.
     Analyze(analyze_cmd::AnalyzeArgs),
-    /// Vectorize an image to SVG (Phase 3; not implemented yet).
-    Vectorize(VectorizeArgs),
+    /// Trace an image (or every image in a folder) to a clean SVG for Figma.
+    Vectorize(vectorize_cmd::VectorizeArgs),
     /// Manage the model catalog and cache.
     #[command(subcommand)]
     Models(ModelsCommand),
@@ -339,35 +340,6 @@ fn parse_background(s: &str) -> Result<Background, String> {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-enum PresetArg {
-    Logo,
-    Flat,
-    PixelArt,
-}
-
-impl From<PresetArg> for VectorizePreset {
-    fn from(value: PresetArg) -> Self {
-        match value {
-            PresetArg::Logo => Self::Logo,
-            PresetArg::Flat => Self::Flat,
-            PresetArg::PixelArt => Self::PixelArt,
-        }
-    }
-}
-
-#[derive(Debug, Args)]
-struct VectorizeArgs {
-    /// Input image.
-    input: PathBuf,
-    /// Output SVG file.
-    #[arg(short, long)]
-    output: Option<PathBuf>,
-    /// Tracing preset.
-    #[arg(short, long, value_enum, default_value_t = PresetArg::Logo)]
-    preset: PresetArg,
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
 enum TaskArg {
     BackgroundRemoval,
     Upscale,
@@ -449,7 +421,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Upscale(args) => upscale_cmd::run(config, args).await,
         Command::Process(args) => process_cmd::run(config, args).await,
         Command::Analyze(args) => analyze_cmd::run(args),
-        Command::Vectorize(args) => cmd_vectorize(args),
+        Command::Vectorize(args) => vectorize_cmd::run(args),
         Command::Models(cmd) => cmd_models(config, cmd).await,
         Command::Doctor(args) => cmd_doctor(config, args),
         Command::Mcp => hasami_mcp::serve_stdio(config).await,
@@ -607,12 +579,29 @@ struct Plan {
 /// The destinations are the *desired* ones: when writing, [`export_image_unique`] adds `_1`, `_2`... if
 /// they already exist, so nothing is overwritten.
 fn plan_jobs(args: &IoArgs, suffix: &str, format: ExportFormat) -> Result<Plan> {
-    let batch = args.input.is_dir();
+    plan_jobs_raw(
+        &args.input,
+        args.out.as_deref(),
+        args.out_dir.as_deref(),
+        suffix,
+        format,
+    )
+}
 
-    if batch && args.out.is_some() {
+/// [`plan_jobs`] from the bare input and output selection (for commands without `IoArgs`).
+fn plan_jobs_raw(
+    input: &Path,
+    out: Option<&Path>,
+    out_dir: Option<&Path>,
+    suffix: &str,
+    format: ExportFormat,
+) -> Result<Plan> {
+    let batch = input.is_dir();
+
+    if batch && out.is_some() {
         bail!(t!("cut.err_out_with_folder"));
     }
-    if let Some(out) = &args.out {
+    if let Some(out) = out {
         let ends_with_sep = out
             .as_os_str()
             .to_string_lossy()
@@ -621,7 +610,7 @@ fn plan_jobs(args: &IoArgs, suffix: &str, format: ExportFormat) -> Result<Plan> 
             bail!(t!("cut.err_out_is_dir", path = out.display()));
         }
     }
-    if let Some(dir) = &args.out_dir {
+    if let Some(dir) = out_dir {
         if dir.is_file() {
             bail!(t!("cut.err_out_dir_is_file", path = dir.display()));
         }
@@ -629,8 +618,8 @@ fn plan_jobs(args: &IoArgs, suffix: &str, format: ExportFormat) -> Result<Plan> 
             .with_context(|| t!("cut.err_create_dir", path = dir.display()))?;
     }
 
-    let inputs = collect_inputs(&args.input, args.out_dir.as_deref())?;
-    let target = args.out_dir.as_deref().or(args.out.as_deref());
+    let inputs = collect_inputs(input, out_dir)?;
+    let target = out_dir.or(out);
     let jobs = inputs
         .files
         .into_iter()
@@ -1074,14 +1063,6 @@ fn load_image_to(path: &Path, warnings: &mut impl Write) -> Result<image::Dynami
 
 fn load_image(path: &Path) -> Result<image::DynamicImage> {
     load_image_to(path, &mut std::io::stderr())
-}
-
-fn cmd_vectorize(args: VectorizeArgs) -> Result<()> {
-    let img = load_image(&args.input)?;
-    let options = VectorizeOptions::from_preset(args.preset.into());
-    let _ = args.output;
-    let _out = VtracerVectorizer.vectorize(&img, &options)?;
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------

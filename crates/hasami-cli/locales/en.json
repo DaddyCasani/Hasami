@@ -155,5 +155,14 @@
   "analyze.reason.few_flat_colors": "Only {palette_colors} significant flat colors; {flat_block_ratio} % of the image is perfectly flat.",
   "analyze.reason.plain_background": "A plain background ({dominant_color_ratio} % in one color, {transparent_ratio} % transparent) around compact shapes.",
   "analyze.reason.flat_areas": "{palette_colors} flat colors fill the canvas ({flat_block_ratio} % of it is perfectly flat).",
-  "analyze.reason.not_flat_enough": "Not enough flat areas ({flat_block_ratio} % flat blocks, {palette_colors} colors) to trace cleanly."
+  "analyze.reason.not_flat_enough": "Not enough flat areas ({flat_block_ratio} % flat blocks, {palette_colors} colors) to trace cleanly.",
+  "vectorize.err_out_not_svg": "`{path}` does not end in .svg. Vectorized output is always an SVG file.",
+  "vectorize.err_not_vectorizable": "`{path}` was not vectorized: it looks like a {kind} (confidence {confidence} %).{reasons}\nBetter flow: `hasami cut` to remove the background, then export WebP or AVIF. To trace it anyway, add --force and choose a preset, for example `--force --preset photo-poster`.",
+  "vectorize.err_force_needs_preset": "`{path}` is not worth vectorizing and --force does not pick a preset for it. Choose one with --preset (for example `--preset photo-poster`).",
+  "vectorize.warn_forced": "Warning: `{path}` looks like a {kind}; tracing it anyway because of --force.",
+  "vectorize.preset_auto": "Preset: {preset} (chosen from the analysis: {kind}).",
+  "vectorize.warn_colors_lineart": "Warning: --colors is ignored by the lineart preset, which is always black and white.",
+  "vectorize.warn_smooth_pixelart": "Warning: --smooth is ignored by the pixelart preset, which never smooths.",
+  "vectorize.warn_poster": "Warning: the photo-poster preset gives large SVGs that rarely look like the photo. `hasami cut` plus WebP or AVIF is usually the better flow.",
+  "vectorize.warn_max_size": "Warning: the SVG for `{path}` is {kib} KiB, over the {limit} KiB limit. Try fewer --colors, a higher --despeckle, --smooth or fewer --precision decimals."
 }

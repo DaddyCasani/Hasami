@@ -155,5 +155,14 @@
   "analyze.reason.few_flat_colors": "Solo {palette_colors} colores planos significativos; el {flat_block_ratio} % de la imagen es perfectamente plano.",
   "analyze.reason.plain_background": "Un fondo liso ({dominant_color_ratio} % de un solo color, {transparent_ratio} % transparente) alrededor de formas compactas.",
   "analyze.reason.flat_areas": "{palette_colors} colores planos llenan el lienzo (el {flat_block_ratio} % es perfectamente plano).",
-  "analyze.reason.not_flat_enough": "Hay pocas zonas planas ({flat_block_ratio} % de bloques planos, {palette_colors} colores) para vectorizar limpiamente."
+  "analyze.reason.not_flat_enough": "Hay pocas zonas planas ({flat_block_ratio} % de bloques planos, {palette_colors} colores) para vectorizar limpiamente.",
+  "vectorize.err_out_not_svg": "`{path}` no termina en .svg. La salida vectorizada siempre es un archivo SVG.",
+  "vectorize.err_not_vectorizable": "`{path}` no se vectorizó: parece una {kind} (confianza {confidence} %).{reasons}\nMejor flujo: `hasami cut` para quitar el fondo y exportar a WebP o AVIF. Para vectorizarla de todos modos, añade --force y elige un preset, por ejemplo `--force --preset photo-poster`.",
+  "vectorize.err_force_needs_preset": "`{path}` no merece vectorizarse y --force no le elige preset. Elige uno con --preset (por ejemplo `--preset photo-poster`).",
+  "vectorize.warn_forced": "Aviso: `{path}` parece una {kind}; se vectoriza de todos modos por --force.",
+  "vectorize.preset_auto": "Preset: {preset} (elegido por el análisis: {kind}).",
+  "vectorize.warn_colors_lineart": "Aviso: el preset lineart ignora --colors, porque siempre es blanco y negro.",
+  "vectorize.warn_smooth_pixelart": "Aviso: el preset pixelart ignora --smooth, porque nunca suaviza.",
+  "vectorize.warn_poster": "Aviso: el preset photo-poster da SVG grandes que rara vez se parecen a la foto. `hasami cut` y exportar a WebP o AVIF suele ser mejor flujo.",
+  "vectorize.warn_max_size": "Aviso: el SVG de `{path}` pesa {kib} KiB y supera el límite de {limit} KiB. Prueba con menos --colors, un --despeckle mayor, --smooth o menos decimales en --precision."
 }

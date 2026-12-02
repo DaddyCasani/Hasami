@@ -294,12 +294,13 @@ mod tests {
     }
 
     /// Rust sources that call `t!`.
-    const SOURCES: [(&str, &str); 5] = [
+    const SOURCES: [(&str, &str); 6] = [
         ("main.rs", include_str!("main.rs")),
         ("errors.rs", include_str!("errors.rs")),
         ("upscale_cmd.rs", include_str!("upscale_cmd.rs")),
         ("process_cmd.rs", include_str!("process_cmd.rs")),
         ("analyze_cmd.rs", include_str!("analyze_cmd.rs")),
+        ("vectorize_cmd.rs", include_str!("vectorize_cmd.rs")),
     ];
 
     /// Code of a source file without its `#[cfg(test)]` module.
