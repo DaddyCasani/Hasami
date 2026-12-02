@@ -26,3 +26,7 @@ cache/
 .DS_Store
 *.swp
 .env
+hasami-test/
+hasami-tests/
+samples/
+calibration/
