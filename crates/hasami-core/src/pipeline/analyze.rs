@@ -24,6 +24,12 @@ pub const EXACT_COLOR_CAP: usize = 65_536;
 /// For white noise of standard deviation sigma the 4-neighbor Laplacian has mean absolute value
 /// `sqrt(20) * sqrt(2 / pi) * sigma`, about 3.57 sigma.
 const LAPLACIAN_TO_SIGMA: f64 = 3.57;
+/// The block-boundary ratio is only meaningful when the steps inside blocks average at least this.
+const MIN_INNER_STEP: f64 = 0.05;
+/// The quantization error is measured on at most this many visible pixels.
+const QUANT_SAMPLES: usize = 160_000;
+/// PSNR reported when the reduced palette reproduces the sample exactly.
+pub const QUANT_PSNR_CAP: f64 = 60.0;
 
 /// Every number that decides what the analysis measures and what it concludes, in one place.
 ///
@@ -49,6 +55,10 @@ pub struct AnalyzeThresholds {
     pub max_block_size: u32,
     /// Share of same-color runs that must be multiples of k for a block size k to be detected.
     pub pixel_min_run_fraction: f64,
+    /// Neighbor steps up to this many levels are noise, not gradient (JPEG and sensor noise).
+    pub gradient_floor: u8,
+    /// Number of colors of the palette the quantization-error measure reconstructs the image with.
+    pub quant_colors: u32,
 
     // --- Photo signals (any of them makes the image a photo) ----------------------------
     /// Share of smooth (gradient or texture) blocks.
@@ -99,6 +109,8 @@ impl Default for AnalyzeThresholds {
             tone_distance: 96,
             max_block_size: 64,
             pixel_min_run_fraction: 0.98,
+            gradient_floor: 3,
+            quant_colors: 32,
             photo_min_smooth_blocks: 0.20,
             photo_min_palette: 48,
             photo_min_entropy: 6.5,
@@ -182,6 +194,19 @@ pub struct ImageStats {
     pub smooth_block_ratio: f64,
     /// Share of 8x8 blocks that contain a hard edge.
     pub busy_block_ratio: f64,
+    /// PSNR in dB between the image and a copy reduced to `quant_colors` colors (median cut plus
+    /// two refinement passes), over a sample of at most 160,000 visible pixels. High for art made
+    /// of few colors, low for photographs. Capped at 60.
+    pub quant_psnr: f64,
+    /// Share of pixels whose largest neighbor step is a soft gradient: at least `gradient_floor`
+    /// and below `edge_step`.
+    pub soft_gradient_ratio: f64,
+    /// Share of the total gradient (sum of neighbor steps above `gradient_floor`) that sits on
+    /// hard edges (steps of at least `edge_step`) instead of on soft gradients.
+    pub edge_energy_share: f64,
+    /// Mean soft step across the 8x8 block boundaries over the mean soft step inside the blocks.
+    /// About 1 without JPEG compression, clearly above 1 with it (1 when too little to tell).
+    pub jpeg_blockiness: f64,
     /// Noise sigma (levels) estimated from the mean absolute Laplacian over the pixels of flat
     /// and smooth blocks (0 for perfectly flat art, 1 to 2 for typical JPEG, more for grain).
     pub noise_level: f64,
@@ -315,6 +340,10 @@ pub fn compute_stats_with(img: &RgbaImage, th: &AnalyzeThresholds) -> ImageStats
         flat_block_ratio: 0.0,
         smooth_block_ratio: 0.0,
         busy_block_ratio: 0.0,
+        quant_psnr: 0.0,
+        soft_gradient_ratio: 0.0,
+        edge_energy_share: 0.0,
+        jpeg_blockiness: 1.0,
         noise_level: 0.0,
         two_tone_ratio: 0.0,
         ink_ratio: 0.0,
@@ -374,28 +403,72 @@ pub fn compute_stats_with(img: &RgbaImage, th: &AnalyzeThresholds) -> ImageStats
         .unwrap_or((0, 0));
     stats.dominant_color_ratio = ratio(u64::from(dominant_count), visible);
 
-    // --- Pass 2: edges ----------------------------------------------------------------------
+    // --- Pass 2: edges, gradient distribution and block-boundary steps ------------------------
     let (mut edges, mut hard) = (0u64, 0u64);
+    let (mut soft_pixels, mut soft_energy, mut edge_energy) = (0u64, 0f64, 0f64);
+    // Soft steps (below the edge step) across 8x8 block boundaries and inside blocks.
+    let (mut bound_sum, mut bound_n, mut inner_sum, mut inner_n) = (0f64, 0u64, 0f64, 0u64);
     for y in 0..h {
         for x in 0..w {
             let p = img.get_pixel(x, y);
-            let mut d = 0;
+            let (mut dr, mut dd) = (0u8, 0u8);
             if x + 1 < w {
-                d = d.max(diff(p, img.get_pixel(x + 1, y)));
+                dr = diff(p, img.get_pixel(x + 1, y));
+                if dr < th.edge_step {
+                    if (x + 1) % BLOCK == 0 {
+                        bound_sum += f64::from(dr);
+                        bound_n += 1;
+                    } else {
+                        inner_sum += f64::from(dr);
+                        inner_n += 1;
+                    }
+                }
             }
             if y + 1 < h {
-                d = d.max(diff(p, img.get_pixel(x, y + 1)));
+                dd = diff(p, img.get_pixel(x, y + 1));
+                if dd < th.edge_step {
+                    if (y + 1) % BLOCK == 0 {
+                        bound_sum += f64::from(dd);
+                        bound_n += 1;
+                    } else {
+                        inner_sum += f64::from(dd);
+                        inner_n += 1;
+                    }
+                }
             }
+            let d = dr.max(dd);
             if d >= th.edge_step {
                 edges += 1;
+                edge_energy += f64::from(d);
                 if d >= th.hard_step {
                     hard += 1;
                 }
+            } else if d >= th.gradient_floor {
+                soft_pixels += 1;
+                soft_energy += f64::from(d);
             }
         }
     }
     stats.edge_density = ratio(edges, total);
     stats.edge_sharpness = ratio(hard, edges);
+    stats.soft_gradient_ratio = ratio(soft_pixels, total);
+    stats.edge_energy_share = if edge_energy + soft_energy > 0.0 {
+        edge_energy / (edge_energy + soft_energy)
+    } else {
+        1.0
+    };
+    let (bound_mean, inner_mean) = (
+        bound_sum / bound_n.max(1) as f64,
+        inner_sum / inner_n.max(1) as f64,
+    );
+    stats.jpeg_blockiness = if inner_mean >= MIN_INNER_STEP && bound_n > 0 {
+        bound_mean / inner_mean
+    } else {
+        1.0
+    };
+
+    // --- Pass 2b: reconstruction error with a reduced palette ---------------------------------
+    stats.quant_psnr = quantization_psnr(img, th.quant_colors as usize);
 
     // --- Pass 3: blocks and noise -----------------------------------------------------------
     block_statistics(img, &mut stats, th);
@@ -406,6 +479,124 @@ pub fn compute_stats_with(img: &RgbaImage, th: &AnalyzeThresholds) -> ImageStats
     // --- Pass 5: blocks of identical color (pixel art) --------------------------------------
     pixel_block_statistics(img, &mut stats, th);
     stats
+}
+
+/// PSNR (dB) between the visible pixels (sampled) and the same pixels reduced to `colors` colors
+/// with median cut followed by two Lloyd refinement passes.
+fn quantization_psnr(img: &RgbaImage, colors: usize) -> f64 {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let total = w * h;
+    if total == 0 || colors == 0 {
+        return QUANT_PSNR_CAP;
+    }
+    // A step coprime with the width, so the sample does not stay on a few columns.
+    let mut step = (total / QUANT_SAMPLES).max(1);
+    while step > 1 && gcd(step, w) != 1 {
+        step += 1;
+    }
+    let raw = img.as_raw();
+    let mut samples: Vec<[u8; 3]> = Vec::with_capacity(total.min(QUANT_SAMPLES + 1024));
+    let mut i = 0;
+    while i < total {
+        let o = i * 4;
+        if raw[o + 3] >= VISIBLE_ALPHA {
+            samples.push([raw[o], raw[o + 1], raw[o + 2]]);
+        }
+        i += step;
+    }
+    if samples.len() <= colors {
+        return QUANT_PSNR_CAP;
+    }
+
+    // Median cut: repeatedly split the box with the largest squared error along its widest
+    // channel, at the median.
+    let sse = |px: &[[u8; 3]]| -> (f64, usize) {
+        let n = px.len() as f64;
+        let mut best = (0.0, 0);
+        for c in 0..3 {
+            let mean = px.iter().map(|p| f64::from(p[c])).sum::<f64>() / n;
+            let var = px
+                .iter()
+                .map(|p| (f64::from(p[c]) - mean).powi(2))
+                .sum::<f64>();
+            if var > best.0 {
+                best = (var, c);
+            }
+        }
+        best
+    };
+    let mut boxes: Vec<(usize, usize)> = vec![(0, samples.len())];
+    while boxes.len() < colors {
+        let pick = boxes
+            .iter()
+            .enumerate()
+            .filter(|&(_, &(a, b))| b - a >= 2)
+            .map(|(k, &(a, b))| (k, sse(&samples[a..b])))
+            .max_by(|x, y| x.1.0.total_cmp(&y.1.0));
+        let Some((k, (var, channel))) = pick else {
+            break;
+        };
+        if var <= 0.0 {
+            break;
+        }
+        let (a, b) = boxes[k];
+        samples[a..b].sort_unstable_by_key(|p| p[channel]);
+        let mid = a + (b - a) / 2;
+        boxes[k] = (a, mid);
+        boxes.push((mid, b));
+    }
+    let mut palette: Vec<[f64; 3]> = boxes
+        .iter()
+        .map(|&(a, b)| {
+            let n = (b - a) as f64;
+            let mut m = [0.0; 3];
+            for p in &samples[a..b] {
+                for c in 0..3 {
+                    m[c] += f64::from(p[c]);
+                }
+            }
+            [m[0] / n, m[1] / n, m[2] / n]
+        })
+        .collect();
+
+    let nearest = |palette: &[[f64; 3]], p: &[u8; 3]| -> (usize, f64) {
+        let mut best = (0, f64::MAX);
+        for (k, q) in palette.iter().enumerate() {
+            let d: f64 = (0..3).map(|c| (f64::from(p[c]) - q[c]).powi(2)).sum();
+            if d < best.1 {
+                best = (k, d);
+            }
+        }
+        best
+    };
+    for _ in 0..2 {
+        let mut sums = vec![[0.0f64; 3]; palette.len()];
+        let mut counts = vec![0u64; palette.len()];
+        for p in &samples {
+            let (k, _) = nearest(&palette, p);
+            counts[k] += 1;
+            for c in 0..3 {
+                sums[k][c] += f64::from(p[c]);
+            }
+        }
+        for (k, q) in palette.iter_mut().enumerate() {
+            if counts[k] > 0 {
+                let n = counts[k] as f64;
+                *q = [sums[k][0] / n, sums[k][1] / n, sums[k][2] / n];
+            }
+        }
+    }
+    let sq_err: f64 = samples.iter().map(|p| nearest(&palette, p).1).sum();
+    let mse = sq_err / (3.0 * samples.len() as f64);
+    if mse < 1e-9 {
+        QUANT_PSNR_CAP
+    } else {
+        (10.0 * (255.0f64 * 255.0 / mse).log10()).min(QUANT_PSNR_CAP)
+    }
+}
+
+fn gcd(a: usize, b: usize) -> usize {
+    if b == 0 { a } else { gcd(b, a % b) }
 }
 
 /// Flat / smooth / busy classification of `BLOCK`x`BLOCK` blocks, and the noise level.
@@ -458,6 +649,13 @@ fn block_statistics(img: &RgbaImage, stats: &mut ImageStats, th: &AnalyzeThresho
             // Laplacian over the interior of this (non-busy) block.
             for y in y0.max(1)..y1.min(h.saturating_sub(1)) {
                 for x in x0.max(1)..x1.min(w.saturating_sub(1)) {
+                    // JPEG artifacts pile up on the 8x8 grid lines: only the pixels whose
+                    // neighbors are all inside the same grid cell estimate the noise.
+                    if !(1..BLOCK - 1).contains(&(x % BLOCK))
+                        || !(1..BLOCK - 1).contains(&(y % BLOCK))
+                    {
+                        continue;
+                    }
                     let c = img.get_pixel(x, y);
                     if c[3] < VISIBLE_ALPHA {
                         continue;
@@ -1426,5 +1624,66 @@ mod tests {
 
         // Unknown names are a mistake worth reporting, not ignoring.
         assert!(serde_json::from_str::<AnalyzeThresholds>(r#"{ "logo_max_palete": 3 }"#).is_err());
+    }
+
+    /// Round trip through JPEG at `quality`, the way a re-saved file would look.
+    fn jpeg(img: &RgbaImage, quality: u8) -> RgbaImage {
+        let rgb = image::DynamicImage::ImageRgba8(img.clone()).to_rgb8();
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality)
+            .encode_image(&rgb)
+            .unwrap();
+        image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg)
+            .unwrap()
+            .to_rgba8()
+    }
+
+    #[test]
+    fn quantization_error_is_small_for_flat_art_and_large_for_noise() {
+        let logo = compute_stats(&flat_logo(256, WHITE));
+        let grain = compute_stats(&noise(256, 256, 4));
+        assert!(logo.quant_psnr > 40.0, "{}", logo.quant_psnr);
+        assert!(grain.quant_psnr < 25.0, "{}", grain.quant_psnr);
+        // A two-color image is reproduced exactly with 32 colors.
+        let two = compute_stats(&line_art(128));
+        assert!(two.quant_psnr > 30.0, "{}", two.quant_psnr);
+        assert!(compute_stats(&solid(16, 16, WHITE)).quant_psnr <= QUANT_PSNR_CAP);
+    }
+
+    #[test]
+    fn gradient_distribution_tells_edges_from_soft_ramps() {
+        // Steep enough that neighbors differ by more than the noise floor.
+        let ramp = compute_stats(&gradient(48, 48));
+        let logo = compute_stats(&flat_logo(256, WHITE));
+        assert!(ramp.soft_gradient_ratio > 0.0 && ramp.edge_energy_share < 0.1);
+        assert!(logo.edge_energy_share > 0.8, "{}", logo.edge_energy_share);
+        assert!(logo.soft_gradient_ratio < 0.05);
+    }
+
+    #[test]
+    fn jpeg_blocking_is_detected_and_does_not_count_as_grain() {
+        let clean = flat_logo(256, WHITE);
+        let before = compute_stats(&clean);
+        assert!(before.jpeg_blockiness < 1.1, "{}", before.jpeg_blockiness);
+        for quality in [60, 80, 95] {
+            let after = compute_stats(&jpeg(&clean, quality));
+            // The artifacts sit on the 8x8 grid and around edges: the noise estimate that feeds
+            // the photo decision stays at JPEG level, far below the grain limit.
+            assert!(
+                after.noise_level < AnalyzeThresholds::default().noisy_sigma / 2.0,
+                "q{quality}: {}",
+                after.noise_level
+            );
+        }
+        // Real grain is still measured.
+        let mut grainy = clean.clone();
+        let mut rng = Rng(11);
+        for p in grainy.pixels_mut() {
+            for c in 0..3 {
+                let j = (rng.next() % 17) as i32 - 8;
+                p[c] = (i32::from(p[c]) + j).clamp(0, 255) as u8;
+            }
+        }
+        assert!(compute_stats(&grainy).noise_level > 3.0);
     }
 }
