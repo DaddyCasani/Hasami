@@ -47,6 +47,7 @@ Three behaviors of the tracer are worked around, each with a test:
 | `flat` | flat illustration | 24 colors, same speckle filter, simplification 1.0 px, 2 decimals |
 | `lineart` | thin strokes | converted to pure black and white with a local (Bradley-Roth) threshold, so uneven lighting does not eat the lines; anything darker than luma 72 is always ink, so solid black areas are not hollowed out. Black fills only, no paper rectangle. Light lines on a transparent background are handled by mirroring the rule |
 | `pixelart` | sprites | if the image is nearest-neighbor enlarged by k (`block_size` from the analysis), it is reduced to its native resolution first, traced as exact pixel outlines (horizontal and vertical segments only, tiled without overlap) and declared at the enlarged size with a native `viewBox`, so coordinates are small integers and Figma shows the sprite at its size. 0 decimals. Colors are kept exact |
+| `illustration` | digital art: anime, cel shading, painted game art | 32 colors (16 to 48 recommended), speckles under 6x6 px dropped, curve simplification 1.5 px (3.0 px with `--smooth`), 1 decimal. Shading becomes flat color layers; the SVG is large (see below). Recommended by `analyze` for images it classifies as `illustration` |
 | `photo-poster` | opt-in only | 16 colors, speckles under 10x10 px dropped, simplification 2.0 px, 1 decimal. Never chosen automatically, needs `--force` and an explicit `--preset` for images the analysis rejects, and always warns that the SVG is large |
 
 Light denoise: for the color presets a 3x3 median filter runs only when the analysis measures noise
@@ -57,7 +58,7 @@ Flags:
 | Flag | Effect |
 | --- | --- |
 | `--preset` | defaults to the analysis recommendation (announced on stderr) |
-| `--colors N` | 2 to 256; ignored with a warning by `lineart` |
+| `--colors N` | 2 to 256; ignored with a warning by `lineart`; a warning outside 16 to 48 with `illustration` |
 | `--precision D` | decimals in path coordinates, 0 to 4 |
 | `--smooth` | doubles the curve simplification (at least 1.5 px); ignored with a warning by `pixelart` |
 | `--despeckle PX` | drops patches smaller than PX x PX, 0 to 128 |
@@ -66,6 +67,33 @@ Flags:
 
 The curve simplification tolerance grows with the image: it is multiplied by `max(side) / 1000`,
 between 1 and 4, so a 4000 px logo is not simplified less than a 1000 px one.
+
+### Which preset for which image
+
+| Image | Preset | What to expect |
+| --- | --- | --- |
+| Logo, icon, few flat colors | `logo` | a few KiB, one layer per color |
+| Flat illustration, vector-like art with many flat colors | `flat` | a few KiB to tens of KiB |
+| Digital art with shading: anime, cel shading, painted game art | `illustration` | hundreds of KiB, shading posterized into 16 to 48 flat layers |
+| A photograph you want as a stylized poster, knowing the cost | `photo-poster` | hundreds of KiB to MiB, rarely looks like the photo |
+
+`illustration` and `photo-poster` do the same kind of work (a limited palette traced from
+shaded pixels); the difference is intent and defaults. `illustration` is for art whose regions
+are already well defined, so a small speck filter and smooth curves are enough and a palette of
+16 to 48 colors keeps the look. `photo-poster` assumes there is no structure to keep, uses a
+smaller palette (16) and a heavier speckle filter (10 px), and is never chosen automatically:
+it needs `--preset photo-poster`, and `--force` too if the analysis calls the image a photo.
+If the image has a transparent background (for example after `cut`), either preset gives an
+SVG without a background shape.
+
+Measured with a release build on three real illustrations kept outside the repository (700 to
+1100 px on the long side, one of them a painting composited with a photographic background):
+0.5 to 1.1 s per image, 370 to 680 KiB of SVG with 1,100 to 2,500 paths, and a rasterization
+PSNR against the source of 31.7, 26.8 and 24.1 dB with the default 32 colors. `--colors` only
+sets an upper bound: a cel-shaded image that really has 13 flat tones stays at 13 whatever you
+ask, so 16, 32 and 48 gave the same file; the painted and the composited images grew from 16 to
+45 colors between `--colors 16` and `--colors 48` for a few KiB. Small, sharp art traces
+better than large soft paintings. These are a handful of files, not a benchmark.
 
 ## SVG layout
 

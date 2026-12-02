@@ -36,16 +36,20 @@ pub enum VectorizePreset {
     /// Pixel art: no smoothing, straight corners (each pixel is a square).
     #[serde(rename = "pixelart")]
     PixelArt,
+    /// Digital illustration (anime, cel shading, painted game art): a limited palette of 16 to 48
+    /// colors, small specks dropped, smooth curves. Heavy output compared with a logo.
+    Illustration,
     /// Photo posterization: limited palette, heavy output. Explicit opt-in only.
     PhotoPoster,
 }
 
 impl VectorizePreset {
-    pub const ALL: [VectorizePreset; 5] = [
+    pub const ALL: [VectorizePreset; 6] = [
         Self::Logo,
         Self::Flat,
         Self::LineArt,
         Self::PixelArt,
+        Self::Illustration,
         Self::PhotoPoster,
     ];
 
@@ -55,6 +59,7 @@ impl VectorizePreset {
             Self::Flat => "flat",
             Self::LineArt => "lineart",
             Self::PixelArt => "pixelart",
+            Self::Illustration => "illustration",
             Self::PhotoPoster => "photo-poster",
         }
     }
@@ -124,6 +129,11 @@ pub struct VectorizeOptions {
     pub smooth: bool,
 }
 
+/// Default palette of the illustration preset, and the range that works for it: fewer colors
+/// lose the shading, more make the SVG grow quickly.
+pub const ILLUSTRATION_COLORS: u32 = 32;
+pub const ILLUSTRATION_COLORS_MIN: u32 = 16;
+pub const ILLUSTRATION_COLORS_MAX: u32 = 48;
 /// Largest palette `--colors` accepts.
 pub const MAX_COLORS: u32 = 256;
 /// Largest `--despeckle` accepted by the tracer.
@@ -154,6 +164,7 @@ impl VectorizeOptions {
             VectorizePreset::Logo => (spline(4, Some(8), 10), 2),
             VectorizePreset::Flat => (spline(4, Some(24), 10), 2),
             VectorizePreset::LineArt => (spline(2, None, 8), 2),
+            VectorizePreset::Illustration => (spline(6, Some(ILLUSTRATION_COLORS), 15), 1),
             VectorizePreset::PhotoPoster => (spline(10, Some(16), 20), 1),
             VectorizePreset::PixelArt => (
                 (
@@ -464,6 +475,19 @@ mod tests {
             VectorizeOptions::from_preset(VectorizePreset::LineArt).colors,
             None
         );
+    }
+
+    #[test]
+    fn the_illustration_preset_sits_between_flat_art_and_a_poster() {
+        let illustration = VectorizeOptions::from_preset(VectorizePreset::Illustration);
+        let flat = VectorizeOptions::from_preset(VectorizePreset::Flat);
+        let colors = illustration.colors.unwrap();
+        assert!((ILLUSTRATION_COLORS_MIN..=ILLUSTRATION_COLORS_MAX).contains(&colors));
+        assert_eq!(illustration.trace.mode, CurveMode::Spline);
+        // Specks dropped and smoother curves than the flat preset.
+        assert!(illustration.trace.filter_speckle > flat.trace.filter_speckle);
+        assert!(illustration.trace.simplify_tenths > flat.trace.simplify_tenths);
+        assert!(illustration.validate().is_ok());
     }
 
     #[test]

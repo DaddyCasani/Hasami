@@ -166,5 +166,7 @@
   "vectorize.warn_colors_lineart": "Aviso: el preset lineart ignora --colors, porque siempre es blanco y negro.",
   "vectorize.warn_smooth_pixelart": "Aviso: el preset pixelart ignora --smooth, porque nunca suaviza.",
   "vectorize.warn_poster": "Aviso: el preset photo-poster da SVG grandes que rara vez se parecen a la foto. `hasami cut` y exportar a WebP o AVIF suele ser mejor flujo.",
+  "vectorize.warn_illustration": "Nota: el preset illustration da un SVG grande (cientos de KiB para una imagen típica) y convierte el sombreado en capas de color plano. Van mejor entre {min} y {max} colores (por defecto {default}).",
+  "vectorize.warn_illustration_colors": "Aviso: --colors {n} queda fuera del rango de {min} a {max} recomendado para ilustraciones: con menos colores se pierde el sombreado y con más el SVG crece muy rápido.",
   "vectorize.warn_max_size": "Aviso: el SVG de `{path}` pesa {kib} KiB y supera el límite de {limit} KiB. Prueba con menos --colors, un --despeckle mayor, --smooth o menos decimales en --precision."
 }

@@ -11,7 +11,10 @@ use clap::{Args, ValueEnum};
 use hasami_core::pipeline::{
     analyze::{Analysis, analyze},
     export::{ExportFormat, write_unique_bytes},
-    vectorize::{VectorizeOptions, VectorizeOutput, VectorizePreset, vectorize_rgba},
+    vectorize::{
+        ILLUSTRATION_COLORS, ILLUSTRATION_COLORS_MAX, ILLUSTRATION_COLORS_MIN, VectorizeOptions,
+        VectorizeOutput, VectorizePreset, vectorize_rgba,
+    },
 };
 
 use crate::{
@@ -34,6 +37,8 @@ pub enum PresetArg {
     /// Sharp square pixels, no smoothing.
     #[value(name = "pixelart")]
     PixelArt,
+    /// Digital illustration: 16 to 48 colors, smooth curves, a large SVG.
+    Illustration,
     /// Posterized photo: limited palette and a heavy SVG. Only with an explicit choice.
     PhotoPoster,
 }
@@ -45,6 +50,7 @@ impl From<PresetArg> for VectorizePreset {
             PresetArg::Flat => Self::Flat,
             PresetArg::LineArt => Self::LineArt,
             PresetArg::PixelArt => Self::PixelArt,
+            PresetArg::Illustration => Self::Illustration,
             PresetArg::PhotoPoster => Self::PhotoPoster,
         }
     }
@@ -54,13 +60,13 @@ impl From<PresetArg> for VectorizePreset {
 #[derive(Debug, Args, Clone, Default, PartialEq, Eq)]
 pub struct VectorTuning {
     /// Number of colors in the SVG, 2 to 256 (default depends on the preset: logo 8, flat 24,
-    /// photo-poster 16; pixelart keeps its exact colors). The lineart preset is always black and
+    /// illustration 32, photo-poster 16; pixelart keeps its exact colors). The lineart preset is always black and
     /// white.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(2..=256))]
     pub colors: Option<u32>,
 
     /// Decimals kept in path coordinates, 0 to 4 (default 2; 0 for pixelart, 1 for
-    /// photo-poster). Fewer decimals give smaller files.
+    /// illustration and photo-poster). Fewer decimals give smaller files.
     #[arg(long, value_name = "DECIMALS", value_parser = clap::value_parser!(u8).range(0..=4))]
     pub precision: Option<u8>,
 
@@ -249,6 +255,32 @@ pub fn trace(
     if preset == VectorizePreset::PhotoPoster {
         let _ = writeln!(notes, "{}", t!("vectorize.warn_poster"));
     }
+    if preset == VectorizePreset::Illustration {
+        let _ = writeln!(
+            notes,
+            "{}",
+            t!(
+                "vectorize.warn_illustration",
+                min = ILLUSTRATION_COLORS_MIN,
+                max = ILLUSTRATION_COLORS_MAX,
+                default = ILLUSTRATION_COLORS
+            )
+        );
+        if let Some(n) = tuning.colors
+            && !(ILLUSTRATION_COLORS_MIN..=ILLUSTRATION_COLORS_MAX).contains(&n)
+        {
+            let _ = writeln!(
+                notes,
+                "{}",
+                t!(
+                    "vectorize.warn_illustration_colors",
+                    n = n,
+                    min = ILLUSTRATION_COLORS_MIN,
+                    max = ILLUSTRATION_COLORS_MAX
+                )
+            );
+        }
+    }
 
     let out = vectorize_rgba(img, &options, Some(&analysis.stats))?;
     if let Some(limit) = tuning.max_size_kb
@@ -365,6 +397,32 @@ mod tests {
         assert!(out.svg.starts_with("<svg "));
         assert!(notes.contains("--force"), "{notes}");
         assert!(notes.contains("photo-poster"), "{notes}");
+    }
+
+    #[test]
+    fn the_illustration_preset_warns_about_size_and_out_of_range_colors() {
+        let ok = VectorTuning {
+            colors: Some(24),
+            ..VectorTuning::default()
+        };
+        let (result, notes) = notes_of(&logo(), Some(VectorizePreset::Illustration), &ok);
+        result.unwrap();
+        assert!(notes.contains("large SVG"), "{notes}");
+        assert!(!notes.contains("outside"), "{notes}");
+
+        let low = VectorTuning {
+            colors: Some(8),
+            ..VectorTuning::default()
+        };
+        let (_, notes) = notes_of(&logo(), Some(VectorizePreset::Illustration), &low);
+        assert!(
+            notes.contains("--colors 8 is outside the 16 to 48"),
+            "{notes}"
+        );
+
+        // Other presets say nothing about it.
+        let (_, notes) = notes_of(&logo(), Some(VectorizePreset::Logo), &low);
+        assert!(!notes.contains("illustration"), "{notes}");
     }
 
     #[test]

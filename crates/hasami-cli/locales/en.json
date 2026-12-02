@@ -166,5 +166,7 @@
   "vectorize.warn_colors_lineart": "Warning: --colors is ignored by the lineart preset, which is always black and white.",
   "vectorize.warn_smooth_pixelart": "Warning: --smooth is ignored by the pixelart preset, which never smooths.",
   "vectorize.warn_poster": "Warning: the photo-poster preset gives large SVGs that rarely look like the photo. `hasami cut` plus WebP or AVIF is usually the better flow.",
+  "vectorize.warn_illustration": "Note: the illustration preset gives a large SVG (hundreds of KiB for a typical image) and turns shading into flat color layers. {min} to {max} colors work best (default {default}).",
+  "vectorize.warn_illustration_colors": "Warning: --colors {n} is outside the {min} to {max} range recommended for illustrations: fewer colors lose the shading, more make the SVG grow quickly.",
   "vectorize.warn_max_size": "Warning: the SVG for `{path}` is {kib} KiB, over the {limit} KiB limit. Try fewer --colors, a higher --despeckle, --smooth or fewer --precision decimals."
 }
