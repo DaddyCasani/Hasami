@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 use clap::Args;
 use hasami_core::pipeline::analyze::{
-    Analysis, AnalyzeThresholds, ImageKind, Reason, analyze_with,
+    Analysis, AnalyzeThresholds, CutHint, ImageKind, Reason, analyze_with,
 };
 use hasami_core::pipeline::vectorize::VectorizePreset;
 
@@ -173,6 +173,24 @@ pub fn reason_text(reason: &Reason, analysis: &Analysis) -> String {
     }
 }
 
+/// The cut hint in the current language, from its stable code and values.
+pub fn cut_hint_text(hint: &CutHint, analysis: &Analysis) -> String {
+    let v = |name: &str| num(hint.values.get(name).copied().unwrap_or(0.0));
+    match hint.code.as_str() {
+        "use_key" => t!(
+            "analyze.hint.use_key",
+            color = analysis.solid_background.color,
+            coverage = v("coverage")
+        ),
+        "use_shadow_lift" => t!(
+            "analyze.hint.use_shadow_lift",
+            dark_near_bg_ratio = v("dark_near_bg_ratio")
+        ),
+        "compare_anime_models" => t!("analyze.hint.compare_anime_models"),
+        _ => hint.message.clone(),
+    }
+}
+
 /// One line per reading of an uncertain image (the two best candidates): the flow to follow if
 /// that reading is the right one.
 pub fn flows(analysis: &Analysis) -> Vec<String> {
@@ -334,11 +352,41 @@ fn print_report(path: &std::path::Path, a: &Analysis) {
             change = pct(s.block_change_ratio)
         )
     );
+    let sb = &a.solid_background;
+    println!(
+        "  {}",
+        t!(
+            "analyze.stat.solid_bg",
+            color = sb.color,
+            coverage = pct(sb.border_coverage),
+            dispersion = format!("{:.3}", sb.border_dispersion),
+            uniform = yes_no(sb.uniform)
+        )
+    );
+    let lc = &a.low_contrast_subject;
+    println!(
+        "  {}",
+        t!(
+            "analyze.stat.low_contrast",
+            mean_luma = format!("{:.2}", lc.mean_luma),
+            dark_ratio = pct(lc.dark_ratio),
+            near_bg = pct(lc.dark_near_bg_ratio),
+            detected = yes_no(lc.detected)
+        )
+    );
+
+    if !a.cut_hints.is_empty() {
+        println!();
+        println!("{}", t!("analyze.cut_hints_title"));
+        for hint in &a.cut_hints {
+            println!("  - {}", cut_hint_text(hint, a));
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use hasami_core::pipeline::analyze::REASON_CODES;
+    use hasami_core::pipeline::analyze::{CUT_HINT_CODES, REASON_CODES};
     use image::{Rgba, RgbaImage};
 
     use super::*;
@@ -378,6 +426,19 @@ mod tests {
                 text, "SENTINEL",
                 "`{code}` falls through to the English message"
             );
+            assert!(
+                !text.contains('{'),
+                "`{code}`: unfilled placeholder in {text:?}"
+            );
+        }
+        for code in CUT_HINT_CODES {
+            let hint = CutHint {
+                code: code.to_owned(),
+                message: "SENTINEL".to_owned(),
+                values: std::collections::BTreeMap::new(),
+            };
+            let text = cut_hint_text(&hint, &analysis);
+            assert_ne!(text, "SENTINEL", "`{code}` falls through");
             assert!(
                 !text.contains('{'),
                 "`{code}`: unfilled placeholder in {text:?}"
@@ -429,9 +490,24 @@ mod tests {
             "confidence",
             "recommended_preset",
             "reasons",
+            "solid_background",
+            "low_contrast_subject",
+            "cut_hints",
             "stats",
         ] {
             assert!(v.get(key).is_some(), "missing key {key}");
+        }
+        for key in ["color", "border_coverage", "border_dispersion", "uniform"] {
+            assert!(
+                v["solid_background"].get(key).is_some(),
+                "missing solid_background.{key}"
+            );
+        }
+        for key in ["mean_luma", "dark_ratio", "dark_near_bg_ratio", "detected"] {
+            assert!(
+                v["low_contrast_subject"].get(key).is_some(),
+                "missing low_contrast_subject.{key}"
+            );
         }
         assert_eq!(v["path"], "in.png");
         assert_eq!(v["kind"], "logo");

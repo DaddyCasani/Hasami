@@ -13,7 +13,10 @@ use std::collections::{BTreeMap, HashSet};
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 
-use super::vectorize::{ILLUSTRATION_COLORS_MAX, ILLUSTRATION_COLORS_MIN, VectorizePreset};
+use super::{
+    key::{KeyColor, KeyThresholds, analyze_border, color_distance_norm},
+    vectorize::{ILLUSTRATION_COLORS_MAX, ILLUSTRATION_COLORS_MIN, VectorizePreset},
+};
 
 /// Pixels with alpha below this count as transparent (invisible).
 pub const VISIBLE_ALPHA: u8 = 16;
@@ -121,6 +124,24 @@ pub struct AnalyzeThresholds {
     pub tiny_side: u32,
     /// Confidence cap for such images.
     pub tiny_max_confidence: f64,
+
+    // --- Background removal hints (solid background & low-contrast dark subjects) ---------
+    /// Border thickness in pixels sampled for `solid_background`.
+    pub border_width: u32,
+    /// Max normalized RGB distance (0..1) from the border background color for matching pixels.
+    pub border_uniform_tolerance: f64,
+    /// Minimum fraction of border pixels within `border_uniform_tolerance` for uniform background.
+    pub border_min_coverage: f64,
+    /// Maximum median distance among matching border pixels for uniform background.
+    pub border_max_dispersion: f64,
+    /// Rec.709 luminance ceiling (`0..1`) below which pixels count as dark shadows.
+    pub low_contrast_luma_ceiling: f64,
+    /// Minimum RGB distance (`0..1`) from `solid_background.color` so background pixels are excluded.
+    pub low_contrast_min_dist: f64,
+    /// Maximum RGB distance (`0..1`) from `solid_background.color` where dark subjects blend in.
+    pub low_contrast_max_dist: f64,
+    /// Minimum share of visible pixels in that dark low-contrast zone to flag `low_contrast_subject`.
+    pub low_contrast_min_ratio: f64,
 }
 
 impl Default for AnalyzeThresholds {
@@ -170,6 +191,14 @@ impl Default for AnalyzeThresholds {
             uncertain_below: 0.60,
             tiny_side: 8,
             tiny_max_confidence: 0.55,
+            border_width: 2,
+            border_uniform_tolerance: 0.05,
+            border_min_coverage: 0.80,
+            border_max_dispersion: 0.02,
+            low_contrast_luma_ceiling: 0.25,
+            low_contrast_min_dist: 0.03,
+            low_contrast_max_dist: 0.22,
+            low_contrast_min_ratio: 0.08,
         }
     }
 }
@@ -347,6 +376,71 @@ pub struct Candidate {
     pub recommended_preset: Option<VectorizePreset>,
 }
 
+/// Every cut-hint code [`analyze`] can emit (front ends localize by these).
+pub const CUT_HINT_CODES: [&str; 3] = ["use_key", "use_shadow_lift", "compare_anime_models"];
+
+/// Outer-border evaluation for solid-color background keying.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SolidBackground {
+    /// Estimated outer-border RGB color as `#rrggbb`.
+    pub color: String,
+    /// Share of outer border pixels matching `color` (`0.0..=1.0`).
+    pub border_coverage: f64,
+    /// Median normalized RGB distance inside the matching border cluster (`0.0..=1.0`).
+    pub border_dispersion: f64,
+    /// `true` when the border passes the uniform solid-background check (never `true` on mostly
+    /// transparent borders).
+    pub uniform: bool,
+}
+
+impl Default for SolidBackground {
+    fn default() -> Self {
+        Self {
+            color: "#000000".to_owned(),
+            border_coverage: 0.0,
+            border_dispersion: 1.0,
+            uniform: false,
+        }
+    }
+}
+
+/// Objective indicator of whether dark subject details sit too close to the background color.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LowContrastSubject {
+    /// Mean Rec.709 luminance among visible pixels (`0.0..=1.0`).
+    pub mean_luma: f64,
+    /// Share of visible pixels with Rec.709 luminance `<= low_contrast_luma_ceiling`.
+    pub dark_ratio: f64,
+    /// Share of visible pixels that are dark (`luma <= ceiling`) and near the estimated border
+    /// color (`low_contrast_min_dist < d <= low_contrast_max_dist`).
+    pub dark_near_bg_ratio: f64,
+    /// `true` when `dark_near_bg_ratio >= low_contrast_min_ratio`.
+    pub detected: bool,
+}
+
+impl Default for LowContrastSubject {
+    fn default() -> Self {
+        Self {
+            mean_luma: 0.0,
+            dark_ratio: 0.0,
+            dark_near_bg_ratio: 0.0,
+            detected: false,
+        }
+    }
+}
+
+/// Actionable background-removal recommendation derived from image measurements.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CutHint {
+    /// Stable identifier (`use_key`, `use_shadow_lift`, `compare_anime_models`).
+    pub code: String,
+    /// English summary and suggested flags.
+    pub message: String,
+    /// Numeric values referenced in `message`.
+    #[serde(default)]
+    pub values: BTreeMap<String, f64>,
+}
+
 /// The verdict.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Analysis {
@@ -366,6 +460,15 @@ pub struct Analysis {
     #[serde(default)]
     pub candidates: Vec<Candidate>,
     pub reasons: Vec<Reason>,
+    /// Outer border solid-background assessment (for `--method key`).
+    #[serde(default)]
+    pub solid_background: SolidBackground,
+    /// Objective indicator of dark low-contrast subject pixels near the background color.
+    #[serde(default)]
+    pub low_contrast_subject: LowContrastSubject,
+    /// Suggested `hasami cut` options based on the measurements and image kind.
+    #[serde(default)]
+    pub cut_hints: Vec<CutHint>,
     pub stats: ImageStats,
 }
 
@@ -1084,6 +1187,123 @@ fn score(s: &ImageStats, th: &AnalyzeThresholds) -> Scores {
     }
 }
 
+/// Computes solid-background and dark-low-contrast metrics directly from the image pixels.
+pub fn measure_cut_profile(
+    img: &RgbaImage,
+    th: &AnalyzeThresholds,
+) -> (SolidBackground, LowContrastSubject) {
+    let key_th = KeyThresholds {
+        border_width: th.border_width,
+        uniform_tolerance: th.border_uniform_tolerance,
+        min_border_coverage: th.border_min_coverage,
+        max_border_dispersion: th.border_max_dispersion,
+    };
+    let border = analyze_border(img, KeyColor::Auto, &key_th);
+    let solid = SolidBackground {
+        color: format!(
+            "#{:02x}{:02x}{:02x}",
+            border.color[0], border.color[1], border.color[2]
+        ),
+        border_coverage: (border.coverage * 1000.0).round() / 1000.0,
+        border_dispersion: (border.dispersion * 10000.0).round() / 10000.0,
+        uniform: border.uniform && !border.mostly_transparent,
+    };
+
+    let (mut visible, mut luma_sum, mut dark_n, mut near_bg_n) = (0u64, 0.0f64, 0u64, 0u64);
+    for p in img.pixels() {
+        if p[3] < VISIBLE_ALPHA {
+            continue;
+        }
+        visible += 1;
+        let y = (0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]))
+            / 255.0;
+        luma_sum += y;
+        if y <= th.low_contrast_luma_ceiling {
+            dark_n += 1;
+            let d = color_distance_norm([p[0], p[1], p[2]], border.color);
+            if d > th.low_contrast_min_dist && d <= th.low_contrast_max_dist {
+                near_bg_n += 1;
+            }
+        }
+    }
+    let mean_luma = if visible == 0 {
+        0.0
+    } else {
+        (luma_sum / visible as f64 * 1000.0).round() / 1000.0
+    };
+    let dark_ratio = (ratio(dark_n, visible) * 1000.0).round() / 1000.0;
+    let dark_near_bg_ratio = if border.coverage >= 0.20 {
+        (ratio(near_bg_n, visible) * 1000.0).round() / 1000.0
+    } else {
+        0.0
+    };
+    let low_contrast = LowContrastSubject {
+        mean_luma,
+        dark_ratio,
+        dark_near_bg_ratio,
+        detected: visible > 0
+            && border.coverage >= 0.20
+            && ratio(near_bg_n, visible) >= th.low_contrast_min_ratio,
+    };
+    (solid, low_contrast)
+}
+
+fn build_cut_hints(
+    kind: ImageKind,
+    candidates: &[Candidate],
+    stats: &ImageStats,
+    solid: &SolidBackground,
+    low: &LowContrastSubject,
+) -> Vec<CutHint> {
+    let mut hints = Vec::new();
+    let empty_or_single = stats.transparent_ratio >= 1.0
+        || stats.exact_colors <= 1
+        || (stats.palette_colors <= 1 && stats.exact_colors <= 2);
+    if solid.uniform && !empty_or_single {
+        let mut values = BTreeMap::new();
+        values.insert("coverage".to_owned(), pct(solid.border_coverage));
+        hints.push(CutHint {
+            code: "use_key".to_owned(),
+            message: format!(
+                "Uniform solid background ({}, {:.1} % border coverage): `hasami cut --method key` removes it cleanly without an AI model (automatic under `--method auto`).",
+                solid.color,
+                pct(solid.border_coverage)
+            ),
+            values,
+        });
+    }
+    if low.detected && !empty_or_single {
+        let mut values = BTreeMap::new();
+        values.insert("dark_near_bg_ratio".to_owned(), pct(low.dark_near_bg_ratio));
+        hints.push(CutHint {
+            code: "use_shadow_lift".to_owned(),
+            message: format!(
+                "Dark low-contrast regions near the background ({:.1} % of visible pixels): if AI cuts clip dark edges, try `hasami cut --prep shadow-lift`.",
+                pct(low.dark_near_bg_ratio)
+            ),
+            values,
+        });
+    }
+    let anime_like = matches!(
+        kind,
+        ImageKind::Illustration | ImageKind::FlatIllustration | ImageKind::LineArt
+    ) || (kind == ImageKind::Uncertain
+        && candidates.iter().take(2).any(|c| {
+            matches!(
+                c.kind,
+                ImageKind::Illustration | ImageKind::FlatIllustration
+            )
+        }));
+    if anime_like && !empty_or_single {
+        hints.push(CutHint {
+            code: "compare_anime_models".to_owned(),
+            message: "Drawing or anime illustration: compare general and anime segmentation with `hasami cut --compare ben2-base,isnet-anime` (or add `birefnet-lite`).".to_owned(),
+            values: BTreeMap::new(),
+        });
+    }
+    hints
+}
+
 /// Analyzes an image: statistics plus the verdict.
 pub fn analyze(img: &RgbaImage) -> Analysis {
     analyze_with(img, &AnalyzeThresholds::default())
@@ -1091,7 +1311,18 @@ pub fn analyze(img: &RgbaImage) -> Analysis {
 
 /// [`analyze`] with explicit thresholds.
 pub fn analyze_with(img: &RgbaImage, th: &AnalyzeThresholds) -> Analysis {
-    classify_with(compute_stats_with(img, th), th)
+    let mut analysis = classify_with(compute_stats_with(img, th), th);
+    let (solid, low_contrast) = measure_cut_profile(img, th);
+    analysis.cut_hints = build_cut_hints(
+        analysis.kind,
+        &analysis.candidates,
+        &analysis.stats,
+        &solid,
+        &low_contrast,
+    );
+    analysis.solid_background = solid;
+    analysis.low_contrast_subject = low_contrast;
+    analysis
 }
 
 /// The decision rules, separated from the statistics so they can be tested on their own.
@@ -1136,6 +1367,15 @@ pub fn classify_with(stats: ImageStats, th: &AnalyzeThresholds) -> Analysis {
             ImageKind::Uncertain => candidates.iter().any(|c| c.vectorizable),
             other => other.is_vectorizable(),
         };
+        let solid_background = SolidBackground::default();
+        let low_contrast_subject = LowContrastSubject::default();
+        let cut_hints = build_cut_hints(
+            kind,
+            &candidates,
+            &stats,
+            &solid_background,
+            &low_contrast_subject,
+        );
         Analysis {
             kind,
             vectorizable,
@@ -1147,6 +1387,9 @@ pub fn classify_with(stats: ImageStats, th: &AnalyzeThresholds) -> Analysis {
             recommended_preset: kind.preset(),
             candidates,
             reasons: reasons.0,
+            solid_background,
+            low_contrast_subject,
+            cut_hints,
             stats,
         }
     };
@@ -1868,5 +2111,68 @@ mod tests {
             }
         }
         assert!(compute_stats(&grainy).noise_level > 3.0);
+    }
+
+    #[test]
+    fn solid_background_and_low_contrast_subject_emit_cut_hints() {
+        // Dark red subject on uniform black background: both `solid_background.uniform` and
+        // `low_contrast_subject.detected` trigger, producing `use_key` and `use_shadow_lift`.
+        let mut dark_on_black = solid(128, 128, BLACK);
+        for y in 24..104 {
+            for x in 24..104 {
+                dark_on_black.put_pixel(x, y, Rgba([45, 5, 5, 255]));
+            }
+        }
+        let a = analyze(&dark_on_black);
+        assert!(a.solid_background.uniform);
+        assert_eq!(a.solid_background.color, "#000000");
+        assert!(a.solid_background.border_coverage > 0.99);
+        assert!(a.low_contrast_subject.detected);
+        assert!(a.low_contrast_subject.dark_near_bg_ratio > 0.25);
+        assert!(a.cut_hints.iter().any(|h| h.code == "use_key"));
+        assert!(a.cut_hints.iter().any(|h| h.code == "use_shadow_lift"));
+
+        // High-contrast white subject on black is NOT low contrast.
+        let mut white_on_black = solid(128, 128, BLACK);
+        for y in 24..104 {
+            for x in 24..104 {
+                white_on_black.put_pixel(x, y, WHITE);
+            }
+        }
+        let b = analyze(&white_on_black);
+        assert!(b.solid_background.uniform);
+        assert!(!b.low_contrast_subject.detected);
+        assert!(b.cut_hints.iter().any(|h| h.code == "use_key"));
+        assert!(!b.cut_hints.iter().any(|h| h.code == "use_shadow_lift"));
+
+        // Gradient is neither uniform solid background nor low contrast.
+        let g = analyze(&gradient(128, 128));
+        assert!(!g.solid_background.uniform);
+        assert!(!g.low_contrast_subject.detected);
+
+        // Illustration/anime scene (> logo_max_palette colors, flat+shaded regions) suggests
+        // comparing general vs anime models.
+        let palette: [[u8; 3]; 12] = [
+            [235, 220, 190],
+            [120, 170, 210],
+            [60, 120, 80],
+            [200, 90, 60],
+            [250, 200, 70],
+            [90, 60, 120],
+            [40, 40, 50],
+            [170, 200, 120],
+            [220, 140, 160],
+            [70, 150, 170],
+            [150, 100, 60],
+            [30, 80, 140],
+        ];
+        let illus = RgbaImage::from_fn(256, 256, |x, y| {
+            let idx = ((x / 64) * 3 + (y / 64)) as usize % palette.len();
+            let c = palette[idx];
+            Rgba([c[0], c[1], c[2], 255])
+        });
+        let c = analyze(&illus);
+        assert_eq!(c.kind, ImageKind::FlatIllustration);
+        assert!(c.cut_hints.iter().any(|h| h.code == "compare_anime_models"));
     }
 }

@@ -52,6 +52,23 @@ the SVG is large (hundreds of KiB for a typical picture) and 16 to 48 colors wor
   "reasons": [
     { "code": "illustration_regions", "message": "Defined regions: ...", "values": { "flat_block_ratio": 15.8 } }
   ],
+  "solid_background": {
+    "color": "#000000",
+    "border_coverage": 0.992,
+    "border_dispersion": 0.0012,
+    "uniform": true
+  },
+  "low_contrast_subject": {
+    "mean_luma": 0.24,
+    "dark_ratio": 0.58,
+    "dark_near_bg_ratio": 0.29,
+    "detected": true
+  },
+  "cut_hints": [
+    { "code": "use_key", "message": "...", "values": { "coverage": 99.2 } },
+    { "code": "use_shadow_lift", "message": "...", "values": { "dark_near_bg_ratio": 29.0 } },
+    { "code": "compare_anime_models", "message": "...", "values": {} }
+  ],
   "stats": { "width": 1024, "height": 768, "palette_colors": 48, "...": "..." }
 }
 ```
@@ -70,6 +87,24 @@ the SVG is large (hundreds of KiB for a typical picture) and 16 to 48 colors wor
   0.5 (a tie) to 1.0. It is a margin, not a probability. Tiny images are capped at 0.55.
 * `reasons`: stable `code`, an English `message` and the numbers used (`values`). The text output
   localizes by `code`; JSON keys are always English.
+* `solid_background`: outer-border uniformity check reused by `hasami cut --method key|auto`:
+  estimated border RGB `color` (`#rrggbb`), `border_coverage` (0 to 1 within
+  `border_uniform_tolerance`, 0.05), `border_dispersion` (median normalized RMS distance inside that
+  cluster), and `uniform` (`true` when `border_coverage >= border_min_coverage` (0.80) and
+  `border_dispersion <= border_max_dispersion` (0.02) on a non-transparent border).
+* `low_contrast_subject`: objective indicator of dark foreground details sitting close to the
+  background color: visible `mean_luma`, `dark_ratio` (share with Rec.709 luminance `<=
+  low_contrast_luma_ceiling`, 0.25), `dark_near_bg_ratio` (when `border_coverage >= 0.20`, the
+  share of visible pixels that are dark and lie at normalized RGB distance
+  `(low_contrast_min_dist, low_contrast_max_dist]` = `(0.03, 0.22]` from `solid_background.color`),
+  and `detected` (`true` when `border_coverage >= 0.20` and `dark_near_bg_ratio >=
+  low_contrast_min_ratio`, 0.08).
+* `cut_hints`: actionable `hasami cut` suggestions keyed by `code` (`use_key`, `use_shadow_lift`,
+  `compare_anime_models`):
+  * `use_key`: emitted when `solid_background.uniform` is `true` (recommends `--method key`).
+  * `use_shadow_lift`: emitted when `low_contrast_subject.detected` is `true` (recommends `--prep shadow-lift`).
+  * `compare_anime_models`: emitted for `illustration`, `flat_illustration`, `line_art`, or
+    `uncertain` readings containing `illustration`/`flat_illustration` (recommends `--compare ben2-base,isnet-anime`).
 
 ### The `uncertain` verdict
 
