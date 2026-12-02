@@ -83,6 +83,10 @@ are already well defined, so a small speck filter and smooth curves are enough a
 16 to 48 colors keeps the look. `photo-poster` assumes there is no structure to keep, uses a
 smaller palette (16) and a heavier speckle filter (10 px), and is never chosen automatically:
 it needs `--preset photo-poster`, and `--force` too if the analysis calls the image a photo.
+When `analyze` cannot tell a photograph from an illustration (verdict `uncertain`), `vectorize`
+never picks the preset for you: pass `--preset illustration` if it is a drawing, or use
+`hasami cut` and export WebP or AVIF if it is a photograph. See
+[ANALYZE.md](ANALYZE.md#the-uncertain-verdict).
 If the image has a transparent background (for example after `cut`), either preset gives an
 SVG without a background shape.
 
