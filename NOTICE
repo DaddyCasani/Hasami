@@ -43,6 +43,29 @@ BiRefNet Lite  (model id: birefnet-lite)
   Used for:      background removal
 
 --------------------------------------------------------------------------------
+IS-Net Anime  (model id: isnet-anime)
+
+  Author:        SkyTNT
+  License:       Apache-2.0 (declared in the Hugging Face model card metadata
+                 and confirmed by the author in community discussion #4; see
+                 note below)
+  Project:       https://github.com/SkyTNT/anime-segmentation (Apache-2.0)
+  Weights:       https://huggingface.co/skytnt/anime-seg
+  Used file:     isnetis.onnx (commit 493cb60893f47441b26ec4fb9a306bce9e342982)
+  Used for:      background removal (anime, cel-shaded and illustrated characters)
+
+  Note on weight license and training data provenance:
+  The source code repository (SkyTNT/anime-segmentation) carries an Apache-2.0
+  LICENSE file, and the Hugging Face model card declares `license: apache-2.0`.
+  In Hugging Face discussion #4 ("License scope for the pinned isnetis.onnx
+  weights"), the author stated "The model is also licensed under Apache-2.0.",
+  though no standalone LICENSE file exists in the Hugging Face weights repository
+  and that discussion remains open. In addition, the provenance and copyright
+  status of the underlying anime images used in the training dataset (built from
+  AniSeg and character_bg_seg_data) are not clarified. Verify whether those
+  terms meet your requirements before redistributing the weights or outputs.
+
+--------------------------------------------------------------------------------
 4xNomosUni_span_multijpg  (model id: span-4x-nomos)
 
   Status:        Used by `hasami upscale`. It is in models.json with placeholder

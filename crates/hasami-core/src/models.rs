@@ -781,7 +781,7 @@ mod tests {
     fn embedded_models_json_parses_and_validates() {
         let catalog = ModelCatalog::embedded().expect("models.json must be valid");
         assert_eq!(catalog.schema_version, SUPPORTED_SCHEMA_VERSION);
-        assert_eq!(catalog.models.len(), 3);
+        assert_eq!(catalog.models.len(), 4);
 
         let ben2 = catalog.get("ben2-base").unwrap();
         assert_eq!(ben2.task, ModelTask::BackgroundRemoval);
@@ -796,6 +796,18 @@ mod tests {
         assert!(lite.commercial_use && !lite.default);
         assert_eq!(lite.repo.as_deref(), Some("ZhengPeng7/BiRefNet"));
         assert!(lite.has_verified_sha256() && lite.is_downloadable());
+
+        let anime = catalog.get("isnet-anime").unwrap();
+        assert_eq!(anime.task, ModelTask::BackgroundRemoval);
+        assert_eq!(anime.license, "Apache-2.0");
+        assert!(anime.commercial_use && !anime.default);
+        assert_eq!(anime.repo.as_deref(), Some("skytnt/anime-seg"));
+        assert!(anime.has_verified_sha256() && anime.is_downloadable());
+        assert!(
+            anime
+                .download_url
+                .contains("huggingface.co/skytnt/anime-seg/resolve/493cb60893f47441b26ec4fb9a306bce9e342982/isnetis.onnx")
+        );
 
         // The upscaling model is cataloged but NOT published yet: its artifact fields are
         // explicit placeholders (never invented values) until the ONNX is hosted.
@@ -867,6 +879,23 @@ mod tests {
         assert_eq!(lite.output, OutputKind::Logits);
         assert_eq!(lite.dtype.input, Dtype::Fp32);
         assert!(!lite.min_max_normalize);
+
+        let anime = catalog
+            .get("isnet-anime")
+            .unwrap()
+            .segmentation_spec()
+            .unwrap();
+        assert_eq!(anime.input_size, [1024, 1024]);
+        assert_eq!((anime.mean, anime.std), ([0.0; 3], [1.0; 3]));
+        assert_eq!(anime.output, OutputKind::Probability);
+        assert_eq!(
+            anime.dtype,
+            ModelDtypes {
+                input: Dtype::Fp32,
+                output: Dtype::Fp32
+            }
+        );
+        assert!(!anime.min_max_normalize);
     }
 
     /// Reads the raw JSON to check the schema as written in `models.json`

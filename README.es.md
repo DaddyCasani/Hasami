@@ -353,11 +353,13 @@ El código fuente de Hasami es MIT. Los modelos son obras independientes con sus
 |--------------------------|----------------------|-----------|-----------------------|--------|
 | BEN2 Base (`ben2-base`)  | `background_removal` | MIT       | Sí                    | [PramaLLC/BEN2](https://huggingface.co/PramaLLC/BEN2) de Prama LLC ([GitHub](https://github.com/PramaLLC/BEN2)) |
 | BiRefNet Lite (`birefnet-lite`) | `background_removal` | MIT | Sí                   | [ZhengPeng7/BiRefNet](https://github.com/ZhengPeng7/BiRefNet) de ZhengPeng7; exportación ONNX de [onnx-community/BiRefNet_lite-ONNX](https://huggingface.co/onnx-community/BiRefNet_lite-ONNX) |
+| IS-Net Anime (`isnet-anime`) | `background_removal` | Apache-2.0* | Sí*            | [skytnt/anime-seg](https://huggingface.co/skytnt/anime-seg) de SkyTNT ([GitHub](https://github.com/SkyTNT/anime-segmentation)). *Ver matiz abajo (licencia de pesos y procedencia de datos) |
 | 4xNomosUni SPAN (`span-4x-nomos`) | `upscale`          | CC-BY-4.0 | Sí, con atribución    | [Phips/4xNomosUni_span_multijpg](https://huggingface.co/Phips/4xNomosUni_span_multijpg) de Philip Hofmann ([OpenModelDB](https://openmodeldb.info/models/4x-NomosUni-span-multijpg)). **Crédito obligatorio; convertido a ONNX, sin cambios en los pesos** |
 
 Ten en cuenta:
 
 - **Solo se usa BEN2 Base, y solo la versión open source MIT.** Prama LLC ofrece además un modelo BEN2 mayor y comercial (BEN2 completo, mediante su API y su demo web); es un producto distinto y propietario y **no** está incluido ni soportado por Hasami.
+- **Matiz de licencia de `isnet-anime` y procedencia de los datos de entrenamiento.** Tanto el repositorio de código (`SkyTNT/anime-segmentation`) como la ficha de Hugging Face (`skytnt/anime-seg`) declaran `Apache-2.0`. En la discusión comunitaria #4 de HF pidiendo confirmar explícitamente la licencia de los pesos `isnetis.onnx`, el autor respondió *"The model is also licensed under Apache-2.0."* y actualizó los metadatos de la ficha, aunque el hilo sigue abierto y no hay archivo `LICENSE` separado en el repo de HF. Además, la procedencia y derechos de autor de las imágenes de anime del dataset de entrenamiento (`AniSeg` + `character_bg_seg_data`) no están aclarados. Revisa estos puntos si vas a redistribuir los pesos o darles uso comercial.
 - **Los pesos de los modelos no forman parte de este repositorio.** Se descargan bajo demanda, desde sus servidores originales, a tu propia caché (ver [Comportamiento de las descargas](#comportamiento-de-las-descargas)). Hasami no los redistribuye.
 - **Cada modelo conserva su propia licencia.** La licencia MIT del código de Hasami no se aplica a los pesos. Si redistribuyes un modelo, o construyes algo sobre él, debes cumplir la licencia de ese modelo (para CC-BY-4.0: dar crédito al autor, enlazar la licencia e indicar los cambios).
 - **4xNomosUni exige atribución.** CC-BY-4.0 obliga a dar crédito a Philip Hofmann, enlazar la licencia e indicar qué se cambió: aquí, *convertido a ONNX, sin cambios en los pesos*. [NOTICE](NOTICE) y el campo `attribution` de la entrada del catálogo llevan ese texto; consérvalo si redistribuyes el archivo o publicas resultados.
@@ -395,6 +397,7 @@ Al abrir un modelo, Hasami lee del archivo ONNX los tipos y la forma reales de e
 |-----------------|---------------|--------------------------------------------|------------------------------------------|
 | `ben2-base`     | RGB 1024x1024 | ninguna (valores en `[0, 1]`)              | probabilidad fp16, normalizada min-max   |
 | `birefnet-lite` | RGB 1024x1024 | media ImageNet `[0.485, 0.456, 0.406]`, std `[0.229, 0.224, 0.225]` | logits fp32 |
+| `isnet-anime`   | RGB 1024x1024 | ninguna (valores en `[0, 1]`)              | probabilidad fp32 (Sigmoid en el ONNX)   |
 | `span-4x-nomos` | cualquier tamaño (por teselas), RGB en `[0, 1]` | ninguna        | RGB fp32, 4x el tamaño de entrada        |
 
 BEN2 es la excepción a la normalización ImageNet: su script ONNX oficial de referencia usa píxeles `[0, 1]` sin normalizar, así que aplicar media/std degradaría la máscara.

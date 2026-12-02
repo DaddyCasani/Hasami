@@ -55,8 +55,8 @@ fn test_image() -> DynamicImage {
     }
 }
 
-/// Cuts out with model `id` on the CPU and checks that the alpha is soft.
-fn assert_soft_alpha(id: &str) {
+/// Cuts out `input` with model `id` on `device` and checks that the alpha is soft.
+fn assert_soft_alpha_on(id: &str, device: Device, input: &DynamicImage) -> image::RgbaImage {
     let config = Config::discover().expect("user directories");
     let manager = FsModelManager::from_config(config).expect("catalog");
     let entry = manager.catalog().get(id).expect("model in the catalog");
@@ -69,12 +69,11 @@ fn assert_soft_alpha(id: &str) {
         .expect("could not get the model");
 
     // `open` compares the real ONNX types and shape with models.json.
-    let mut session = CutSession::open(&model_path, Device::Cpu, &spec)
+    let mut session = CutSession::open(&model_path, device, &spec)
         .unwrap_or_else(|e| panic!("{id}: the real ONNX does not match models.json: {e}"));
 
-    let input = test_image();
     let out = session
-        .cut(&input, &CutOptions::default())
+        .cut(input, &CutOptions::default())
         .unwrap_or_else(|e| panic!("{id}: cutting failed: {e}"));
     assert_eq!((out.width(), out.height()), (input.width(), input.height()));
 
@@ -84,7 +83,8 @@ fn assert_soft_alpha(id: &str) {
     let opaque = count(|a| a == 255);
     let intermediate = total - transparent - opaque;
     println!(
-        "{id}: {total} px | transparent {transparent} | opaque {opaque} | intermediate {intermediate} ({:.3}%)",
+        "{id} ({}): {total} px | transparent {transparent} | opaque {opaque} | intermediate {intermediate} ({:.3}%)",
+        session.backend(),
         100.0 * intermediate as f64 / total as f64
     );
 
@@ -102,6 +102,11 @@ fn assert_soft_alpha(id: &str) {
         intermediate > 0,
         "{id}: alpha only contains 0 and 255 (binary mask)"
     );
+    out
+}
+
+fn assert_soft_alpha(id: &str) {
+    assert_soft_alpha_on(id, Device::Cpu, &test_image());
 }
 
 #[test]
@@ -114,4 +119,129 @@ fn ben2_base_produces_a_soft_alpha_mask() {
 #[ignore = "uses the real model (~200 MiB, slow); run with `cargo test -- --ignored`"]
 fn birefnet_lite_produces_a_soft_alpha_mask() {
     assert_soft_alpha("birefnet-lite");
+}
+
+/// Synthetic cel-shaded character with dark ink outlines, eyes, bangs and collar on a scenic
+/// gradient background, to verify `isnet-anime` I/O range, tensor shapes and sanity.
+fn synthetic_character_scene() -> DynamicImage {
+    let mut img = RgbImage::from_fn(MODEL_SIDE, MODEL_SIDE, |_x, y| {
+        let t = y as f32 / MODEL_SIDE as f32;
+        Rgb([
+            (70.0 + 40.0 * t) as u8,
+            (130.0 + 50.0 * t) as u8,
+            (190.0 + 40.0 * t) as u8,
+        ])
+    });
+    let cx = 512.0f32;
+    let cy = 370.0f32;
+    let ink = Rgb([22, 16, 20]);
+    for y in 0..MODEL_SIDE {
+        for x in 0..MODEL_SIDE {
+            let (fx, fy) = (x as f32, y as f32);
+
+            // Outer back-hair silhouette
+            let hair_back = ((fx - cx) / 185.0).powi(2) + ((fy - (cy - 10.0)) / 225.0).powi(2);
+            // Torso jacket + collar
+            let torso_half_w = 140.0 + (fy - 590.0).max(0.0) * 0.25;
+            let in_torso = (590.0..=1020.0).contains(&fy) && (fx - cx).abs() <= torso_half_w;
+            let torso_edge = (590.0..=1020.0).contains(&fy)
+                && ((fx - cx).abs() >= torso_half_w - 5.0 || fy <= 595.0);
+            // Neck
+            let in_neck = (500.0..=610.0).contains(&fy) && (fx - cx).abs() <= 46.0;
+            let neck_edge = in_neck && (fx - cx).abs() >= 41.0;
+            // Face ellipse
+            let face_r = ((fx - cx) / 138.0).powi(2) + ((fy - cy) / 162.0).powi(2);
+            // Bangs zig-zag across forehead
+            let zigzag = 275.0 + 55.0 * (((fx - cx) / 36.0).cos().abs());
+            let in_bangs = face_r <= 1.04 && fy <= zigzag;
+            let bangs_edge = face_r <= 1.04 && (fy - zigzag).abs() <= 4.0;
+
+            if in_bangs {
+                img.put_pixel(x, y, if bangs_edge { ink } else { Rgb([55, 24, 34]) });
+            } else if face_r <= 1.0 {
+                if face_r >= 0.93 {
+                    img.put_pixel(x, y, ink);
+                    continue;
+                }
+                let eye_l =
+                    ((fx - (cx - 56.0)) / 28.0).powi(2) + ((fy - (cy + 12.0)) / 22.0).powi(2);
+                let eye_r =
+                    ((fx - (cx + 56.0)) / 28.0).powi(2) + ((fy - (cy + 12.0)) / 22.0).powi(2);
+                let iris_l =
+                    ((fx - (cx - 56.0)) / 15.0).powi(2) + ((fy - (cy + 14.0)) / 17.0).powi(2);
+                let iris_r =
+                    ((fx - (cx + 56.0)) / 15.0).powi(2) + ((fy - (cy + 14.0)) / 17.0).powi(2);
+                let mouth = ((fx - cx) / 24.0).powi(2) + ((fy - (cy + 95.0)) / 9.0).powi(2);
+                let color = if (0.76..=1.0).contains(&eye_l) || (0.76..=1.0).contains(&eye_r) {
+                    ink
+                } else if iris_l <= 0.35 || iris_r <= 0.35 {
+                    Rgb([25, 16, 40])
+                } else if iris_l <= 1.0 || iris_r <= 1.0 {
+                    Rgb([92, 55, 145])
+                } else if eye_l < 0.76 || eye_r < 0.76 {
+                    Rgb([252, 252, 255])
+                } else if (0.55..=1.0).contains(&mouth) && fy > cy + 94.0 {
+                    Rgb([125, 55, 55])
+                } else {
+                    Rgb([248, 222, 206])
+                };
+                img.put_pixel(x, y, color);
+            } else if in_neck {
+                img.put_pixel(x, y, if neck_edge { ink } else { Rgb([238, 208, 190]) });
+            } else if in_torso {
+                let in_tie =
+                    (595.0..=740.0).contains(&fy) && (fx - cx).abs() <= (740.0 - fy) * 0.45;
+                let color = if torso_edge {
+                    ink
+                } else if in_tie {
+                    Rgb([168, 36, 54])
+                } else {
+                    Rgb([48, 56, 84])
+                };
+                img.put_pixel(x, y, color);
+            } else if hair_back <= 1.0 {
+                img.put_pixel(
+                    x,
+                    y,
+                    if hair_back >= 0.94 {
+                        ink
+                    } else {
+                        Rgb([45, 20, 28])
+                    },
+                );
+            }
+        }
+    }
+    DynamicImage::ImageRgb8(img)
+}
+
+#[test]
+#[ignore = "uses the real model (~176 MB, slow); run with `cargo test -- --ignored`"]
+fn isnet_anime_produces_a_soft_alpha_mask_and_separates_character() {
+    let character = match std::env::var_os("HASAMI_TEST_IMAGE") {
+        Some(path) => load_image(path.as_ref()).expect("could not open HASAMI_TEST_IMAGE"),
+        None => synthetic_character_scene(),
+    };
+    let out_cpu = assert_soft_alpha_on("isnet-anime", Device::Cpu, &character);
+    let out_auto = assert_soft_alpha_on("isnet-anime", Device::Auto, &character);
+    if std::env::var_os("HASAMI_TEST_IMAGE").is_none() {
+        for out in [&out_cpu, &out_auto] {
+            // Background corner should be transparent, character head/torso opaque.
+            assert!(
+                out.get_pixel(24, 24)[3] < 32,
+                "corner alpha={}",
+                out.get_pixel(24, 24)[3]
+            );
+            assert!(
+                out.get_pixel(512, 360)[3] > 200,
+                "face center alpha={}",
+                out.get_pixel(512, 360)[3]
+            );
+            assert!(
+                out.get_pixel(512, 700)[3] > 200,
+                "torso center alpha={}",
+                out.get_pixel(512, 700)[3]
+            );
+        }
+    }
 }

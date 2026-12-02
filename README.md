@@ -353,11 +353,13 @@ The source code of Hasami is MIT. The models are separate works with their own a
 |--------------------------|----------------------|-----------|-----------------------|--------|
 | BEN2 Base (`ben2-base`)  | `background_removal` | MIT       | Yes                   | [PramaLLC/BEN2](https://huggingface.co/PramaLLC/BEN2) by Prama LLC ([GitHub](https://github.com/PramaLLC/BEN2)) |
 | BiRefNet Lite (`birefnet-lite`) | `background_removal` | MIT | Yes                   | [ZhengPeng7/BiRefNet](https://github.com/ZhengPeng7/BiRefNet) by ZhengPeng7; ONNX export from [onnx-community/BiRefNet_lite-ONNX](https://huggingface.co/onnx-community/BiRefNet_lite-ONNX) |
+| IS-Net Anime (`isnet-anime`) | `background_removal` | Apache-2.0* | Yes*            | [skytnt/anime-seg](https://huggingface.co/skytnt/anime-seg) by SkyTNT ([GitHub](https://github.com/SkyTNT/anime-segmentation)). *See nuance below (weights license & dataset provenance) |
 | 4xNomosUni SPAN (`span-4x-nomos`) | `upscale`          | CC-BY-4.0 | Yes, with attribution | [Phips/4xNomosUni_span_multijpg](https://huggingface.co/Phips/4xNomosUni_span_multijpg) by Philip Hofmann ([OpenModelDB](https://openmodeldb.info/models/4x-NomosUni-span-multijpg)). **Credit required; converted to ONNX, no weight changes** |
 
 Please note:
 
 - **Only BEN2 Base is used, and only the open source MIT release.** Prama LLC also offers a larger commercial BEN2 model (BEN2 full, through their API and web demo); it is a different, proprietary product and is **not** included in or supported by Hasami.
+- **`isnet-anime` weight license nuance & training data provenance.** Both the code repo (`SkyTNT/anime-segmentation`) and the Hugging Face model card (`skytnt/anime-seg`) declare `Apache-2.0`. In HF community discussion #4 requesting explicit weight-license confirmation for `isnetis.onnx`, the author replied *"The model is also licensed under Apache-2.0."* and updated the model card metadata, though that thread remains open and no standalone `LICENSE` file sits in the HF repo. Additionally, the provenance and copyright status of the anime images used in the training dataset (`AniSeg` + `character_bg_seg_data`) are not clarified. Review these points if you plan to redistribute weights or use them commercially.
 - **Model weights are not part of this repository.** They are downloaded on demand, from the original hosts, to your own cache (see [Download behavior](#download-behavior)). Hasami does not redistribute them.
 - **Each model keeps its own license.** The MIT license of Hasami's source code does not apply to the weights. If you redistribute a model, or build something on it, you must follow that model's license (for CC-BY-4.0: give credit to the author, link the license and indicate changes).
 - **4xNomosUni requires attribution.** CC-BY-4.0 means you must credit Philip Hofmann, link the license and say what was changed: here, *converted to ONNX, no weight changes*. [NOTICE](NOTICE) and the `attribution` field of the catalog entry carry that text; keep it if you redistribute the file or publish results.
@@ -395,6 +397,7 @@ When a model is opened, Hasami reads the real input/output types and shape from 
 |-----------------|---------------|--------------------------------------------|------------------------------------------|
 | `ben2-base`     | 1024x1024 RGB | none (values in `[0, 1]`)                  | fp16 probability, min-max normalized     |
 | `birefnet-lite` | 1024x1024 RGB | ImageNet mean `[0.485, 0.456, 0.406]`, std `[0.229, 0.224, 0.225]` | fp32 logits |
+| `isnet-anime`   | 1024x1024 RGB | none (values in `[0, 1]`)                  | fp32 probability (Sigmoid inside ONNX)   |
 | `span-4x-nomos` | any size (tiled), RGB in `[0, 1]` | none                        | fp32 RGB, 4x the input size              |
 
 BEN2 is the exception to ImageNet normalization: its official ONNX reference script feeds raw `[0, 1]` pixels, so applying mean/std would degrade the mask.

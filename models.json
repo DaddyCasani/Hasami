@@ -49,6 +49,31 @@
       "notes": "ONNX export of ZhengPeng7/BiRefNet_lite hosted at onnx-community/BiRefNet_lite-ONNX (MIT). Lighter alternative for low-VRAM machines."
     },
     {
+      "id": "isnet-anime",
+      "name": "IS-Net Anime",
+      "task": "background_removal",
+      "license": "Apache-2.0",
+      "commercial_use": true,
+      "default": false,
+      "repo": "skytnt/anime-seg",
+      "source": "https://github.com/SkyTNT/anime-segmentation",
+      "file_name": "isnetis.onnx",
+      "revision": "493cb60893f47441b26ec4fb9a306bce9e342982",
+      "download_url": "https://huggingface.co/skytnt/anime-seg/resolve/493cb60893f47441b26ec4fb9a306bce9e342982/isnetis.onnx",
+      "sha256": "f15622d853e8260172812b657053460e20806f04b9e05147d49af7bed31a6e99",
+      "size_bytes": 176069933,
+      "input_size": [1024, 1024],
+      "mean": [0.0, 0.0, 0.0],
+      "std": [1.0, 1.0, 1.0],
+      "output": "probability",
+      "dtype": {
+        "input": "fp32",
+        "output": "fp32"
+      },
+      "min_max_normalize": false,
+      "notes": "ISNet-DIS trained by SkyTNT for anime character segmentation. Input img [1,3,1024,1024] fp32 RGB in [0,1] (no ImageNet mean/std); output mask [1,1,1024,1024] fp32 already passed through Sigmoid inside the ONNX graph. Model card metadata declares Apache-2.0 (confirmed by skytnt in HF discussion #4, though that thread remains open, no standalone LICENSE file is in the HF repo, and the provenance/copyright of the training anime dataset is not clarified)."
+    },
+    {
       "id": "span-4x-nomos",
       "name": "SPAN 4x NomosUni (multijpg)",
       "task": "upscale",
