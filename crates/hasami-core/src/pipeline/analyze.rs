@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashSet};
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 
-use super::vectorize::VectorizePreset;
+use super::vectorize::{ILLUSTRATION_COLORS_MAX, ILLUSTRATION_COLORS_MIN, VectorizePreset};
 
 /// Pixels with alpha below this count as transparent (invisible).
 pub const VISIBLE_ALPHA: u8 = 16;
@@ -26,10 +26,6 @@ pub const EXACT_COLOR_CAP: usize = 65_536;
 const LAPLACIAN_TO_SIGMA: f64 = 3.57;
 /// The block-boundary ratio is only meaningful when the steps inside blocks average at least this.
 const MIN_INNER_STEP: f64 = 0.05;
-/// The quantization error is measured on at most this many visible pixels.
-const QUANT_SAMPLES: usize = 160_000;
-/// PSNR reported when the reduced palette reproduces the sample exactly.
-pub const QUANT_PSNR_CAP: f64 = 60.0;
 
 /// Every number that decides what the analysis measures and what it concludes, in one place.
 ///
@@ -57,14 +53,30 @@ pub struct AnalyzeThresholds {
     pub pixel_min_run_fraction: f64,
     /// Neighbor steps up to this many levels are noise, not gradient (JPEG and sensor noise).
     pub gradient_floor: u8,
-    /// Number of colors of the palette the quantization-error measure reconstructs the image with.
-    pub quant_colors: u32,
 
-    // --- Photo signals (any of them makes the image a photo) ----------------------------
+    // --- Photo versus illustration: weighted evidence --------------------------------------
+    /// Flat 8x8 blocks below this share look photographic (drawings have large flat areas).
+    pub photo_max_flat_blocks: f64,
+    /// Noise sigma (levels) above this looks photographic. Heavy JPEG compression removes grain, so
+    /// with `jpeg_blockiness_min` reached a low value is not taken as evidence for a drawing.
+    pub photo_min_noise: f64,
+    /// Share of pixels with a soft step to a neighbor above which the image looks photographic.
+    pub photo_min_soft_gradient: f64,
+    /// Edge density above which the image is texture or noise whatever the other terms say.
+    pub photo_min_edge_density: f64,
+    /// With at least this share of busy blocks there is no smooth area left to measure the noise
+    /// in, so the noise term gives no evidence either way.
+    pub noise_unmeasurable_busy: f64,
+    /// Weights of the three terms in the mean.
+    pub evidence_weight_flat: f64,
+    pub evidence_weight_noise: f64,
+    pub evidence_weight_soft: f64,
+    /// `jpeg_blockiness` at or above this means the file was JPEG compressed.
+    pub jpeg_blockiness_min: f64,
+
+    // --- No photographic look (required of logos and flat illustrations) ------------------
     /// Share of smooth (gradient or texture) blocks.
     pub photo_min_smooth_blocks: f64,
-    /// Palette colors above which the image counts as photographic.
-    pub photo_min_palette: u32,
     /// Color entropy in bits.
     pub photo_min_entropy: f64,
     /// Estimated noise sigma (levels) at or above which non-edge areas count as noisy.
@@ -79,6 +91,8 @@ pub struct AnalyzeThresholds {
     pub native_pixel_max_colors: u32,
     pub native_pixel_min_change: f64,
     pub native_pixel_min_sharpness: f64,
+    /// Native-resolution sprites are less certain than enlarged ones: their fit is capped here.
+    pub native_pixel_fit_cap: f64,
 
     // --- Line art -------------------------------------------------------------------------
     pub line_min_two_tone: f64,
@@ -94,9 +108,17 @@ pub struct AnalyzeThresholds {
     pub flat_max_palette: u32,
     pub flat_min_flat_blocks: f64,
 
+    // --- Confidence -------------------------------------------------------------------------
+    /// A gap between the best and the second-best class of this size or more gives confidence 1.
+    pub confidence_full_gap: f64,
+    /// Below this confidence the verdict is `uncertain` (the two candidates are reported).
+    pub uncertain_below: f64,
+
     // --- Degenerate inputs ----------------------------------------------------------------
     /// Images with a side shorter than this are too small for the statistics to mean much.
     pub tiny_side: u32,
+    /// Confidence cap for such images.
+    pub tiny_max_confidence: f64,
 }
 
 impl Default for AnalyzeThresholds {
@@ -110,9 +132,16 @@ impl Default for AnalyzeThresholds {
             max_block_size: 64,
             pixel_min_run_fraction: 0.98,
             gradient_floor: 3,
-            quant_colors: 32,
+            photo_max_flat_blocks: 0.10,
+            photo_min_noise: 2.0,
+            photo_min_soft_gradient: 0.60,
+            photo_min_edge_density: 0.35,
+            noise_unmeasurable_busy: 0.95,
+            evidence_weight_flat: 2.0,
+            evidence_weight_noise: 1.0,
+            evidence_weight_soft: 1.0,
+            jpeg_blockiness_min: 1.25,
             photo_min_smooth_blocks: 0.20,
-            photo_min_palette: 48,
             photo_min_entropy: 6.5,
             noisy_sigma: 2.5,
             pixel_max_exact_colors: 256,
@@ -123,6 +152,7 @@ impl Default for AnalyzeThresholds {
             native_pixel_max_colors: 32,
             native_pixel_min_change: 0.15,
             native_pixel_min_sharpness: 0.9,
+            native_pixel_fit_cap: 0.6,
             line_min_two_tone: 0.92,
             line_max_ink: 0.35,
             line_min_stroke_px: 4.0,
@@ -133,7 +163,10 @@ impl Default for AnalyzeThresholds {
             logo_min_transparent: 0.20,
             flat_max_palette: 48,
             flat_min_flat_blocks: 0.40,
+            confidence_full_gap: 1.0,
+            uncertain_below: 0.60,
             tiny_side: 8,
+            tiny_max_confidence: 0.55,
         }
     }
 }
@@ -150,8 +183,12 @@ pub enum ImageKind {
     LineArt,
     /// Hard-edged blocks: a sprite, native or enlarged with nearest-neighbor.
     PixelArt,
-    /// Anything with gradients, texture or noise.
+    /// Digital art with defined regions and shading: anime, cel shading, painted game art.
+    Illustration,
+    /// Texture, grain and continuous tones.
     Photo,
+    /// No class wins clearly: see [`Analysis::candidates`] for the two readings.
+    Uncertain,
 }
 
 impl ImageKind {
@@ -161,7 +198,56 @@ impl ImageKind {
             Self::FlatIllustration => "flat_illustration",
             Self::LineArt => "line_art",
             Self::PixelArt => "pixel_art",
+            Self::Illustration => "illustration",
             Self::Photo => "photo",
+            Self::Uncertain => "uncertain",
+        }
+    }
+
+    /// The kind a label names (`logo`, `flat_illustration`/`flat`, `line_art`/`lineart`,
+    /// `pixel_art`/`pixelart`, `illustration`, `photo`), ignoring case. `uncertain` is a verdict,
+    /// not a label, so it is not accepted.
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['-', ' '], "_")
+            .as_str()
+        {
+            "logo" => Some(Self::Logo),
+            "flat_illustration" | "flat" => Some(Self::FlatIllustration),
+            "line_art" | "lineart" => Some(Self::LineArt),
+            "pixel_art" | "pixelart" => Some(Self::PixelArt),
+            "illustration" => Some(Self::Illustration),
+            "photo" => Some(Self::Photo),
+            _ => None,
+        }
+    }
+
+    /// Every class a label can name, in the order the classifier prefers them.
+    pub const LABELS: [ImageKind; 6] = [
+        Self::PixelArt,
+        Self::LineArt,
+        Self::Logo,
+        Self::FlatIllustration,
+        Self::Illustration,
+        Self::Photo,
+    ];
+
+    /// Whether tracing this kind gives a usable SVG (everything but a photo).
+    pub const fn is_vectorizable(self) -> bool {
+        !matches!(self, Self::Photo)
+    }
+
+    /// The preset that suits this kind, if there is exactly one.
+    pub const fn preset(self) -> Option<VectorizePreset> {
+        match self {
+            Self::Logo => Some(VectorizePreset::Logo),
+            Self::FlatIllustration => Some(VectorizePreset::Flat),
+            Self::LineArt => Some(VectorizePreset::LineArt),
+            Self::PixelArt => Some(VectorizePreset::PixelArt),
+            Self::Illustration => Some(VectorizePreset::Illustration),
+            Self::Photo | Self::Uncertain => None,
         }
     }
 }
@@ -194,16 +280,9 @@ pub struct ImageStats {
     pub smooth_block_ratio: f64,
     /// Share of 8x8 blocks that contain a hard edge.
     pub busy_block_ratio: f64,
-    /// PSNR in dB between the image and a copy reduced to `quant_colors` colors (median cut plus
-    /// two refinement passes), over a sample of at most 160,000 visible pixels. High for art made
-    /// of few colors, low for photographs. Capped at 60.
-    pub quant_psnr: f64,
     /// Share of pixels whose largest neighbor step is a soft gradient: at least `gradient_floor`
     /// and below `edge_step`.
     pub soft_gradient_ratio: f64,
-    /// Share of the total gradient (sum of neighbor steps above `gradient_floor`) that sits on
-    /// hard edges (steps of at least `edge_step`) instead of on soft gradients.
-    pub edge_energy_share: f64,
     /// Mean soft step across the 8x8 block boundaries over the mean soft step inside the blocks.
     /// About 1 without JPEG compression, clearly above 1 with it (1 when too little to tell).
     pub jpeg_blockiness: f64,
@@ -224,22 +303,24 @@ pub struct ImageStats {
 }
 
 /// Every reason code [`analyze`] can emit (front ends localize by these).
-pub const REASON_CODES: [&str; 15] = [
+pub const REASON_CODES: [&str; 17] = [
     "empty",
     "single_color",
     "tiny",
     "pixel_blocks",
     "native_pixel_art",
-    "smooth_gradients",
-    "many_colors",
-    "high_entropy",
-    "noise",
-    "photo_not_vectorizable",
     "thin_strokes",
     "few_flat_colors",
     "plain_background",
     "flat_areas",
-    "not_flat_enough",
+    "illustration_regions",
+    "illustration_heavy_svg",
+    "no_flat_areas",
+    "soft_gradients",
+    "noise",
+    "photo_not_vectorizable",
+    "mixed_signals",
+    "close_call",
 ];
 
 /// One machine-readable reason behind the verdict.
@@ -253,32 +334,36 @@ pub struct Reason {
     pub values: BTreeMap<String, f64>,
 }
 
+/// One of the two classes closest to the image.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Candidate {
+    pub kind: ImageKind,
+    /// How well the image fits the class, -1 to 1 (see `docs/ANALYZE.md`).
+    pub score: f64,
+    pub vectorizable: bool,
+    pub recommended_preset: Option<VectorizePreset>,
+}
+
 /// The verdict.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Analysis {
+    /// The winning class, or [`ImageKind::Uncertain`] when two classes are too close.
     pub kind: ImageKind,
-    /// Whether tracing this image gives a good, light SVG.
+    /// Whether tracing this image gives a good SVG. For `uncertain` it is true when one of the two
+    /// candidates is vectorizable (the caller must then choose a preset).
     pub vectorizable: bool,
-    /// 0.5 to 1: half plus half the smallest normalized margin of the rule that fired. It is a
-    /// measure of how far the image is from the decision boundary, not a probability.
+    /// 0.5 to 1: half plus half the gap between the best and the second-best class (a gap of
+    /// `confidence_full_gap` or more gives 1.0). It is a margin, not a probability. Below
+    /// `uncertain_below` the kind is `uncertain`.
     pub confidence: f64,
-    /// `None` for photos: they need an explicit opt-in preset.
+    /// `None` for photos and for `uncertain`: a photo needs an explicit opt-in preset.
     pub recommended_preset: Option<VectorizePreset>,
+    /// Every class with its score, best first (empty for degenerate images). The first two are the
+    /// readings an `uncertain` verdict reports.
+    #[serde(default)]
+    pub candidates: Vec<Candidate>,
     pub reasons: Vec<Reason>,
     pub stats: ImageStats,
-}
-
-impl ImageKind {
-    /// The preset that suits this kind, if any.
-    pub const fn preset(self) -> Option<VectorizePreset> {
-        match self {
-            Self::Logo => Some(VectorizePreset::Logo),
-            Self::FlatIllustration => Some(VectorizePreset::Flat),
-            Self::LineArt => Some(VectorizePreset::LineArt),
-            Self::PixelArt => Some(VectorizePreset::PixelArt),
-            Self::Photo => None,
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -340,9 +425,7 @@ pub fn compute_stats_with(img: &RgbaImage, th: &AnalyzeThresholds) -> ImageStats
         flat_block_ratio: 0.0,
         smooth_block_ratio: 0.0,
         busy_block_ratio: 0.0,
-        quant_psnr: 0.0,
         soft_gradient_ratio: 0.0,
-        edge_energy_share: 0.0,
         jpeg_blockiness: 1.0,
         noise_level: 0.0,
         two_tone_ratio: 0.0,
@@ -405,7 +488,7 @@ pub fn compute_stats_with(img: &RgbaImage, th: &AnalyzeThresholds) -> ImageStats
 
     // --- Pass 2: edges, gradient distribution and block-boundary steps ------------------------
     let (mut edges, mut hard) = (0u64, 0u64);
-    let (mut soft_pixels, mut soft_energy, mut edge_energy) = (0u64, 0f64, 0f64);
+    let mut soft_pixels = 0u64;
     // Soft steps (below the edge step) across 8x8 block boundaries and inside blocks.
     let (mut bound_sum, mut bound_n, mut inner_sum, mut inner_n) = (0f64, 0u64, 0f64, 0u64);
     for y in 0..h {
@@ -439,24 +522,17 @@ pub fn compute_stats_with(img: &RgbaImage, th: &AnalyzeThresholds) -> ImageStats
             let d = dr.max(dd);
             if d >= th.edge_step {
                 edges += 1;
-                edge_energy += f64::from(d);
                 if d >= th.hard_step {
                     hard += 1;
                 }
             } else if d >= th.gradient_floor {
                 soft_pixels += 1;
-                soft_energy += f64::from(d);
             }
         }
     }
     stats.edge_density = ratio(edges, total);
     stats.edge_sharpness = ratio(hard, edges);
     stats.soft_gradient_ratio = ratio(soft_pixels, total);
-    stats.edge_energy_share = if edge_energy + soft_energy > 0.0 {
-        edge_energy / (edge_energy + soft_energy)
-    } else {
-        1.0
-    };
     let (bound_mean, inner_mean) = (
         bound_sum / bound_n.max(1) as f64,
         inner_sum / inner_n.max(1) as f64,
@@ -467,9 +543,6 @@ pub fn compute_stats_with(img: &RgbaImage, th: &AnalyzeThresholds) -> ImageStats
         1.0
     };
 
-    // --- Pass 2b: reconstruction error with a reduced palette ---------------------------------
-    stats.quant_psnr = quantization_psnr(img, th.quant_colors as usize);
-
     // --- Pass 3: blocks and noise -----------------------------------------------------------
     block_statistics(img, &mut stats, th);
 
@@ -479,124 +552,6 @@ pub fn compute_stats_with(img: &RgbaImage, th: &AnalyzeThresholds) -> ImageStats
     // --- Pass 5: blocks of identical color (pixel art) --------------------------------------
     pixel_block_statistics(img, &mut stats, th);
     stats
-}
-
-/// PSNR (dB) between the visible pixels (sampled) and the same pixels reduced to `colors` colors
-/// with median cut followed by two Lloyd refinement passes.
-fn quantization_psnr(img: &RgbaImage, colors: usize) -> f64 {
-    let (w, h) = (img.width() as usize, img.height() as usize);
-    let total = w * h;
-    if total == 0 || colors == 0 {
-        return QUANT_PSNR_CAP;
-    }
-    // A step coprime with the width, so the sample does not stay on a few columns.
-    let mut step = (total / QUANT_SAMPLES).max(1);
-    while step > 1 && gcd(step, w) != 1 {
-        step += 1;
-    }
-    let raw = img.as_raw();
-    let mut samples: Vec<[u8; 3]> = Vec::with_capacity(total.min(QUANT_SAMPLES + 1024));
-    let mut i = 0;
-    while i < total {
-        let o = i * 4;
-        if raw[o + 3] >= VISIBLE_ALPHA {
-            samples.push([raw[o], raw[o + 1], raw[o + 2]]);
-        }
-        i += step;
-    }
-    if samples.len() <= colors {
-        return QUANT_PSNR_CAP;
-    }
-
-    // Median cut: repeatedly split the box with the largest squared error along its widest
-    // channel, at the median.
-    let sse = |px: &[[u8; 3]]| -> (f64, usize) {
-        let n = px.len() as f64;
-        let mut best = (0.0, 0);
-        for c in 0..3 {
-            let mean = px.iter().map(|p| f64::from(p[c])).sum::<f64>() / n;
-            let var = px
-                .iter()
-                .map(|p| (f64::from(p[c]) - mean).powi(2))
-                .sum::<f64>();
-            if var > best.0 {
-                best = (var, c);
-            }
-        }
-        best
-    };
-    let mut boxes: Vec<(usize, usize)> = vec![(0, samples.len())];
-    while boxes.len() < colors {
-        let pick = boxes
-            .iter()
-            .enumerate()
-            .filter(|&(_, &(a, b))| b - a >= 2)
-            .map(|(k, &(a, b))| (k, sse(&samples[a..b])))
-            .max_by(|x, y| x.1.0.total_cmp(&y.1.0));
-        let Some((k, (var, channel))) = pick else {
-            break;
-        };
-        if var <= 0.0 {
-            break;
-        }
-        let (a, b) = boxes[k];
-        samples[a..b].sort_unstable_by_key(|p| p[channel]);
-        let mid = a + (b - a) / 2;
-        boxes[k] = (a, mid);
-        boxes.push((mid, b));
-    }
-    let mut palette: Vec<[f64; 3]> = boxes
-        .iter()
-        .map(|&(a, b)| {
-            let n = (b - a) as f64;
-            let mut m = [0.0; 3];
-            for p in &samples[a..b] {
-                for c in 0..3 {
-                    m[c] += f64::from(p[c]);
-                }
-            }
-            [m[0] / n, m[1] / n, m[2] / n]
-        })
-        .collect();
-
-    let nearest = |palette: &[[f64; 3]], p: &[u8; 3]| -> (usize, f64) {
-        let mut best = (0, f64::MAX);
-        for (k, q) in palette.iter().enumerate() {
-            let d: f64 = (0..3).map(|c| (f64::from(p[c]) - q[c]).powi(2)).sum();
-            if d < best.1 {
-                best = (k, d);
-            }
-        }
-        best
-    };
-    for _ in 0..2 {
-        let mut sums = vec![[0.0f64; 3]; palette.len()];
-        let mut counts = vec![0u64; palette.len()];
-        for p in &samples {
-            let (k, _) = nearest(&palette, p);
-            counts[k] += 1;
-            for c in 0..3 {
-                sums[k][c] += f64::from(p[c]);
-            }
-        }
-        for (k, q) in palette.iter_mut().enumerate() {
-            if counts[k] > 0 {
-                let n = counts[k] as f64;
-                *q = [sums[k][0] / n, sums[k][1] / n, sums[k][2] / n];
-            }
-        }
-    }
-    let sq_err: f64 = samples.iter().map(|p| nearest(&palette, p).1).sum();
-    let mse = sq_err / (3.0 * samples.len() as f64);
-    if mse < 1e-9 {
-        QUANT_PSNR_CAP
-    } else {
-        (10.0 * (255.0f64 * 255.0 / mse).log10()).min(QUANT_PSNR_CAP)
-    }
-}
-
-fn gcd(a: usize, b: usize) -> usize {
-    if b == 0 { a } else { gcd(b, a % b) }
 }
 
 /// Flat / smooth / busy classification of `BLOCK`x`BLOCK` blocks, and the noise level.
@@ -879,9 +834,8 @@ fn margin_le(value: f64, threshold: f64, span: f64) -> f64 {
     ((threshold - value) / span).clamp(-1.0, 1.0)
 }
 
-fn confidence_from(margins: &[f64]) -> f64 {
-    let m = margins.iter().copied().fold(1.0, f64::min).clamp(0.0, 1.0);
-    0.5 + 0.5 * m
+fn min_of(margins: &[f64]) -> f64 {
+    margins.iter().copied().fold(1.0, f64::min)
 }
 
 struct Reasons(Vec<Reason>);
@@ -900,6 +854,228 @@ fn pct(v: f64) -> f64 {
     (v * 1000.0).round() / 10.0
 }
 
+fn tenth(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+/// Photographic evidence, each term in [-1, 1] (positive: looks like a photograph).
+#[derive(Debug, Clone, Copy)]
+struct Evidence {
+    /// Few flat areas (drawings have large ones).
+    flat: f64,
+    /// Grain in the smooth areas.
+    noise: f64,
+    /// Many pixels that change softly between neighbors (texture, shading).
+    soft: f64,
+    /// Weighted mean of the three.
+    photo: f64,
+}
+
+fn photo_evidence(s: &ImageStats, th: &AnalyzeThresholds) -> Evidence {
+    let flat = margin_le(
+        s.flat_block_ratio,
+        th.photo_max_flat_blocks,
+        th.photo_max_flat_blocks,
+    );
+    let mut noise = margin_ge(s.noise_level, th.photo_min_noise, th.photo_min_noise);
+    if s.jpeg_blockiness >= th.jpeg_blockiness_min
+        || s.busy_block_ratio >= th.noise_unmeasurable_busy
+    {
+        // JPEG compression removes grain, so a clean look proves nothing about the source; and
+        // with no smooth area left there is nothing to measure.
+        noise = noise.max(0.0);
+    }
+    let soft = margin_ge(
+        s.soft_gradient_ratio,
+        th.photo_min_soft_gradient,
+        1.0 - th.photo_min_soft_gradient,
+    );
+    let (wf, wn, ws) = (
+        th.evidence_weight_flat,
+        th.evidence_weight_noise,
+        th.evidence_weight_soft,
+    );
+    let mean = (wf * flat + wn * noise + ws * soft) / (wf + wn + ws);
+    // An image that is nearly all edges is texture or noise, not a drawing.
+    let texture = margin_ge(
+        s.edge_density,
+        th.photo_min_edge_density,
+        1.0 - th.photo_min_edge_density,
+    );
+    Evidence {
+        flat,
+        noise,
+        soft,
+        photo: if texture > 0.0 {
+            mean.max(texture)
+        } else {
+            mean
+        },
+    }
+}
+
+/// Position of each class in [`Scores`], in priority order.
+const CLASS_ORDER: [ImageKind; 6] = [
+    ImageKind::PixelArt,
+    ImageKind::LineArt,
+    ImageKind::Logo,
+    ImageKind::FlatIllustration,
+    ImageKind::Illustration,
+    ImageKind::Photo,
+];
+
+/// How well the image fits each class.
+///
+/// The raw fit of class `i` is the smallest normalized margin of the conditions of class `i`: positive when all of
+/// them hold, and larger the further from every threshold. `effective[i]` also requires that no
+/// class of higher priority fits (`min(raw[i], -max(raw of the higher classes))`), which is what
+/// makes "a logo is a logo even though it also meets the flat-art conditions" a clear result and a
+/// borderline logo a close call.
+struct Scores {
+    effective: [f64; 6],
+    evidence: Evidence,
+}
+
+fn pixel_fit(s: &ImageStats, th: &AnalyzeThresholds) -> f64 {
+    let grid_side = f64::from(s.width.min(s.height) / s.block_size.max(1));
+    let enlarged = min_of(&[
+        margin_ge(
+            f64::from(s.block_size),
+            f64::from(th.pixel_min_block) - 0.5,
+            1.5,
+        ),
+        margin_ge(s.block_change_ratio, th.pixel_min_block_change, 0.2),
+        margin_le(
+            f64::from(s.exact_colors),
+            f64::from(th.pixel_max_exact_colors),
+            f64::from(th.pixel_max_exact_colors),
+        ),
+        margin_ge(grid_side, f64::from(th.pixel_min_grid_side), 16.0),
+    ]);
+    let native = min_of(&[
+        margin_le(
+            f64::from(s.width.max(s.height)),
+            f64::from(th.native_pixel_max_side),
+            f64::from(th.native_pixel_max_side),
+        ),
+        margin_le(
+            f64::from(s.exact_colors),
+            f64::from(th.native_pixel_max_colors),
+            f64::from(th.native_pixel_max_colors),
+        ),
+        margin_ge(f64::from(s.palette_colors), 1.5, 1.0),
+        margin_le(f64::from(s.block_size), 1.5, 1.5),
+        margin_ge(s.block_change_ratio, th.native_pixel_min_change, 0.3),
+        margin_ge(s.edge_sharpness, th.native_pixel_min_sharpness, 0.1),
+    ])
+    .min(th.native_pixel_fit_cap);
+    enlarged.max(native)
+}
+
+fn line_limit(s: &ImageStats, th: &AnalyzeThresholds) -> f64 {
+    th.line_min_stroke_px
+        .max(th.line_max_stroke_rel * f64::from(s.width.max(s.height)))
+}
+
+fn line_fit(s: &ImageStats, th: &AnalyzeThresholds) -> f64 {
+    let Some(stroke) = s.stroke_width else {
+        return -1.0;
+    };
+    let limit = line_limit(s, th);
+    min_of(&[
+        margin_ge(s.ink_ratio, 0.0, 0.01),
+        margin_le(s.ink_ratio, th.line_max_ink, th.line_max_ink),
+        margin_ge(s.two_tone_ratio, th.line_min_two_tone, 0.08),
+        margin_le(stroke, limit, limit),
+    ])
+}
+
+/// Conditions shared by logos and flat illustrations: no photographic look.
+fn no_photo_margins(s: &ImageStats, th: &AnalyzeThresholds) -> [f64; 3] {
+    [
+        margin_le(
+            s.smooth_block_ratio,
+            th.photo_min_smooth_blocks,
+            th.photo_min_smooth_blocks,
+        ),
+        margin_le(s.color_entropy, th.photo_min_entropy, th.photo_min_entropy),
+        margin_le(s.noise_level, th.noisy_sigma, th.noisy_sigma),
+    ]
+}
+
+fn plain_background_margin(s: &ImageStats, th: &AnalyzeThresholds) -> f64 {
+    margin_ge(
+        s.dominant_color_ratio,
+        th.logo_min_dominant,
+        th.logo_min_dominant,
+    )
+    .max(margin_ge(
+        s.transparent_ratio,
+        th.logo_min_transparent,
+        th.logo_min_transparent,
+    ))
+}
+
+fn logo_fit(s: &ImageStats, th: &AnalyzeThresholds) -> f64 {
+    let np = no_photo_margins(s, th);
+    min_of(&[
+        margin_le(
+            f64::from(s.palette_colors),
+            f64::from(th.logo_max_palette),
+            f64::from(th.logo_max_palette),
+        ),
+        margin_ge(
+            s.flat_block_ratio,
+            th.logo_min_flat_blocks,
+            th.logo_min_flat_blocks,
+        ),
+        plain_background_margin(s, th),
+        np[0],
+        np[1],
+        np[2],
+    ])
+}
+
+fn flat_fit(s: &ImageStats, th: &AnalyzeThresholds) -> f64 {
+    let np = no_photo_margins(s, th);
+    min_of(&[
+        margin_le(
+            f64::from(s.palette_colors),
+            f64::from(th.flat_max_palette),
+            f64::from(th.flat_max_palette),
+        ),
+        margin_ge(
+            s.flat_block_ratio,
+            th.flat_min_flat_blocks,
+            th.flat_min_flat_blocks,
+        ),
+        np[0],
+        np[1],
+        np[2],
+    ])
+}
+
+fn score(s: &ImageStats, th: &AnalyzeThresholds) -> Scores {
+    let evidence = photo_evidence(s, th);
+    let raw = [
+        pixel_fit(s, th),
+        line_fit(s, th),
+        logo_fit(s, th),
+        flat_fit(s, th),
+        -evidence.photo,
+        evidence.photo,
+    ];
+    let mut effective = raw;
+    for i in 1..raw.len() {
+        let higher = raw[..i].iter().copied().fold(f64::MIN, f64::max);
+        effective[i] = raw[i].min(-higher);
+    }
+    Scores {
+        effective,
+        evidence,
+    }
+}
+
 /// Analyzes an image: statistics plus the verdict.
 pub fn analyze(img: &RgbaImage) -> Analysis {
     analyze_with(img, &AnalyzeThresholds::default())
@@ -915,13 +1091,26 @@ pub fn classify(stats: ImageStats) -> Analysis {
     classify_with(stats, &AnalyzeThresholds::default())
 }
 
+fn candidate(kind: ImageKind, score: f64) -> Candidate {
+    Candidate {
+        kind,
+        score: (score * 1000.0).round() / 1000.0,
+        vectorizable: kind.is_vectorizable(),
+        recommended_preset: kind.preset(),
+    }
+}
+
 /// [`classify`] with explicit thresholds.
 pub fn classify_with(stats: ImageStats, th: &AnalyzeThresholds) -> Analysis {
     let s = &stats;
     let mut reasons = Reasons(Vec::new());
     let tiny = s.width.min(s.height) < th.tiny_side;
 
-    let verdict = |kind: ImageKind, confidence: f64, mut reasons: Reasons, stats: ImageStats| {
+    let finish = |kind: ImageKind,
+                  confidence: f64,
+                  candidates: Vec<Candidate>,
+                  mut reasons: Reasons,
+                  stats: ImageStats| {
         if tiny {
             reasons.add(
                 "tiny",
@@ -935,15 +1124,20 @@ pub fn classify_with(stats: ImageStats, th: &AnalyzeThresholds) -> Analysis {
                 ],
             );
         }
+        let vectorizable = match kind {
+            ImageKind::Uncertain => candidates.iter().any(|c| c.vectorizable),
+            other => other.is_vectorizable(),
+        };
         Analysis {
             kind,
-            vectorizable: kind != ImageKind::Photo,
+            vectorizable,
             confidence: if tiny {
-                confidence.min(0.55)
+                confidence.min(th.tiny_max_confidence)
             } else {
                 confidence
             },
             recommended_preset: kind.preset(),
+            candidates,
             reasons: reasons.0,
             stats,
         }
@@ -952,7 +1146,7 @@ pub fn classify_with(stats: ImageStats, th: &AnalyzeThresholds) -> Analysis {
     // --- Degenerate inputs ------------------------------------------------------------------
     if s.width == 0 || s.height == 0 || s.transparent_ratio >= 1.0 || s.exact_colors == 0 {
         reasons.add("empty", "The image has no visible pixels.".to_owned(), &[]);
-        let mut a = verdict(ImageKind::Photo, 0.5, reasons, stats);
+        let mut a = finish(ImageKind::Photo, 0.5, Vec::new(), reasons, stats);
         a.confidence = 0.5;
         return a;
     }
@@ -962,242 +1156,221 @@ pub fn classify_with(stats: ImageStats, th: &AnalyzeThresholds) -> Analysis {
             "The image is a single flat color.".to_owned(),
             &[("exact_colors", f64::from(s.exact_colors))],
         );
-        return verdict(ImageKind::Logo, 0.6, reasons, stats);
+        return finish(ImageKind::Logo, 0.6, Vec::new(), reasons, stats);
     }
 
-    // --- Pixel art --------------------------------------------------------------------------
-    let grid_side = s.width.min(s.height) / s.block_size.max(1);
-    if s.block_size >= th.pixel_min_block
-        && s.exact_colors <= th.pixel_max_exact_colors
-        && s.block_change_ratio >= th.pixel_min_block_change
-        && grid_side >= th.pixel_min_grid_side
-    {
-        let confidence = confidence_from(&[
-            margin_ge(s.block_change_ratio, th.pixel_min_block_change, 0.2),
-            margin_le(
-                f64::from(s.exact_colors),
-                f64::from(th.pixel_max_exact_colors),
-                f64::from(th.pixel_max_exact_colors),
-            ),
-            margin_ge(
-                f64::from(grid_side),
-                f64::from(th.pixel_min_grid_side),
-                16.0,
-            ),
-        ]);
-        reasons.add(
-            "pixel_blocks",
-            format!(
-                "The image is made of {0}x{0} blocks of a single color ({1} colors): nearest-neighbor enlarged pixel art.",
-                s.block_size, s.exact_colors
-            ),
-            &[
-                ("block_size", f64::from(s.block_size)),
-                ("exact_colors", f64::from(s.exact_colors)),
-            ],
-        );
-        return verdict(ImageKind::PixelArt, confidence, reasons, stats);
+    // --- Scores -----------------------------------------------------------------------------
+    let scores = score(s, th);
+    let mut order: Vec<usize> = (0..CLASS_ORDER.len()).collect();
+    order.sort_by(|&a, &b| {
+        scores.effective[b]
+            .total_cmp(&scores.effective[a])
+            .then(a.cmp(&b))
+    });
+    let (first, second) = (order[0], order[1]);
+    let gap = scores.effective[first] - scores.effective[second];
+    let mut confidence = 0.5 + 0.5 * (gap / th.confidence_full_gap).clamp(0.0, 1.0);
+    if tiny {
+        confidence = confidence.min(th.tiny_max_confidence);
     }
-    if s.width.max(s.height) <= th.native_pixel_max_side
-        && s.exact_colors <= th.native_pixel_max_colors
-        && s.palette_colors >= 2
-        && s.block_size == 1
-        && s.block_change_ratio >= th.native_pixel_min_change
-        && s.edge_sharpness >= th.native_pixel_min_sharpness
-    {
-        let confidence = confidence_from(&[
-            margin_ge(s.block_change_ratio, th.native_pixel_min_change, 0.3),
-            margin_ge(s.edge_sharpness, th.native_pixel_min_sharpness, 0.1),
-        ])
-        .min(0.8);
-        reasons.add(
-            "native_pixel_art",
-            format!(
-                "A small image ({}x{}) with only {} exact colors and hard, unblurred edges: native-resolution pixel art.",
-                s.width, s.height, s.exact_colors
-            ),
-            &[
-                ("width", f64::from(s.width)),
-                ("height", f64::from(s.height)),
-                ("exact_colors", f64::from(s.exact_colors)),
-                ("edge_sharpness", pct(s.edge_sharpness)),
-            ],
-        );
-        return verdict(ImageKind::PixelArt, confidence, reasons, stats);
-    }
+    let candidates: Vec<Candidate> = order
+        .iter()
+        .map(|&i| candidate(CLASS_ORDER[i], scores.effective[i]))
+        .collect();
+    let ev = scores.evidence;
 
-    // --- Photo signals ----------------------------------------------------------------------
-    let signals = [
-        (
-            "smooth_gradients",
-            margin_ge(s.smooth_block_ratio, th.photo_min_smooth_blocks, 0.4),
-            format!(
-                "{:.1}% of the image varies softly (gradients, shading or texture) instead of being flat.",
-                pct(s.smooth_block_ratio)
-            ),
-            vec![("smooth_block_ratio", pct(s.smooth_block_ratio))],
-        ),
-        (
-            "many_colors",
-            margin_ge(
-                f64::from(s.palette_colors),
-                f64::from(th.photo_min_palette),
-                f64::from(th.photo_min_palette),
-            ),
-            format!("The image uses {} significant colors.", s.palette_colors),
-            vec![("palette_colors", f64::from(s.palette_colors))],
-        ),
-        (
-            "high_entropy",
-            margin_ge(s.color_entropy, th.photo_min_entropy, 4.0),
-            format!(
-                "The color distribution is very spread out (entropy {:.1} bits).",
-                s.color_entropy
-            ),
-            vec![("color_entropy", (s.color_entropy * 10.0).round() / 10.0)],
-        ),
-        (
-            "noise",
-            margin_ge(s.noise_level, th.noisy_sigma, 5.0),
-            format!(
-                "Fine noise or grain is present (estimated sigma {:.1} levels).",
-                s.noise_level
-            ),
-            vec![("noise_level", (s.noise_level * 10.0).round() / 10.0)],
-        ),
-    ];
-    let firing: Vec<_> = signals.iter().filter(|(_, m, _, _)| *m >= 0.0).collect();
-    if !firing.is_empty() {
-        let best = firing.iter().map(|(_, m, _, _)| *m).fold(0.0, f64::max);
-        for (code, _, message, values) in &firing {
-            reasons.add(code, message.clone(), values);
+    // --- No clear winner --------------------------------------------------------------------
+    if scores.effective[first] < 0.0 || confidence < th.uncertain_below {
+        let pair = (CLASS_ORDER[first], CLASS_ORDER[second]);
+        let photo_vs_drawing = matches!(
+            pair,
+            (ImageKind::Photo, ImageKind::Illustration)
+                | (ImageKind::Illustration, ImageKind::Photo)
+        );
+        if photo_vs_drawing {
+            reasons.add(
+                "mixed_signals",
+                format!(
+                    "Mixed signals ({:.1}% flat areas, noise {:.1}, {:.1}% soft gradients): some are typical of photographs and some of drawings.",
+                    pct(s.flat_block_ratio),
+                    s.noise_level,
+                    pct(s.soft_gradient_ratio)
+                ),
+                &[
+                    ("flat_block_ratio", pct(s.flat_block_ratio)),
+                    ("noise_level", tenth(s.noise_level)),
+                    ("soft_gradient_ratio", pct(s.soft_gradient_ratio)),
+                    ("jpeg_blockiness", (s.jpeg_blockiness * 100.0).round() / 100.0),
+                ],
+            );
+        } else {
+            reasons.add(
+                "close_call",
+                format!(
+                    "The image fits two kinds almost equally well (scores {:.2} and {:.2}).",
+                    scores.effective[first], scores.effective[second]
+                ),
+                &[
+                    ("first_score", scores.effective[first]),
+                    ("second_score", scores.effective[second]),
+                ],
+            );
         }
-        reasons.add(
-            "photo_not_vectorizable",
-            "Tracing this kind of image gives a huge SVG that looks worse than the original; a raster format (WebP or AVIF) is the better output.".to_owned(),
-            &[],
-        );
-        return verdict(ImageKind::Photo, 0.5 + 0.5 * best, reasons, stats);
+        return finish(ImageKind::Uncertain, confidence, candidates, reasons, stats);
     }
 
-    // --- Line art ---------------------------------------------------------------------------
-    let stroke_limit = th
-        .line_min_stroke_px
-        .max(th.line_max_stroke_rel * f64::from(s.width.max(s.height)));
-    if let Some(stroke) = s.stroke_width
-        && s.ink_ratio > 0.0
-        && s.ink_ratio <= th.line_max_ink
-        && s.two_tone_ratio >= th.line_min_two_tone
-        && stroke <= stroke_limit
-    {
-        let confidence = confidence_from(&[
-            margin_ge(s.two_tone_ratio, th.line_min_two_tone, 0.08),
-            margin_le(s.ink_ratio, th.line_max_ink, th.line_max_ink),
-            margin_le(stroke, stroke_limit, stroke_limit),
-        ]);
-        reasons.add(
-            "thin_strokes",
-            format!(
-                "One ink color on a plain background, covering {:.1}% of the canvas with thin strokes (about {:.1} px wide).",
-                pct(s.ink_ratio),
-                stroke
-            ),
-            &[
-                ("ink_ratio", pct(s.ink_ratio)),
-                ("stroke_width", (stroke * 10.0).round() / 10.0),
-            ],
-        );
-        return verdict(ImageKind::LineArt, confidence, reasons, stats);
+    // --- A winner: say why ------------------------------------------------------------------
+    let kind = CLASS_ORDER[first];
+    match kind {
+        ImageKind::PixelArt => {
+            if s.block_size >= th.pixel_min_block {
+                reasons.add(
+                    "pixel_blocks",
+                    format!(
+                        "The image is made of {0}x{0} blocks of a single color ({1} colors): nearest-neighbor enlarged pixel art.",
+                        s.block_size, s.exact_colors
+                    ),
+                    &[
+                        ("block_size", f64::from(s.block_size)),
+                        ("exact_colors", f64::from(s.exact_colors)),
+                    ],
+                );
+            } else {
+                reasons.add(
+                    "native_pixel_art",
+                    format!(
+                        "A small image ({}x{}) with only {} exact colors and hard, unblurred edges: native-resolution pixel art.",
+                        s.width, s.height, s.exact_colors
+                    ),
+                    &[
+                        ("width", f64::from(s.width)),
+                        ("height", f64::from(s.height)),
+                        ("exact_colors", f64::from(s.exact_colors)),
+                        ("edge_sharpness", pct(s.edge_sharpness)),
+                    ],
+                );
+            }
+        }
+        ImageKind::LineArt => {
+            reasons.add(
+                "thin_strokes",
+                format!(
+                    "One ink color on a plain background, covering {:.1}% of the canvas with thin strokes (about {:.1} px wide).",
+                    pct(s.ink_ratio),
+                    s.stroke_width.unwrap_or(0.0)
+                ),
+                &[
+                    ("ink_ratio", pct(s.ink_ratio)),
+                    ("stroke_width", tenth(s.stroke_width.unwrap_or(0.0))),
+                ],
+            );
+        }
+        ImageKind::Logo => {
+            reasons.add(
+                "few_flat_colors",
+                format!(
+                    "Only {} significant flat colors; {:.1}% of the image is perfectly flat.",
+                    s.palette_colors,
+                    pct(s.flat_block_ratio)
+                ),
+                &[
+                    ("palette_colors", f64::from(s.palette_colors)),
+                    ("flat_block_ratio", pct(s.flat_block_ratio)),
+                ],
+            );
+            reasons.add(
+                "plain_background",
+                format!(
+                    "A plain background ({:.1}% in one color, {:.1}% transparent) around compact shapes.",
+                    pct(s.dominant_color_ratio),
+                    pct(s.transparent_ratio)
+                ),
+                &[
+                    ("dominant_color_ratio", pct(s.dominant_color_ratio)),
+                    ("transparent_ratio", pct(s.transparent_ratio)),
+                ],
+            );
+        }
+        ImageKind::FlatIllustration => {
+            reasons.add(
+                "flat_areas",
+                format!(
+                    "{} flat colors fill the canvas ({:.1}% of it is perfectly flat).",
+                    s.palette_colors,
+                    pct(s.flat_block_ratio)
+                ),
+                &[
+                    ("palette_colors", f64::from(s.palette_colors)),
+                    ("flat_block_ratio", pct(s.flat_block_ratio)),
+                ],
+            );
+        }
+        ImageKind::Illustration => {
+            reasons.add(
+                "illustration_regions",
+                format!(
+                    "Defined regions: {:.1}% flat areas, little grain (noise {:.1}) and {:.1}% soft gradients, the profile of a drawing or a digital painting.",
+                    pct(s.flat_block_ratio),
+                    s.noise_level,
+                    pct(s.soft_gradient_ratio)
+                ),
+                &[
+                    ("flat_block_ratio", pct(s.flat_block_ratio)),
+                    ("noise_level", tenth(s.noise_level)),
+                    ("soft_gradient_ratio", pct(s.soft_gradient_ratio)),
+                ],
+            );
+            reasons.add(
+                "illustration_heavy_svg",
+                format!(
+                    "Tracing keeps the shading as flat color layers, so the SVG will be large; {ILLUSTRATION_COLORS_MIN} to {ILLUSTRATION_COLORS_MAX} colors work best."
+                ),
+                &[
+                    ("min_colors", f64::from(ILLUSTRATION_COLORS_MIN)),
+                    ("max_colors", f64::from(ILLUSTRATION_COLORS_MAX)),
+                ],
+            );
+        }
+        ImageKind::Photo => {
+            if ev.flat > 0.0 {
+                reasons.add(
+                    "no_flat_areas",
+                    format!(
+                        "Only {:.1}% of the image is flat color; drawings usually have large flat areas.",
+                        pct(s.flat_block_ratio)
+                    ),
+                    &[("flat_block_ratio", pct(s.flat_block_ratio))],
+                );
+            }
+            if ev.soft > 0.0 {
+                reasons.add(
+                    "soft_gradients",
+                    format!(
+                        "{:.1}% of the pixels change softly from one neighbor to the next (texture or shading).",
+                        pct(s.soft_gradient_ratio)
+                    ),
+                    &[("soft_gradient_ratio", pct(s.soft_gradient_ratio))],
+                );
+            }
+            if ev.noise > 0.0 {
+                reasons.add(
+                    "noise",
+                    format!(
+                        "Fine noise or grain is present (estimated sigma {:.1} levels).",
+                        s.noise_level
+                    ),
+                    &[("noise_level", tenth(s.noise_level))],
+                );
+            }
+            reasons.add(
+                "photo_not_vectorizable",
+                "Tracing this kind of image gives a huge SVG that looks worse than the original; a raster format (WebP or AVIF) is the better output.".to_owned(),
+                &[],
+            );
+        }
+        ImageKind::Uncertain => unreachable!("handled above"),
     }
-
-    // --- Logo / flat illustration -----------------------------------------------------------
-    let flat_margins = |palette_max: u32, flat_min: f64| {
-        [
-            margin_le(
-                f64::from(s.palette_colors),
-                f64::from(palette_max),
-                f64::from(palette_max),
-            ),
-            margin_ge(s.flat_block_ratio, flat_min, flat_min),
-            margin_le(
-                s.smooth_block_ratio,
-                th.photo_min_smooth_blocks,
-                th.photo_min_smooth_blocks,
-            ),
-            margin_le(s.color_entropy, th.photo_min_entropy, th.photo_min_entropy),
-        ]
-    };
-    let plain_background = s.dominant_color_ratio >= th.logo_min_dominant
-        || s.transparent_ratio >= th.logo_min_transparent;
-    if s.palette_colors <= th.logo_max_palette
-        && s.flat_block_ratio >= th.logo_min_flat_blocks
-        && plain_background
-    {
-        reasons.add(
-            "few_flat_colors",
-            format!(
-                "Only {} significant flat colors, {:.1}% of the image is perfectly flat.",
-                s.palette_colors,
-                pct(s.flat_block_ratio)
-            ),
-            &[
-                ("palette_colors", f64::from(s.palette_colors)),
-                ("flat_block_ratio", pct(s.flat_block_ratio)),
-            ],
-        );
-        reasons.add(
-            "plain_background",
-            format!(
-                "A plain background ({:.1}% in one color, {:.1}% transparent) around compact shapes.",
-                pct(s.dominant_color_ratio),
-                pct(s.transparent_ratio)
-            ),
-            &[
-                ("dominant_color_ratio", pct(s.dominant_color_ratio)),
-                ("transparent_ratio", pct(s.transparent_ratio)),
-            ],
-        );
-        let confidence =
-            confidence_from(&flat_margins(th.logo_max_palette, th.logo_min_flat_blocks));
-        return verdict(ImageKind::Logo, confidence, reasons, stats);
-    }
-    if s.palette_colors <= th.flat_max_palette && s.flat_block_ratio >= th.flat_min_flat_blocks {
-        reasons.add(
-            "flat_areas",
-            format!(
-                "{} flat colors fill the canvas ({:.1}% of it is perfectly flat).",
-                s.palette_colors,
-                pct(s.flat_block_ratio)
-            ),
-            &[
-                ("palette_colors", f64::from(s.palette_colors)),
-                ("flat_block_ratio", pct(s.flat_block_ratio)),
-            ],
-        );
-        let confidence =
-            confidence_from(&flat_margins(th.flat_max_palette, th.flat_min_flat_blocks));
-        return verdict(ImageKind::FlatIllustration, confidence, reasons, stats);
-    }
-
-    // --- Nothing flat enough ----------------------------------------------------------------
-    reasons.add(
-        "not_flat_enough",
-        format!(
-            "Not enough flat areas ({:.1}% flat blocks, {} colors) to trace cleanly.",
-            pct(s.flat_block_ratio),
-            s.palette_colors
-        ),
-        &[
-            ("flat_block_ratio", pct(s.flat_block_ratio)),
-            ("palette_colors", f64::from(s.palette_colors)),
-        ],
-    );
-    reasons.add(
-        "photo_not_vectorizable",
-        "Tracing this kind of image gives a huge SVG that looks worse than the original; a raster format (WebP or AVIF) is the better output.".to_owned(),
-        &[],
-    );
-    verdict(ImageKind::Photo, 0.5, reasons, stats)
+    finish(kind, confidence, candidates, reasons, stats)
 }
 
 #[cfg(test)]
@@ -1411,9 +1584,16 @@ mod tests {
 
     #[test]
     fn smooth_gradients_are_a_photo() {
+        // A pure ramp is neither a photograph nor a drawing: it must not come out as a confident
+        // vectorizable class.
         let a = kind_of(&gradient(256, 256));
-        assert_eq!(a.kind, ImageKind::Photo, "{:#?}", a.stats);
-        assert!(a.reasons.iter().any(|r| r.code == "smooth_gradients"));
+        assert!(
+            matches!(a.kind, ImageKind::Photo | ImageKind::Uncertain),
+            "{:?} {:#?} {:#?}",
+            a.kind,
+            a.candidates,
+            a.stats
+        );
     }
 
     #[test]
@@ -1639,25 +1819,20 @@ mod tests {
     }
 
     #[test]
-    fn quantization_error_is_small_for_flat_art_and_large_for_noise() {
-        let logo = compute_stats(&flat_logo(256, WHITE));
-        let grain = compute_stats(&noise(256, 256, 4));
-        assert!(logo.quant_psnr > 40.0, "{}", logo.quant_psnr);
-        assert!(grain.quant_psnr < 25.0, "{}", grain.quant_psnr);
-        // A two-color image is reproduced exactly with 32 colors.
-        let two = compute_stats(&line_art(128));
-        assert!(two.quant_psnr > 30.0, "{}", two.quant_psnr);
-        assert!(compute_stats(&solid(16, 16, WHITE)).quant_psnr <= QUANT_PSNR_CAP);
-    }
-
-    #[test]
     fn gradient_distribution_tells_edges_from_soft_ramps() {
         // Steep enough that neighbors differ by more than the noise floor.
         let ramp = compute_stats(&gradient(48, 48));
         let logo = compute_stats(&flat_logo(256, WHITE));
-        assert!(ramp.soft_gradient_ratio > 0.0 && ramp.edge_energy_share < 0.1);
-        assert!(logo.edge_energy_share > 0.8, "{}", logo.edge_energy_share);
-        assert!(logo.soft_gradient_ratio < 0.05);
+        assert!(
+            ramp.soft_gradient_ratio > 0.5,
+            "{}",
+            ramp.soft_gradient_ratio
+        );
+        assert!(
+            logo.soft_gradient_ratio < 0.05,
+            "{}",
+            logo.soft_gradient_ratio
+        );
     }
 
     #[test]

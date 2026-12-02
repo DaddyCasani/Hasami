@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 use clap::Args;
 use hasami_core::pipeline::analyze::{Analysis, ImageKind, Reason, analyze};
+use hasami_core::pipeline::vectorize::VectorizePreset;
 
 use crate::{i18n::t, load_image};
 
@@ -50,7 +51,9 @@ pub fn kind_label(kind: ImageKind) -> String {
         ImageKind::FlatIllustration => t!("analyze.kind.flat_illustration"),
         ImageKind::LineArt => t!("analyze.kind.line_art"),
         ImageKind::PixelArt => t!("analyze.kind.pixel_art"),
+        ImageKind::Illustration => t!("analyze.kind.illustration"),
         ImageKind::Photo => t!("analyze.kind.photo"),
+        ImageKind::Uncertain => t!("analyze.kind.uncertain"),
     }
 }
 
@@ -64,8 +67,14 @@ fn num(v: f64) -> String {
 }
 
 /// The reason in the current language, from its stable code and values.
-pub fn reason_text(reason: &Reason) -> String {
+pub fn reason_text(reason: &Reason, analysis: &Analysis) -> String {
     let v = |name: &str| num(reason.values.get(name).copied().unwrap_or(0.0));
+    let candidate = |i: usize| {
+        analysis
+            .candidates
+            .get(i)
+            .map_or_else(|| t!("analyze.na"), |c| kind_label(c.kind))
+    };
     match reason.code.as_str() {
         "empty" => t!("analyze.reason.empty"),
         "single_color" => t!("analyze.reason.single_color"),
@@ -84,18 +93,6 @@ pub fn reason_text(reason: &Reason) -> String {
             width = v("width"),
             height = v("height"),
             exact_colors = v("exact_colors")
-        ),
-        "smooth_gradients" => t!(
-            "analyze.reason.smooth_gradients",
-            smooth_block_ratio = v("smooth_block_ratio")
-        ),
-        "many_colors" => t!(
-            "analyze.reason.many_colors",
-            palette_colors = v("palette_colors")
-        ),
-        "high_entropy" => t!(
-            "analyze.reason.high_entropy",
-            color_entropy = v("color_entropy")
         ),
         "noise" => t!("analyze.reason.noise", noise_level = v("noise_level")),
         "photo_not_vectorizable" => t!("analyze.reason.photo_not_vectorizable"),
@@ -119,14 +116,62 @@ pub fn reason_text(reason: &Reason) -> String {
             palette_colors = v("palette_colors"),
             flat_block_ratio = v("flat_block_ratio")
         ),
-        "not_flat_enough" => t!(
-            "analyze.reason.not_flat_enough",
+        "no_flat_areas" => t!(
+            "analyze.reason.no_flat_areas",
+            flat_block_ratio = v("flat_block_ratio")
+        ),
+        "soft_gradients" => t!(
+            "analyze.reason.soft_gradients",
+            soft_gradient_ratio = v("soft_gradient_ratio")
+        ),
+        "illustration_regions" => t!(
+            "analyze.reason.illustration_regions",
             flat_block_ratio = v("flat_block_ratio"),
-            palette_colors = v("palette_colors")
+            noise_level = v("noise_level"),
+            soft_gradient_ratio = v("soft_gradient_ratio")
+        ),
+        "illustration_heavy_svg" => t!(
+            "analyze.reason.illustration_heavy_svg",
+            min_colors = v("min_colors"),
+            max_colors = v("max_colors")
+        ),
+        "mixed_signals" => t!(
+            "analyze.reason.mixed_signals",
+            flat_block_ratio = v("flat_block_ratio"),
+            noise_level = v("noise_level"),
+            soft_gradient_ratio = v("soft_gradient_ratio")
+        ),
+        "close_call" => t!(
+            "analyze.reason.close_call",
+            first = candidate(0),
+            second = candidate(1)
         ),
         // A code from a newer core: show its English sentence rather than nothing.
         _ => reason.message.clone(),
     }
+}
+
+/// One line per reading of an uncertain image (the two best candidates): the flow to follow if
+/// that reading is the right one.
+pub fn flows(analysis: &Analysis) -> Vec<String> {
+    analysis
+        .candidates
+        .iter()
+        .take(2)
+        .map(|c| match c.recommended_preset {
+            None => t!("analyze.flow.raster", kind = kind_label(c.kind)),
+            Some(preset @ VectorizePreset::Illustration) => t!(
+                "analyze.flow.vector_heavy",
+                kind = kind_label(c.kind),
+                preset = preset.as_str()
+            ),
+            Some(preset) => t!(
+                "analyze.flow.vector",
+                kind = kind_label(c.kind),
+                preset = preset.as_str()
+            ),
+        })
+        .collect()
 }
 
 fn yes_no(b: bool) -> String {
@@ -156,21 +201,29 @@ fn print_report(path: &std::path::Path, a: &Analysis) {
             confidence = format!("{:.0}", a.confidence * 100.0)
         )
     );
-    match a.recommended_preset {
-        Some(preset) if a.vectorizable => println!(
-            "{}",
-            t!("analyze.vectorizable_yes", preset = preset.as_str())
-        ),
-        _ => {
-            println!("{}", t!("analyze.vectorizable_no"));
-            println!("{}", t!("analyze.alternative"));
+    if a.kind == ImageKind::Uncertain {
+        println!("{}", t!("analyze.vectorizable_uncertain"));
+        println!("{}", t!("analyze.uncertain_title"));
+        for flow in flows(a) {
+            println!("  - {flow}");
+        }
+    } else {
+        match a.recommended_preset {
+            Some(preset) if a.vectorizable => println!(
+                "{}",
+                t!("analyze.vectorizable_yes", preset = preset.as_str())
+            ),
+            _ => {
+                println!("{}", t!("analyze.vectorizable_no"));
+                println!("{}", t!("analyze.alternative"));
+            }
         }
     }
 
     println!();
     println!("{}", t!("analyze.reasons_title"));
     for reason in &a.reasons {
-        println!("  - {}", reason_text(reason));
+        println!("  - {}", reason_text(reason, a));
     }
 
     println!();
@@ -263,13 +316,30 @@ mod tests {
 
     #[test]
     fn every_reason_code_has_a_localized_text() {
+        // Candidates give `close_call` the kind names it prints.
+        let analysis = analyze(&RgbaImage::from_pixel(32, 32, Rgba([10, 20, 30, 255])));
+        let mut analysis = analysis;
+        analysis.candidates = vec![
+            hasami_core::pipeline::analyze::Candidate {
+                kind: ImageKind::Photo,
+                score: 0.0,
+                vectorizable: false,
+                recommended_preset: None,
+            },
+            hasami_core::pipeline::analyze::Candidate {
+                kind: ImageKind::Illustration,
+                score: 0.0,
+                vectorizable: true,
+                recommended_preset: Some(VectorizePreset::Illustration),
+            },
+        ];
         for code in REASON_CODES {
             let reason = Reason {
                 code: code.to_owned(),
                 message: "SENTINEL".to_owned(),
                 values: std::collections::BTreeMap::new(),
             };
-            let text = reason_text(&reason);
+            let text = reason_text(&reason, &analysis);
             assert_ne!(
                 text, "SENTINEL",
                 "`{code}` falls through to the English message"
@@ -288,7 +358,9 @@ mod tests {
             "analyze.kind.flat_illustration",
             "analyze.kind.line_art",
             "analyze.kind.pixel_art",
+            "analyze.kind.illustration",
             "analyze.kind.photo",
+            "analyze.kind.uncertain",
         ] {
             assert_ne!(tr(Lang::Es, key, &[]), key);
         }

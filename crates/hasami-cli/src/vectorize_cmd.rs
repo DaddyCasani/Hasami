@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Result, bail};
 use clap::{Args, ValueEnum};
 use hasami_core::pipeline::{
-    analyze::{Analysis, analyze},
+    analyze::{Analysis, ImageKind, analyze},
     export::{ExportFormat, write_unique_bytes},
     vectorize::{
         ILLUSTRATION_COLORS, ILLUSTRATION_COLORS_MAX, ILLUSTRATION_COLORS_MIN, VectorizeOptions,
@@ -175,7 +175,7 @@ fn refusal(path: &Path, analysis: &Analysis) -> String {
     let reasons = analysis
         .reasons
         .iter()
-        .map(|r| format!("\n  - {}", analyze_cmd::reason_text(r)))
+        .map(|r| format!("\n  - {}", analyze_cmd::reason_text(r, analysis)))
         .collect::<String>();
     t!(
         "vectorize.err_not_vectorizable",
@@ -183,6 +183,35 @@ fn refusal(path: &Path, analysis: &Analysis) -> String {
         kind = analyze_cmd::kind_label(analysis.kind),
         confidence = format!("{:.0}", analysis.confidence * 100.0),
         reasons = reasons
+    )
+}
+
+/// The explanation for an image whose class is unclear and for which no preset was given.
+fn uncertain_refusal(path: &Path, analysis: &Analysis) -> String {
+    let reasons = analysis
+        .reasons
+        .iter()
+        .map(|r| format!("\n  - {}", analyze_cmd::reason_text(r, analysis)))
+        .collect::<String>();
+    let flows = analyze_cmd::flows(analysis)
+        .iter()
+        .map(|f| format!("  - {f}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let name = |i: usize| {
+        analysis
+            .candidates
+            .get(i)
+            .map_or_else(String::new, |c| analyze_cmd::kind_label(c.kind))
+    };
+    t!(
+        "vectorize.err_uncertain",
+        path = path.display(),
+        first = name(0),
+        second = name(1),
+        confidence = format!("{:.0}", analysis.confidence * 100.0),
+        reasons = reasons,
+        flows = flows
     )
 }
 
@@ -202,6 +231,10 @@ pub fn trace(
     let (preset, auto) = match (preset, analysis.recommended_preset) {
         (Some(p), _) => (p, false),
         (None, Some(p)) => (p, true),
+        // An unclear image never gets a preset picked for it: the user chooses.
+        (None, None) if analysis.kind == ImageKind::Uncertain => {
+            bail!(uncertain_refusal(path, &analysis))
+        }
         // A forced photo never gets a preset picked for it.
         (None, None) => bail!(t!(
             "vectorize.err_force_needs_preset",
