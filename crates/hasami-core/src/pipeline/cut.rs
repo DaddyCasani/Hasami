@@ -32,12 +32,30 @@ use ort::{
     value::{DynValue, Tensor, TensorElementType, ValueType},
 };
 
+use super::key::KeyOptions;
 use crate::{
     config::Device,
     error::{HasamiError, Result},
     models::{Dtype, OutputKind, SegmentationSpec},
     runtime::{Backend, create_session_with_backend},
 };
+
+/// Parses `#rgb`, `#rrggbb` (with or without `#`) into `[r, g, b]`.
+pub(crate) fn parse_hex_rgb(s: &str) -> Result<[u8; 3]> {
+    let hex = s.trim();
+    let hex = hex.strip_prefix('#').unwrap_or(hex);
+    let invalid = || HasamiError::InvalidColor(s.to_owned());
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid());
+    }
+    let nibble = |i: usize| u8::from_str_radix(&hex[i..=i], 16).map_err(|_| invalid());
+    let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| invalid());
+    match hex.len() {
+        3 => Ok([nibble(0)? * 17, nibble(1)? * 17, nibble(2)? * 17]),
+        6 => Ok([byte(0)?, byte(2)?, byte(4)?]),
+        _ => Err(invalid()),
+    }
+}
 
 /// Background of the final image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -58,22 +76,7 @@ impl FromStr for Background {
         if t.eq_ignore_ascii_case("transparent") || t.eq_ignore_ascii_case("none") {
             return Ok(Self::Transparent);
         }
-        let hex = t.strip_prefix('#').unwrap_or(t);
-        let invalid = || HasamiError::InvalidColor(s.to_owned());
-        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(invalid());
-        }
-        let nibble = |i: usize| u8::from_str_radix(&hex[i..=i], 16).map_err(|_| invalid());
-        let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| invalid());
-        match hex.len() {
-            3 => Ok(Self::Solid([
-                nibble(0)? * 17,
-                nibble(1)? * 17,
-                nibble(2)? * 17,
-            ])),
-            6 => Ok(Self::Solid([byte(0)?, byte(2)?, byte(4)?])),
-            _ => Err(invalid()),
-        }
+        Ok(Self::Solid(parse_hex_rgb(s)?))
     }
 }
 
@@ -146,6 +149,8 @@ pub struct CutOptions {
     pub prep_strength: f32,
     /// Thresholds used by [`PrepMode::Auto`].
     pub prep_thresholds: PrepThresholds,
+    /// Color-keying parameters (used when `key` is selected).
+    pub key: KeyOptions,
 }
 
 impl Default for CutOptions {
@@ -162,6 +167,7 @@ impl Default for CutOptions {
             prep: PrepMode::None,
             prep_strength: 0.5,
             prep_thresholds: PrepThresholds::default(),
+            key: KeyOptions::default(),
         }
     }
 }
@@ -831,6 +837,27 @@ pub fn prepare_model_input<'a>(
     }
 }
 
+/// Applies `mask` (after resizing to `input`, `shrink` and `feather`), edge decontamination,
+/// optional `trim` and optional solid `background`. Shared by AI segmentation and color keying.
+pub(crate) fn finish_cut_with_mask(
+    input: &DynamicImage,
+    mask: &GrayImage,
+    opts: &CutOptions,
+) -> RgbaImage {
+    let mask = refine_mask(&fit_mask(mask, input.width(), input.height()), opts);
+    let mut result = apply_mask(input, &mask);
+    if opts.decontaminate {
+        decontaminate_with_limit(&mut result, opts.max_memory);
+    }
+    if opts.trim {
+        result = auto_trim(&result, opts.padding, opts.trim_alpha_threshold);
+    }
+    if let Background::Solid(color) = opts.background {
+        result = composite_over(&result, color);
+    }
+    result
+}
+
 /// Removes the background of `input` with the model of `session`.
 ///
 /// Returns the RGBA image at the original resolution (or cropped with `opts.trim`), transparent or
@@ -843,18 +870,7 @@ pub fn cut_background(
 ) -> Result<RgbaImage> {
     let (model_input, _) = prepare_model_input(input, opts);
     let mask = infer_mask(model_input.as_ref(), session, spec)?;
-    let mask = refine_mask(&fit_mask(&mask, input.width(), input.height()), opts);
-    let mut result = apply_mask(input, &mask);
-    if opts.decontaminate {
-        decontaminate_with_limit(&mut result, opts.max_memory);
-    }
-    if opts.trim {
-        result = auto_trim(&result, opts.padding, opts.trim_alpha_threshold);
-    }
-    if let Background::Solid(color) = opts.background {
-        result = composite_over(&result, color);
-    }
-    Ok(result)
+    Ok(finish_cut_with_mask(input, &mask, opts))
 }
 
 /// `true` if an inference failure should be retried on the CPU.

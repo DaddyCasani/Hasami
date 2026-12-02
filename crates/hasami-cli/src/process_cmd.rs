@@ -12,16 +12,18 @@ use hasami_core::{
     pipeline::{
         cut::{Background, CutOptions, auto_trim, composite_over},
         export::ExportFormat,
+        key::{CutMethod, KeyColor, KeyOptions},
         vectorize::VectorizePreset,
     },
 };
 
 use crate::{
-    CutFlags, Done, IoArgs, Plan, PrepArg, announce_skipped, cut_options, determine_format,
-    device_for, download_progress,
+    CutFlags, CutRunner, IoArgs, MethodArg, Plan, PrepArg, announce_skipped, cut_options,
+    determine_format, device_for, download_progress,
     i18n::t,
-    load_image, open_cut_session, plan_jobs, run_batch,
+    load_image, plan_jobs, run_batch_with, select_background_model,
     upscale_cmd::{self, EventPrinter, UpscaleTuning, parse_scale},
+    validate_cut_flags,
     vectorize_cmd::{self, PresetArg, VECTOR_SUFFIX, VectorTuning},
 };
 
@@ -77,6 +79,10 @@ impl ProcessArgs {
             bail!(t!("process.err_vector_flags_without_vectorize"));
         }
         let f = &self.flags;
+        let key_defaults = KeyOptions::default();
+        let custom_key = f.key_color != KeyColor::Auto
+            || (f.key_tolerance - key_defaults.tolerance).abs() > 1e-6
+            || (f.key_softness - key_defaults.softness).abs() > 1e-6;
         if !self.cut
             && (f.trim
                 || f.bg != Background::Transparent
@@ -84,9 +90,14 @@ impl ProcessArgs {
                 || f.feather > 0
                 || f.model.is_some()
                 || f.prep != PrepArg::None
-                || (f.prep_strength - 0.5).abs() > 1e-6)
+                || (f.prep_strength - 0.5).abs() > 1e-6
+                || f.method != MethodArg::Auto
+                || custom_key)
         {
             bail!(t!("process.err_cut_flags_without_cut"));
+        }
+        if self.cut {
+            validate_cut_flags(f)?;
         }
         if self.upscale.is_none()
             && (self.upscale_model.is_some() || self.tuning.model_path.is_some())
@@ -124,9 +135,17 @@ pub async fn run(config: Config, args: ProcessArgs) -> Result<()> {
     } = plan_jobs(&args.io, suffix, format)?;
     announce_skipped(skipped_results);
 
-    let mut cut_session = if args.cut {
+    let mut cut_runner = if args.cut {
+        if args.flags.method != MethodArg::Key {
+            select_background_model(&manager, args.flags.model.as_deref())?;
+        }
         let device = device_for(manager.config(), TASK_BACKGROUND_REMOVAL);
-        Some(open_cut_session(&manager, device, args.flags.model.as_deref()).await?)
+        Some(CutRunner::new(
+            &manager,
+            device,
+            args.flags.model.as_deref(),
+            CutMethod::from(args.flags.method),
+        ))
     } else {
         None
     };
@@ -155,45 +174,74 @@ pub async fn run(config: Config, args: ProcessArgs) -> Result<()> {
 
     let mut printer = EventPrinter::new();
     let announce = jobs.len() > 1;
-    let summary = run_batch(
+    let mut state = (
+        &mut cut_runner,
+        &mut up_session,
+        &up_opts,
+        &cut_opts,
+        &exporter,
+        &mut printer,
+        &args.flags,
+        args.cut,
+        vectorize,
+        &args.vector,
+    );
+    let summary = run_batch_with(
         &jobs,
         announce,
         &mut std::io::stdout(),
         &mut std::io::stderr(),
-        |job| {
-            let result = (|| -> Result<Done> {
-                let img = load_image(&job.input)?;
-                let mut rgba = match cut_session.as_mut() {
-                    Some(session) => session.cut(&img, &cut_opts)?,
-                    None => img.to_rgba8(),
-                };
-                drop(img);
-                if let (Some(session), Some(opts)) = (up_session.as_mut(), up_opts.as_ref()) {
-                    rgba = session.upscale(&rgba, opts, &mut |e| printer.handle(e))?;
-                    printer.finish();
-                }
-                if args.cut && args.flags.trim {
-                    rgba = auto_trim(&rgba, args.flags.padding, 0);
-                }
-                if let Background::Solid(color) = args.flags.bg {
-                    rgba = composite_over(&rgba, color);
-                }
-                if let Some(preset) = vectorize {
-                    let svg = vectorize_cmd::trace(
-                        &rgba,
-                        &job.input,
-                        Some(preset),
-                        &args.vector,
-                        &mut std::io::stderr(),
-                    )?;
-                    return vectorize_cmd::write_svg(&svg, &job.output);
-                }
-                let exporter = exporter.as_ref().expect("a raster run has an exporter");
-                Ok(exporter.write(&rgba, &job.output)?.into())
-            })();
-            printer.finish();
-            result
+        &mut state,
+        |(
+            cut_runner,
+            up_session,
+            up_opts,
+            cut_opts,
+            exporter,
+            printer,
+            flags,
+            cut_flag,
+            vectorize,
+            vector,
+        ),
+         job| {
+            Box::pin(async move {
+                let result = (async {
+                    let img = load_image(&job.input)?;
+                    let mut rgba = match cut_runner.as_mut() {
+                        Some(runner) => runner.cut(&img, cut_opts).await?,
+                        None => img.to_rgba8(),
+                    };
+                    drop(img);
+                    if let (Some(session), Some(opts)) = (up_session.as_mut(), up_opts.as_ref()) {
+                        rgba = session.upscale(&rgba, opts, &mut |e| printer.handle(e))?;
+                        printer.finish();
+                    }
+                    if *cut_flag && flags.trim {
+                        rgba = auto_trim(&rgba, flags.padding, 0);
+                    }
+                    if let Background::Solid(color) = flags.bg {
+                        rgba = composite_over(&rgba, color);
+                    }
+                    if let Some(preset) = *vectorize {
+                        let svg = vectorize_cmd::trace(
+                            &rgba,
+                            &job.input,
+                            Some(preset),
+                            vector,
+                            &mut std::io::stderr(),
+                        )?;
+                        return vectorize_cmd::write_svg(&svg, &job.output);
+                    }
+                    let exporter = exporter.as_ref().expect("a raster run has an exporter");
+                    Ok(exporter.write(&rgba, &job.output)?.into())
+                })
+                .await;
+                printer.finish();
+                result
+            })
         },
-    );
+    )
+    .await;
     summary.finish(&mut std::io::stderr())
 }

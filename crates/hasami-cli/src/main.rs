@@ -31,6 +31,10 @@ use hasami_core::{
             AVIF_DEFAULT_QUALITY, AVIF_DEFAULT_SPEED, EncoderTuning, ExportFormat, ExportOptions,
             ExportReport, export_image_unique_tuned, resolve_output_path,
         },
+        key::{
+            ChosenMethod, CutMethod, KeyColor, KeyOptions, MethodReason, cut_with_key,
+            decide_method,
+        },
         preview::{CompareRow, CompareRowResult, render_compare, render_preview},
     },
 };
@@ -181,6 +185,23 @@ impl From<PrepArg> for PrepMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum MethodArg {
+    Ai,
+    Key,
+    Auto,
+}
+
+impl From<MethodArg> for CutMethod {
+    fn from(value: MethodArg) -> Self {
+        match value {
+            MethodArg::Ai => CutMethod::Ai,
+            MethodArg::Key => CutMethod::Key,
+            MethodArg::Auto => CutMethod::Auto,
+        }
+    }
+}
+
 /// Input and output selection shared by every image command.
 #[derive(Debug, Args)]
 struct IoArgs {
@@ -317,6 +338,24 @@ struct CutFlags {
     /// Shadow-lift intensity in `0..=1` (used with `--prep shadow-lift` or `--prep auto`).
     #[arg(long, default_value_t = 0.5, value_parser = parse_unit_f32)]
     prep_strength: f32,
+
+    /// Segmentation method (`ai`, `key` for uniform solid backgrounds, or `auto` to choose from
+    /// border uniformity).
+    #[arg(long, value_enum, default_value_t = MethodArg::Auto)]
+    method: MethodArg,
+
+    /// Background color for keying: `auto` (robust border median) or hex such as `#000000`.
+    #[arg(long, default_value = "auto", value_parser = parse_key_color)]
+    key_color: KeyColor,
+
+    /// Normalized RGB distance (`0..1`) at or below which border-connected pixels become fully
+    /// transparent in keying mode.
+    #[arg(long, default_value_t = 0.03, value_parser = parse_unit_f64)]
+    key_tolerance: f64,
+
+    /// Soft edge transition width (`0..1`) above `--key-tolerance` for color keying.
+    #[arg(long, default_value_t = 0.03, value_parser = parse_unit_f64)]
+    key_softness: f64,
 }
 
 #[derive(Debug, Args)]
@@ -337,7 +376,7 @@ struct CutArgs {
         long,
         value_delimiter = ',',
         value_name = "IDS",
-        conflicts_with_all = ["model", "preview"]
+        conflicts_with_all = ["model", "preview", "method", "key_color", "key_tolerance", "key_softness"]
     )]
     compare: Vec<String>,
 }
@@ -388,6 +427,21 @@ fn parse_unit_f32(s: &str) -> Result<f32, String> {
         return Err(format!("`{s}` must be between 0.0 and 1.0"));
     }
     Ok(v)
+}
+
+fn parse_unit_f64(s: &str) -> Result<f64, String> {
+    let v: f64 = s
+        .trim()
+        .parse()
+        .map_err(|_| format!("`{s}` is not a number in 0..=1"))?;
+    if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+        return Err(format!("`{s}` must be between 0.0 and 1.0"));
+    }
+    Ok(v)
+}
+
+fn parse_key_color(s: &str) -> Result<KeyColor, String> {
+    s.parse::<KeyColor>().map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -709,40 +763,51 @@ struct BatchSummary {
     failures: Vec<(PathBuf, anyhow::Error)>,
 }
 
-/// Runs `process` on each job showing `n/total` progress.
-///
-/// A failure does not stop the batch: it is recorded and the run continues. `announce` prints (to `err`) which
-/// image is starting, useful because each one can take several seconds.
-fn run_batch(
-    jobs: &[Job],
+struct BatchState {
+    summary: BatchSummary,
     announce: bool,
-    out: &mut impl Write,
-    err: &mut impl Write,
-    mut process: impl FnMut(&Job) -> Result<Done>,
-) -> BatchSummary {
-    let total = jobs.len();
-    let mut summary = BatchSummary {
-        total,
-        ..BatchSummary::default()
-    };
-    for (i, job) in jobs.iter().enumerate() {
-        let n = i + 1;
-        if announce {
+}
+
+impl BatchState {
+    fn new(total: usize, announce: bool) -> Self {
+        Self {
+            summary: BatchSummary {
+                total,
+                ..BatchSummary::default()
+            },
+            announce,
+        }
+    }
+
+    fn start(&self, index: usize, job: &Job, err: &mut impl Write) {
+        if self.announce {
             let _ = writeln!(
                 err,
                 "{}",
                 t!(
                     "cut.progress_start",
-                    n = n,
-                    total = total,
+                    n = index + 1,
+                    total = self.summary.total,
                     input = job.input.display()
                 )
             );
         }
-        let started = Instant::now();
-        match process(job) {
+    }
+
+    fn finish_job(
+        &mut self,
+        index: usize,
+        job: &Job,
+        started: Instant,
+        result: Result<Done>,
+        out: &mut impl Write,
+        err: &mut impl Write,
+    ) {
+        let total = self.summary.total;
+        let n = index + 1;
+        match result {
             Ok(Done { report, extras }) => {
-                summary.succeeded += 1;
+                self.summary.succeeded += 1;
                 let _ = writeln!(
                     out,
                     "{}",
@@ -775,11 +840,57 @@ fn run_batch(
                         )
                     );
                 }
-                summary.failures.push((job.input.clone(), e));
+                self.summary.failures.push((job.input.clone(), e));
             }
         }
     }
-    summary
+}
+
+/// Runs `process` on each job showing `n/total` progress.
+///
+/// A failure does not stop the batch: it is recorded and the run continues. `announce` prints (to `err`) which
+/// image is starting, useful because each one can take several seconds.
+fn run_batch(
+    jobs: &[Job],
+    announce: bool,
+    out: &mut impl Write,
+    err: &mut impl Write,
+    mut process: impl FnMut(&Job) -> Result<Done>,
+) -> BatchSummary {
+    let mut batch = BatchState::new(jobs.len(), announce);
+    for (i, job) in jobs.iter().enumerate() {
+        batch.start(i, job, err);
+        let started = Instant::now();
+        let res = process(job);
+        batch.finish_job(i, job, started, res, out, err);
+    }
+    batch.summary
+}
+
+/// Async variant of [`run_batch`] passing `&mut state` across awaits without closure borrow conflicts.
+async fn run_batch_with<S, F>(
+    jobs: &[Job],
+    announce: bool,
+    out: &mut impl Write,
+    err: &mut impl Write,
+    state: &mut S,
+    mut process: F,
+) -> BatchSummary
+where
+    F: for<'a> FnMut(
+        &'a mut S,
+        &'a Job,
+    )
+        -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Done>> + 'a>>,
+{
+    let mut batch = BatchState::new(jobs.len(), announce);
+    for (i, job) in jobs.iter().enumerate() {
+        batch.start(i, job, err);
+        let started = Instant::now();
+        let res = process(state, job).await;
+        batch.finish_job(i, job, started, res, out, err);
+    }
+    batch.summary
 }
 
 impl BatchSummary {
@@ -950,7 +1061,142 @@ fn cut_options(flags: &CutFlags, trim: bool) -> CutOptions {
         max_memory: flags.max_memory,
         prep: PrepMode::from(flags.prep),
         prep_strength: flags.prep_strength,
+        key: KeyOptions {
+            color: flags.key_color,
+            tolerance: flags.key_tolerance,
+            softness: flags.key_softness,
+            ..KeyOptions::default()
+        },
         ..CutOptions::default()
+    }
+}
+
+fn validate_cut_flags(flags: &CutFlags) -> Result<()> {
+    if flags.method == MethodArg::Key && (flags.model.is_some() || flags.prep != PrepArg::None) {
+        bail!(t!("cut.err_key_with_ai_flags"));
+    }
+    let key_defaults = KeyOptions::default();
+    let custom_key = flags.key_color != KeyColor::Auto
+        || (flags.key_tolerance - key_defaults.tolerance).abs() > 1e-6
+        || (flags.key_softness - key_defaults.softness).abs() > 1e-6;
+    if flags.method == MethodArg::Ai && custom_key {
+        bail!(t!("cut.err_ai_with_key_flags"));
+    }
+    Ok(())
+}
+
+fn hex_color(rgb: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
+}
+
+fn announce_method_decision(
+    decision: &hasami_core::pipeline::key::MethodDecision,
+    model: Option<&str>,
+) {
+    let b = &decision.border;
+    let color = hex_color(b.color);
+    let coverage = format!("{:.1}", b.coverage * 100.0);
+    let dispersion = format!("{:.3}", b.dispersion);
+    let msg = match decision.reason {
+        MethodReason::ExplicitAi => t!("cut.method_explicit_ai"),
+        MethodReason::ExplicitModel => {
+            t!(
+                "cut.method_explicit_model",
+                model = model.unwrap_or("default")
+            )
+        }
+        MethodReason::UniformBorder => t!(
+            "cut.method_auto_key",
+            color = color,
+            coverage = coverage,
+            dispersion = dispersion
+        ),
+        MethodReason::NonUniformBorder if b.mostly_transparent => {
+            t!("cut.method_auto_ai_transparent")
+        }
+        MethodReason::NonUniformBorder => t!(
+            "cut.method_auto_ai",
+            color = color,
+            coverage = coverage,
+            dispersion = dispersion
+        ),
+        MethodReason::ExplicitKey { .. } => {
+            t!(
+                "cut.method_explicit_key",
+                color = color,
+                coverage = coverage
+            )
+        }
+    };
+    eprintln!("{msg}");
+    if matches!(
+        decision.reason,
+        MethodReason::ExplicitKey { uniform: false }
+    ) {
+        eprintln!(
+            "{}",
+            t!(
+                "cut.warn_key_non_uniform",
+                color = color,
+                coverage = coverage,
+                dispersion = dispersion
+            )
+        );
+    }
+}
+
+/// Executes `key` or `ai` cuts across one or more images, lazily opening the AI session only if
+/// at least one image actually uses `ai`.
+pub(crate) struct CutRunner<'a> {
+    manager: &'a FsModelManager,
+    device: Device,
+    model: Option<&'a str>,
+    method: CutMethod,
+    session: Option<CutSession>,
+    backend_in_use: Option<Backend>,
+}
+
+impl<'a> CutRunner<'a> {
+    pub(crate) fn new(
+        manager: &'a FsModelManager,
+        device: Device,
+        model: Option<&'a str>,
+        method: CutMethod,
+    ) -> Self {
+        Self {
+            manager,
+            device,
+            model,
+            method,
+            session: None,
+            backend_in_use: None,
+        }
+    }
+
+    pub(crate) async fn cut(
+        &mut self,
+        img: &image::DynamicImage,
+        opts: &CutOptions,
+    ) -> Result<image::RgbaImage> {
+        let rgba = img.to_rgba8();
+        let decision = decide_method(&rgba, self.method, &opts.key, self.model.is_some());
+        announce_method_decision(&decision, self.model);
+        if decision.chosen == ChosenMethod::Key {
+            return Ok(cut_with_key(img, opts).image);
+        }
+        if self.session.is_none() {
+            let session = open_cut_session(self.manager, self.device, self.model).await?;
+            self.backend_in_use = Some(session.backend());
+            self.session = Some(session);
+        }
+        let session = self.session.as_mut().expect("session opened");
+        let prev = self.backend_in_use;
+        let result = session.cut(img, opts).map_err(anyhow::Error::new);
+        if prev.is_some_and(|p| p != session.backend()) {
+            self.backend_in_use = Some(session.backend());
+            eprintln!("{}", t!("cut.warn_gpu_runtime_fail"));
+        }
+        result
     }
 }
 
@@ -1019,8 +1265,11 @@ async fn cmd_cut(config: Config, args: CutArgs) -> Result<()> {
         return cmd_cut_compare(&manager, device, args).await;
     }
 
-    // Fail early on a bad model id, before planning or downloading anything.
-    select_background_model(&manager, args.flags.model.as_deref())?;
+    validate_cut_flags(&args.flags)?;
+    if args.flags.method != MethodArg::Key {
+        // Fail early on a bad model id, before planning or downloading anything.
+        select_background_model(&manager, args.flags.model.as_deref())?;
+    }
 
     let batch = args.io.input.is_dir();
     let format = determine_format(args.io.format, args.io.out.as_deref(), batch)?;
@@ -1030,30 +1279,37 @@ async fn cmd_cut(config: Config, args: CutArgs) -> Result<()> {
     } = plan_jobs(&args.io, CUT_SUFFIX, format)?;
     announce_skipped(skipped_results);
 
-    let mut session = open_cut_session(&manager, device, args.flags.model.as_deref()).await?;
+    let mut runner = CutRunner::new(
+        &manager,
+        device,
+        args.flags.model.as_deref(),
+        CutMethod::from(args.flags.method),
+    );
     let cut_opts = cut_options(&args.flags, args.flags.trim);
     let exporter = args.io.exporter_with_warnings(format);
 
-    let mut backend_in_use = session.backend();
     let announce = jobs.len() > 1;
-    let summary = run_batch(
+    let preview_flag = args.preview;
+    let mut state = (&mut runner, &cut_opts, &exporter, preview_flag);
+    let summary = run_batch_with(
         &jobs,
         announce,
         &mut std::io::stdout(),
         &mut std::io::stderr(),
-        |job| {
-            let result = (|| -> Result<Done> {
+        &mut state,
+        |(runner, cut_opts, exporter, preview_flag), job| {
+            Box::pin(async move {
                 let img = load_image(&job.input)?;
-                if !args.preview {
-                    let cut = session.cut(&img, &cut_opts)?;
+                if !*preview_flag {
+                    let cut = runner.cut(&img, cut_opts).await?;
                     return Ok(exporter.write(&cut, &job.output)?.into());
                 }
                 // The preview needs the transparent cutout even when --bg paints a color.
                 let transparent = CutOptions {
                     background: Background::Transparent,
-                    ..cut_opts.clone()
+                    ..(*cut_opts).clone()
                 };
-                let cutout = session.cut(&img, &transparent)?;
+                let cutout = runner.cut(&img, &transparent).await?;
                 let main = match cut_opts.background {
                     Background::Solid(color) => composite_over(&cutout, color),
                     Background::Transparent => cutout.clone(),
@@ -1064,14 +1320,10 @@ async fn cmd_cut(config: Config, args: CutArgs) -> Result<()> {
                     report,
                     extras: vec![preview],
                 })
-            })();
-            if session.backend() != backend_in_use {
-                backend_in_use = session.backend();
-                eprintln!("{}", t!("cut.warn_gpu_runtime_fail"));
-            }
-            result
+            })
         },
-    );
+    )
+    .await;
     summary.finish(&mut std::io::stderr())
 }
 
@@ -1722,6 +1974,26 @@ mod tests {
         assert_eq!(a.flags.bg, Background::Transparent);
         assert_eq!(a.flags.prep, PrepArg::None);
         assert!((a.flags.prep_strength - 0.5).abs() < 1e-6);
+        assert_eq!(a.flags.method, MethodArg::Auto);
+        assert_eq!(a.flags.key_color, KeyColor::Auto);
+        assert!(
+            Cli::try_parse_from([
+                "hasami",
+                "cut",
+                "x.png",
+                "--method",
+                "key",
+                "--key-color",
+                "#112233",
+                "--key-tolerance",
+                "0.08",
+                "--key-softness",
+                "0.05",
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["hasami", "cut", "x.png", "--key-tolerance", "1.5"]).is_err());
+        assert!(Cli::try_parse_from(["hasami", "cut", "x.png", "--key-color", "green"]).is_err());
         assert!(
             Cli::try_parse_from([
                 "hasami",
@@ -2590,6 +2862,64 @@ mod tests {
                 &config,
                 &dir.join("s.png"),
                 &["--compare", "probe-a", "-f", "webp"]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn key_and_auto_method_cut_solid_backgrounds_without_a_model_and_reject_conflicts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config::with_data_dir(tmp.path().join("data"));
+        // Catalog has no installed models at all: `auto` on a uniform solid background uses
+        // `key` and must succeed without opening an ONNX file.
+        let input = tmp.path().join("solid.png");
+        let subject = [45u8, 5, 5];
+        image::RgbImage::from_fn(64, 48, |x, y| {
+            if (16..48).contains(&x) && (12..36).contains(&y) {
+                image::Rgb(subject)
+            } else {
+                image::Rgb([0, 0, 0])
+            }
+        })
+        .save(&input)
+        .unwrap();
+
+        run_cut(&config, &input, &[]).unwrap();
+        let out = rgba(&tmp.path().join("solid_cut.png"));
+        assert_eq!(out.get_pixel(2, 2)[3], 0);
+        assert_eq!(out.get_pixel(32, 24).0, [45, 5, 5, 255]);
+
+        // Conflicting method/flag combinations fail explicitly.
+        assert!(
+            run_cut(
+                &config,
+                &input,
+                &["--method", "key", "--prep", "shadow-lift"]
+            )
+            .is_err()
+        );
+        assert!(
+            run_cut(
+                &config,
+                &input,
+                &["--method", "key", "--model", "ben2-base"]
+            )
+            .is_err()
+        );
+        assert!(
+            run_cut(
+                &config,
+                &input,
+                &["--method", "ai", "--key-color", "#000000"]
+            )
+            .is_err()
+        );
+        assert!(
+            run_cut(
+                &config,
+                &input,
+                &["--method", "ai", "--key-tolerance", "0.1"]
             )
             .is_err()
         );

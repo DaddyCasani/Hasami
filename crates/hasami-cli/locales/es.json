@@ -59,7 +59,7 @@
   "upscale.warn_tile_reduced": "Aviso: la GPU se quedó sin espacio de búferes; se reintenta con bloques de {to} px en vez de {from} px. Un --tile menor lo evita.",
   "upscale.warn_cpu_fallback_runtime": "Aviso: WebGPU siguió fallando al escalar; se continúa en CPU, que es más lenta (usa -vv para ver el error).",
   "process.err_nothing_to_do": "No hay nada que hacer: indica --cut, --upscale <2|4> y/o --vectorize <preset>.",
-  "process.err_cut_flags_without_cut": "--trim, --padding, --bg, --shrink, --feather, --model, --prep y --prep-strength solo se aplican junto con --cut.",
+  "process.err_cut_flags_without_cut": "--trim, --padding, --bg, --shrink, --feather, --model, --prep, --prep-strength, --method y --key-* solo se aplican junto con --cut.",
   "process.err_upscale_flags_without_upscale": "--upscale-model y --model-path solo se aplican junto con --upscale.",
   "process.err_vector_flags_without_vectorize": "--colors, --precision, --smooth, --despeckle, --max-size-kb y --force solo se aplican junto con --vectorize.",
   "process.err_svg_with_raster_flags": "--format, --quality y --speed no se aplican con --vectorize: la salida es un archivo SVG.",
@@ -208,5 +208,14 @@
   "cut.compare_model_fail": "Aviso: el modelo `{id}` falló ({message}); se registra el fallo en su fila y se continúa.",
   "cut.compare_row_ok": "{id} | {backend} | {secs} s",
   "cut.compare_row_failed": "{id} | {device} | FALLO",
-  "cut.compare_model_progress": "  comparando {id}: {backend}, {secs} s"
+  "cut.compare_model_progress": "  comparando {id}: {backend}, {secs} s",
+  "cut.err_key_with_ai_flags": "--model y --prep no se aplican junto con --method key.",
+  "cut.err_ai_with_key_flags": "--key-color, --key-tolerance y --key-softness no se aplican junto con --method ai.",
+  "cut.method_explicit_ai": "Método: ai (forzado con --method ai).",
+  "cut.method_explicit_model": "Método: ai (porque se indicó --model `{model}`).",
+  "cut.method_auto_key": "Método: key (borde uniforme {color}: cobertura {coverage} %, dispersión {dispersion}).",
+  "cut.method_auto_ai_transparent": "Método: ai (el borde ya es mayoritariamente transparente; no se usa keying).",
+  "cut.method_auto_ai": "Método: ai (el borde no es uniforme: cobertura {coverage} % sobre {color}, dispersión {dispersion}).",
+  "cut.method_explicit_key": "Método: key (forzado con --method key; borde {color}, cobertura {coverage} %).",
+  "cut.warn_key_non_uniform": "Aviso: el fondo del borde no es uniforme (cobertura {coverage} % sobre {color}, dispersión {dispersion}); el recorte por color puede dejar artefactos. Prueba --method ai."
 }

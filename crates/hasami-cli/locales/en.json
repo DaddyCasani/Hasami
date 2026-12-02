@@ -59,7 +59,7 @@
   "upscale.warn_tile_reduced": "Warning: the GPU ran out of buffer space; retrying with {to} px tiles instead of {from} px. A smaller --tile avoids this.",
   "upscale.warn_cpu_fallback_runtime": "Warning: WebGPU kept failing while upscaling; continuing on the CPU, which is slower (use -vv to see the error).",
   "process.err_nothing_to_do": "Nothing to do: pass --cut, --upscale <2|4> and/or --vectorize <preset>.",
-  "process.err_cut_flags_without_cut": "--trim, --padding, --bg, --shrink, --feather, --model, --prep and --prep-strength only apply together with --cut.",
+  "process.err_cut_flags_without_cut": "--trim, --padding, --bg, --shrink, --feather, --model, --prep, --prep-strength, --method and --key-* only apply together with --cut.",
   "process.err_upscale_flags_without_upscale": "--upscale-model and --model-path only apply together with --upscale.",
   "process.err_vector_flags_without_vectorize": "--colors, --precision, --smooth, --despeckle, --max-size-kb and --force only apply together with --vectorize.",
   "process.err_svg_with_raster_flags": "--format, --quality and --speed do not apply with --vectorize: the output is an SVG file.",
@@ -208,5 +208,14 @@
   "cut.compare_model_fail": "Warning: model `{id}` failed ({message}); recording error row and continuing.",
   "cut.compare_row_ok": "{id} | {backend} | {secs} s",
   "cut.compare_row_failed": "{id} | {device} | FAILED",
-  "cut.compare_model_progress": "  comparing {id}: {backend}, {secs} s"
+  "cut.compare_model_progress": "  comparing {id}: {backend}, {secs} s",
+  "cut.err_key_with_ai_flags": "--model and --prep do not apply together with --method key.",
+  "cut.err_ai_with_key_flags": "--key-color, --key-tolerance and --key-softness do not apply together with --method ai.",
+  "cut.method_explicit_ai": "Method: ai (forced by --method ai).",
+  "cut.method_explicit_model": "Method: ai (because --model `{model}` was specified).",
+  "cut.method_auto_key": "Method: key (uniform border {color}: {coverage} % coverage, dispersion {dispersion}).",
+  "cut.method_auto_ai_transparent": "Method: ai (border is already mostly transparent; color keying skipped).",
+  "cut.method_auto_ai": "Method: ai (border is not uniform: {coverage} % coverage around {color}, dispersion {dispersion}).",
+  "cut.method_explicit_key": "Method: key (forced by --method key; border {color}, {coverage} % coverage).",
+  "cut.warn_key_non_uniform": "Warning: the background border is not uniform ({coverage} % coverage around {color}, dispersion {dispersion}); keying may leave artifacts. Try --method ai."
 }
