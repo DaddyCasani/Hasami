@@ -14,10 +14,30 @@ pub const CHECKER_SQUARE: u32 = 8;
 
 const SHEET_BG: Rgba<u8> = Rgba([200, 200, 200, 255]);
 const LABEL_INK: Rgba<u8> = Rgba([30, 30, 30, 255]);
+const ERROR_BG: Rgba<u8> = Rgba([244, 218, 218, 255]);
+const ERROR_BORDER: Rgba<u8> = Rgba([185, 65, 65, 255]);
+const ERROR_INK: Rgba<u8> = Rgba([140, 25, 25, 255]);
 const WHITE: [u8; 3] = [255, 255, 255];
 const BLACK: [u8; 3] = [0, 0, 0];
 const CHECKER_DARK: [u8; 3] = [204, 204, 204];
 const CHECKER_LIGHT: [u8; 3] = [255, 255, 255];
+
+/// Result of one model in a comparison contact sheet (`--compare`).
+#[derive(Debug, Clone, Copy)]
+pub enum CompareRowResult<'a> {
+    /// Cutout produced by the model.
+    Ok(&'a RgbaImage),
+    /// Error message when the model failed to open or run.
+    Error(&'a str),
+}
+
+/// One row of a comparison contact sheet (`--compare`).
+#[derive(Debug, Clone, Copy)]
+pub struct CompareRow<'a> {
+    /// Header rendered above the row (model id, device, timing or failure notice).
+    pub header: &'a str,
+    pub result: CompareRowResult<'a>,
+}
 
 /// Panel size for a `w x h` cutout.
 pub fn panel_size(w: u32, h: u32) -> (u32, u32) {
@@ -38,6 +58,16 @@ pub fn preview_size(w: u32, h: u32) -> (u32, u32) {
     (GAP + 3 * (pw + GAP), GAP + LABEL_HEIGHT + ph + GAP)
 }
 
+/// Size of a model-comparison contact sheet for an input of `w x h` and `rows` models.
+pub fn compare_size(w: u32, h: u32, rows: usize) -> (u32, u32) {
+    let (pw, ph) = panel_size(w, h);
+    let rows = u32::try_from(rows.max(1)).unwrap_or(u32::MAX);
+    (
+        GAP + 3 * (pw + GAP),
+        GAP + LABEL_HEIGHT + rows * (LABEL_HEIGHT + ph + GAP),
+    )
+}
+
 /// Background color of the checkerboard at `(x, y)`.
 fn checker(x: u32, y: u32) -> [u8; 3] {
     if (x / CHECKER_SQUARE + y / CHECKER_SQUARE).is_multiple_of(2) {
@@ -51,6 +81,77 @@ fn blend(fg: &Rgba<u8>, bg: [u8; 3]) -> Rgba<u8> {
     let a = u32::from(fg[3]);
     let mix = |c: usize| ((u32::from(fg[c]) * a + u32::from(bg[c]) * (255 - a) + 127) / 255) as u8;
     Rgba([mix(0), mix(1), mix(2), 255])
+}
+
+/// Fits `cutout` inside `(pw, ph)`: direct resize when the aspect matches, centered fit when
+/// `--trim` changed the proportions.
+fn fit_panel(cutout: &RgbaImage, pw: u32, ph: u32) -> RgbaImage {
+    let (cw, ch) = cutout.dimensions();
+    if (cw, ch) == (pw, ph) {
+        return cutout.clone();
+    }
+    if u64::from(cw) * u64::from(ph) == u64::from(ch) * u64::from(pw) {
+        return image::imageops::resize(cutout, pw, ph, FilterType::Lanczos3);
+    }
+    let scale = (f64::from(pw) / f64::from(cw.max(1))).min(f64::from(ph) / f64::from(ch.max(1)));
+    let nw = ((f64::from(cw) * scale).round() as u32).clamp(1, pw);
+    let nh = ((f64::from(ch) * scale).round() as u32).clamp(1, ph);
+    let resized = image::imageops::resize(cutout, nw, nh, FilterType::Lanczos3);
+    let mut canvas = RgbaImage::from_pixel(pw, ph, Rgba([0, 0, 0, 0]));
+    image::imageops::replace(
+        &mut canvas,
+        &resized,
+        i64::from((pw - nw) / 2),
+        i64::from((ph - nh) / 2),
+    );
+    canvas
+}
+
+fn paint_panel(sheet: &mut RgbaImage, panel: &RgbaImage, ox: u32, oy: u32, col: usize) {
+    for (x, y, p) in panel.enumerate_pixels() {
+        let bg = match col {
+            0 => WHITE,
+            1 => BLACK,
+            _ => checker(x, y),
+        };
+        sheet.put_pixel(ox + x, oy + y, blend(p, bg));
+    }
+}
+
+fn paint_error_band(sheet: &mut RgbaImage, ox: u32, oy: u32, width: u32, height: u32, msg: &str) {
+    for y in oy..oy + height {
+        for x in ox..ox + width {
+            let on_border = x == ox || y == oy || x + 1 == ox + width || y + 1 == oy + height;
+            sheet.put_pixel(x, y, if on_border { ERROR_BORDER } else { ERROR_BG });
+        }
+    }
+    let pad = 6;
+    if width <= pad * 2 || height <= pad * 2 {
+        return;
+    }
+    let inner_w = width - pad * 2;
+    let scale = if height >= 28 && inner_w >= 240 { 2 } else { 1 };
+    let char_w = 6 * scale;
+    let line_h = 9 * scale;
+    let chars_per_line = (inner_w / char_w).max(1) as usize;
+    let mut y = oy + pad;
+    let mut rest = msg.trim();
+    while !rest.is_empty() && y + 7 * scale <= oy + height - pad {
+        let take: String = rest.chars().take(chars_per_line).collect();
+        let bytes_taken = take.len();
+        draw_text_with(
+            sheet,
+            ox + pad,
+            y,
+            &take,
+            scale,
+            inner_w,
+            ERROR_INK,
+            normalize_label,
+        );
+        rest = rest[bytes_taken..].trim_start();
+        y += line_h;
+    }
 }
 
 /// Renders the sheet. `labels` are the texts for the white, black and checkerboard panels
@@ -70,15 +171,61 @@ pub fn render_preview(cutout: &RgbaImage, labels: [&str; 3]) -> RgbaImage {
     for (i, label) in labels.iter().enumerate() {
         let ox = GAP + i as u32 * (pw + GAP);
         let oy = GAP + LABEL_HEIGHT;
-        for (x, y, p) in panel.enumerate_pixels() {
-            let bg = match i {
-                0 => WHITE,
-                1 => BLACK,
-                _ => checker(x, y),
-            };
-            sheet.put_pixel(ox + x, oy + y, blend(p, bg));
-        }
+        paint_panel(&mut sheet, panel, ox, oy, i);
         draw_text(&mut sheet, ox, GAP + 4, label, 2, pw);
+    }
+    sheet
+}
+
+/// Renders a multi-model comparison sheet: column headers (`WHITE`, `BLACK`, `CHECKER`) at the top
+/// and one row per model (`header` + 3 panels, or an error banner if that model failed).
+pub fn render_compare(
+    base_dims: (u32, u32),
+    col_labels: [&str; 3],
+    rows: &[CompareRow<'_>],
+) -> RgbaImage {
+    let (pw, ph) = panel_size(base_dims.0, base_dims.1);
+    let (sw, sh) = compare_size(base_dims.0, base_dims.1, rows.len());
+    let mut sheet = RgbaImage::from_pixel(sw, sh, SHEET_BG);
+
+    for (i, label) in col_labels.iter().enumerate() {
+        let ox = GAP + i as u32 * (pw + GAP);
+        draw_text(&mut sheet, ox, GAP + 4, label, 2, pw);
+    }
+
+    let full_row_w = sw - 2 * GAP;
+    for (r, row) in rows.iter().enumerate() {
+        let row_top = GAP + LABEL_HEIGHT + r as u32 * (LABEL_HEIGHT + ph + GAP);
+        let header_scale = if row.header.chars().count() as u32 * 12 <= full_row_w {
+            2
+        } else {
+            1
+        };
+        let header_y = row_top + (LABEL_HEIGHT - 7 * header_scale) / 2;
+        draw_text_with(
+            &mut sheet,
+            GAP,
+            header_y,
+            row.header,
+            header_scale,
+            full_row_w,
+            LABEL_INK,
+            normalize_label,
+        );
+
+        let panel_y = row_top + LABEL_HEIGHT;
+        match row.result {
+            CompareRowResult::Ok(cutout) => {
+                let panel = fit_panel(cutout, pw, ph);
+                for i in 0..3 {
+                    let ox = GAP + i as u32 * (pw + GAP);
+                    paint_panel(&mut sheet, &panel, ox, panel_y, i);
+                }
+            }
+            CompareRowResult::Error(msg) => {
+                paint_error_band(&mut sheet, GAP, panel_y, full_row_w, ph, msg);
+            }
+        }
     }
     sheet
 }
@@ -164,6 +311,81 @@ fn glyph(c: char) -> [u8; 7] {
         'Z' => [
             0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111,
         ],
+        '0' => [
+            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+        ],
+        '1' => [
+            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        '2' => [
+            0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
+        ],
+        '3' => [
+            0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        '4' => [
+            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+        ],
+        '5' => [
+            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+        ],
+        '6' => [
+            0b01110, 0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+        ],
+        '7' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+        ],
+        '8' => [
+            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+        ],
+        '9' => [
+            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110,
+        ],
+        '-' => [
+            0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000,
+        ],
+        '_' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111,
+        ],
+        '.' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100,
+        ],
+        ',' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b00100, 0b01000,
+        ],
+        ':' => [
+            0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b01100, 0b00000,
+        ],
+        '|' => [
+            0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        '/' => [
+            0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000,
+        ],
+        '(' => [
+            0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010,
+        ],
+        ')' => [
+            0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000,
+        ],
+        '+' => [
+            0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000,
+        ],
+        '=' => [
+            0b00000, 0b00000, 0b11111, 0b00000, 0b11111, 0b00000, 0b00000,
+        ],
+        '!' => [
+            0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100,
+        ],
+        '?' => [
+            0b01110, 0b10001, 0b00010, 0b00100, 0b00100, 0b00000, 0b00100,
+        ],
+        '\'' => [
+            0b00100, 0b00100, 0b01000, 0b00000, 0b00000, 0b00000, 0b00000,
+        ],
+        '%' => [
+            0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011,
+        ],
         _ => [0; 7],
     }
 }
@@ -183,16 +405,53 @@ fn normalize(c: char) -> char {
     }
 }
 
+/// Normalizes letters, digits and basic punctuation for compare headers and error banners.
+fn normalize_label(c: char) -> char {
+    match c {
+        '0'..='9'
+        | '-'
+        | '_'
+        | '.'
+        | ','
+        | ':'
+        | '|'
+        | '/'
+        | '('
+        | ')'
+        | '+'
+        | '='
+        | '!'
+        | '?'
+        | '\''
+        | '%' => c,
+        other => normalize(other),
+    }
+}
+
 /// Draws `text` (uppercase letters; everything else is a gap) with its top-left corner at
 /// `(x, y)`, magnified `scale` times and clipped to `max_width` pixels.
 pub fn draw_text(img: &mut RgbaImage, x: u32, y: u32, text: &str, scale: u32, max_width: u32) {
+    draw_text_with(img, x, y, text, scale, max_width, LABEL_INK, normalize);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_with(
+    img: &mut RgbaImage,
+    x: u32,
+    y: u32,
+    text: &str,
+    scale: u32,
+    max_width: u32,
+    ink: Rgba<u8>,
+    map_char: fn(char) -> char,
+) {
     let advance = 6 * scale;
     for (i, c) in text.chars().enumerate() {
         let gx = x + i as u32 * advance;
         if gx + 5 * scale > x + max_width {
             break;
         }
-        for (row, bits) in glyph(normalize(c)).iter().enumerate() {
+        for (row, bits) in glyph(map_char(c)).iter().enumerate() {
             for col in 0..5u32 {
                 if bits & (1 << (4 - col)) == 0 {
                     continue;
@@ -201,7 +460,7 @@ pub fn draw_text(img: &mut RgbaImage, x: u32, y: u32, text: &str, scale: u32, ma
                     for dx in 0..scale {
                         let (px, py) = (gx + col * scale + dx, y + row as u32 * scale + dy);
                         if px < img.width() && py < img.height() {
-                            img.put_pixel(px, py, LABEL_INK);
+                            img.put_pixel(px, py, ink);
                         }
                     }
                 }
@@ -321,6 +580,44 @@ mod tests {
         assert!(
             img.enumerate_pixels()
                 .all(|(x, _, p)| x < 20 || *p == SHEET_BG)
+        );
+    }
+
+    #[test]
+    fn compare_sheet_has_expected_size_and_one_row_per_model() {
+        let cut_a = cutout();
+        let mut cut_b = cutout();
+        cut_b.put_pixel(20, 15, Rgba([20, 220, 20, 255]));
+        let rows = [
+            CompareRow {
+                header: "model-a | webgpu | 1.20 s",
+                result: CompareRowResult::Ok(&cut_a),
+            },
+            CompareRow {
+                header: "model-b | failed",
+                result: CompareRowResult::Error("WebGPU shader limit exceeded"),
+            },
+            CompareRow {
+                header: "model-c | cpu | 3.45 s",
+                result: CompareRowResult::Ok(&cut_b),
+            },
+        ];
+        let sheet = render_compare((40, 30), ["WHITE", "BLACK", "CHECKER"], &rows);
+        assert_eq!(sheet.dimensions(), compare_size(40, 30, 3));
+        assert_eq!(
+            sheet.dimensions(),
+            (12 + 3 * (40 + 12), 12 + 24 + 3 * (24 + 30 + 12))
+        );
+        // Row 0 panel 0 pixel (20, 15) is red; row 1 shows the error banner; row 2 is green.
+        let panel_y = |r: u32| GAP + LABEL_HEIGHT + r * (LABEL_HEIGHT + 30 + GAP) + LABEL_HEIGHT;
+        assert_eq!(
+            *sheet.get_pixel(GAP + 20, panel_y(0) + 15),
+            Rgba([220, 20, 20, 255])
+        );
+        assert_eq!(*sheet.get_pixel(GAP, panel_y(1)), ERROR_BORDER);
+        assert_eq!(
+            *sheet.get_pixel(GAP + 20, panel_y(2) + 15),
+            Rgba([20, 220, 20, 255])
         );
     }
 }

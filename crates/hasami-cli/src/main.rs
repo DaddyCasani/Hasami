@@ -31,7 +31,7 @@ use hasami_core::{
             AVIF_DEFAULT_QUALITY, AVIF_DEFAULT_SPEED, EncoderTuning, ExportFormat, ExportOptions,
             ExportReport, export_image_unique_tuned, resolve_output_path,
         },
-        preview::render_preview,
+        preview::{CompareRow, CompareRowResult, render_compare, render_preview},
     },
 };
 use i18n::{Lang, t};
@@ -40,11 +40,14 @@ use i18n::{Lang, t};
 const CUT_SUFFIX: &str = "_cut";
 /// Suffix of the preview sheets written by `hasami cut --preview`.
 const PREVIEW_SUFFIX: &str = "_preview";
+/// Suffix of the model-comparison contact sheets written by `hasami cut --compare`.
+const COMPARE_SUFFIX: &str = "_compare";
 /// Suffixes of files Hasami generates: when a folder is processed, files whose name ends in one
 /// of these are previous results and are never taken as input.
 const RESULT_SUFFIXES: &[&str] = &[
     CUT_SUFFIX,
     PREVIEW_SUFFIX,
+    COMPARE_SUFFIX,
     upscale_cmd::UPSCALE_SUFFIXES[0],
     upscale_cmd::UPSCALE_SUFFIXES[1],
     process_cmd::PROCESS_SUFFIX,
@@ -301,6 +304,16 @@ struct CutArgs {
     /// Also write `<name>_preview.png`: the cutout side by side on white, black and a checkerboard.
     #[arg(long)]
     preview: bool,
+
+    /// Compare several background-removal models (comma-separated ids, e.g. `ben2-base,birefnet-lite`)
+    /// and write one `<name>_compare.png` contact sheet with one row per model.
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_name = "IDS",
+        conflicts_with_all = ["model", "preview"]
+    )]
+    compare: Vec<String>,
 }
 
 /// Parses a size such as `512MiB`, `1.5GiB`, `2G` or `1000000` (bytes). `KiB`/`MiB`/`GiB` and the
@@ -962,6 +975,11 @@ fn task_label(task: &str) -> String {
 async fn cmd_cut(config: Config, args: CutArgs) -> Result<()> {
     let device = device_for(&config, TASK_BACKGROUND_REMOVAL);
     let manager = FsModelManager::from_config(config)?.with_progress(download_progress());
+
+    if !args.compare.is_empty() {
+        return cmd_cut_compare(&manager, device, args).await;
+    }
+
     // Fail early on a bad model id, before planning or downloading anything.
     select_background_model(&manager, args.flags.model.as_deref())?;
 
@@ -1040,6 +1058,160 @@ fn write_preview(cutout: &image::RgbaImage, job: &Job) -> Result<PathBuf> {
         quality: 90,
     };
     Ok(export_image_unique_tuned(&sheet, &options, &EncoderTuning::default(), &desired)?.path)
+}
+
+enum CompareSlot {
+    Ready { id: String, session: CutSession },
+    Failed { id: String, error: String },
+}
+
+async fn cmd_cut_compare(manager: &FsModelManager, device: Device, args: CutArgs) -> Result<()> {
+    let ids: Vec<String> = args
+        .compare
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if ids.is_empty() {
+        bail!(t!("cut.err_compare_empty"));
+    }
+    for id in &ids {
+        select_background_model(manager, Some(id))?;
+    }
+
+    let batch = args.io.input.is_dir();
+    let format = determine_format(args.io.format, args.io.out.as_deref(), batch)?;
+    if format != ExportFormat::Png {
+        bail!(t!("cut.err_compare_not_png"));
+    }
+    let Plan {
+        jobs,
+        skipped_results,
+    } = plan_jobs(&args.io, COMPARE_SUFFIX, ExportFormat::Png)?;
+    announce_skipped(skipped_results);
+
+    let mut slots = Vec::with_capacity(ids.len());
+    for id in ids {
+        match open_cut_session(manager, device, Some(&id)).await {
+            Ok(session) => slots.push(CompareSlot::Ready { id, session }),
+            Err(err) => {
+                let message = errors::explain(&err);
+                eprintln!(
+                    "{}",
+                    t!("cut.compare_model_fail", id = id, message = message)
+                );
+                slots.push(CompareSlot::Failed { id, error: message });
+            }
+        }
+    }
+
+    let cut_opts = CutOptions {
+        background: Background::Transparent,
+        ..cut_options(&args.flags, args.flags.trim)
+    };
+    let exporter = args.io.exporter_with_warnings(ExportFormat::Png);
+    let col_labels = [
+        t!("preview.white"),
+        t!("preview.black"),
+        t!("preview.checker"),
+    ];
+    let col_refs = [
+        col_labels[0].as_str(),
+        col_labels[1].as_str(),
+        col_labels[2].as_str(),
+    ];
+
+    let announce = jobs.len() > 1;
+    let summary = run_batch(
+        &jobs,
+        announce,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+        |job| {
+            let img = load_image(&job.input)?;
+            enum RowOutcome {
+                Ok {
+                    header: String,
+                    cutout: image::RgbaImage,
+                },
+                Err {
+                    header: String,
+                    error: String,
+                },
+            }
+            let mut outcomes = Vec::with_capacity(slots.len());
+            for slot in &mut slots {
+                match slot {
+                    CompareSlot::Failed { id, error } => {
+                        outcomes.push(RowOutcome::Err {
+                            header: t!("cut.compare_row_failed", id = id, device = device),
+                            error: error.clone(),
+                        });
+                    }
+                    CompareSlot::Ready { id, session } => {
+                        let prev_backend = session.backend();
+                        let started = Instant::now();
+                        match session.cut(&img, &cut_opts) {
+                            Ok(cutout) => {
+                                let secs = format!("{:.2}", started.elapsed().as_secs_f64());
+                                let backend = session.backend();
+                                if backend != prev_backend {
+                                    eprintln!("{}", t!("cut.warn_gpu_runtime_fail"));
+                                }
+                                eprintln!(
+                                    "{}",
+                                    t!(
+                                        "cut.compare_model_progress",
+                                        id = id,
+                                        backend = backend,
+                                        secs = secs
+                                    )
+                                );
+                                let header = t!(
+                                    "cut.compare_row_ok",
+                                    id = id,
+                                    backend = backend,
+                                    secs = secs
+                                );
+                                outcomes.push(RowOutcome::Ok { header, cutout });
+                            }
+                            Err(err) => {
+                                let message = errors::explain(&anyhow::Error::new(err));
+                                eprintln!(
+                                    "{}",
+                                    t!("cut.compare_model_fail", id = id, message = message)
+                                );
+                                outcomes.push(RowOutcome::Err {
+                                    header: t!(
+                                        "cut.compare_row_failed",
+                                        id = id,
+                                        device = session.backend()
+                                    ),
+                                    error: message,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            let rows: Vec<CompareRow<'_>> = outcomes
+                .iter()
+                .map(|o| match o {
+                    RowOutcome::Ok { header, cutout } => CompareRow {
+                        header,
+                        result: CompareRowResult::Ok(cutout),
+                    },
+                    RowOutcome::Err { header, error } => CompareRow {
+                        header,
+                        result: CompareRowResult::Error(error),
+                    },
+                })
+                .collect();
+            let sheet = render_compare((img.width(), img.height()), col_refs, &rows);
+            Ok(exporter.write(&sheet, &job.output)?.into())
+        },
+    );
+    summary.finish(&mut std::io::stderr())
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2146,6 +2318,8 @@ mod tests {
             "a_cut_12",
             "a_preview",
             "a_preview_3",
+            "a_compare",
+            "a_compare_2",
             "my_photo_cut",
         ] {
             assert!(is_result_stem(stem), "{stem}");
@@ -2246,6 +2420,121 @@ mod tests {
             .unwrap()
             .to_rgba8();
         assert!(!sheet.pixels().any(|p| p.0 == [255, 0, 0, 255]));
+    }
+
+    #[test]
+    fn compare_flag_builds_contact_sheet_handles_failures_and_is_skipped_in_batches() {
+        use hasami_core::{
+            models::Dtype,
+            pipeline::preview::{GAP, LABEL_HEIGHT, compare_size, panel_size},
+            probe::mean_over_channels,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = Config::with_data_dir(tmp.path().join("data"));
+        // Leave Device::Auto and write a saved preference for background_removal = cpu to verify
+        // `--compare` honors per-task saved device preferences.
+        config.device = Device::Auto;
+        std::fs::create_dir_all(&config.models_dir).unwrap();
+        std::fs::create_dir_all(config.catalog_override_path().parent().unwrap()).unwrap();
+        let mut prefs = Preferences::default();
+        prefs
+            .devices
+            .insert(TASK_BACKGROUND_REMOVAL.to_owned(), Device::Cpu);
+        prefs.save(&config.preferences_path()).unwrap();
+
+        let onnx = mean_over_channels(32, 32, Dtype::Fp32, Dtype::Fp32);
+        std::fs::write(config.model_path("probe-a.onnx"), &onnx).unwrap();
+        std::fs::write(config.model_path("probe-b.onnx"), &onnx).unwrap();
+        std::fs::write(config.model_path("probe-bad.onnx"), &onnx).unwrap();
+        std::fs::write(
+            config.catalog_override_path(),
+            r#"{"schema_version": 2, "models": [{
+                "id": "probe-a", "task": "background_removal", "license": "MIT",
+                "commercial_use": true, "default": true, "repo": "local/a",
+                "file_name": "probe-a.onnx", "revision": "local",
+                "download_url": "TODO_VERIFY_URL", "sha256": "TODO_VERIFY_SHA256",
+                "input_size": [32, 32], "mean": [0, 0, 0], "std": [1, 1, 1],
+                "output": "probability", "dtype": {"input": "fp32", "output": "fp32"}
+            }, {
+                "id": "probe-b", "task": "background_removal", "license": "MIT",
+                "commercial_use": true, "default": false, "repo": "local/b",
+                "file_name": "probe-b.onnx", "revision": "local",
+                "download_url": "TODO_VERIFY_URL", "sha256": "TODO_VERIFY_SHA256",
+                "input_size": [32, 32], "mean": [0, 0, 0], "std": [1, 1, 1],
+                "output": "logits", "dtype": {"input": "fp32", "output": "fp32"}
+            }, {
+                "id": "probe-bad", "task": "background_removal", "license": "MIT",
+                "commercial_use": true, "default": false, "repo": "local/bad",
+                "file_name": "probe-bad.onnx", "revision": "local",
+                "download_url": "TODO_VERIFY_URL", "sha256": "TODO_VERIFY_SHA256",
+                "input_size": [32, 32], "mean": [0, 0, 0], "std": [1, 1, 1],
+                "output": "probability", "dtype": {"input": "fp32", "output": "fp16"}
+            }]}"#,
+        )
+        .unwrap();
+
+        let dir = tmp.path().join("imgs");
+        std::fs::create_dir(&dir).unwrap();
+        let input = dir.join("s.png");
+        write_subject(&input);
+
+        run_cut(&config, &input, &["--compare", "probe-a,probe-b"]).unwrap();
+        let sheet_path = dir.join("s_compare.png");
+        assert!(sheet_path.is_file());
+        assert!(!dir.join("s_cut.png").exists());
+
+        let sheet = image::open(&sheet_path).unwrap().to_rgba8();
+        assert_eq!(sheet.dimensions(), compare_size(64, 48, 2));
+        let (pw, ph) = panel_size(64, 48);
+        let row0_y = GAP + LABEL_HEIGHT + LABEL_HEIGHT;
+        let row1_y = row0_y + ph + GAP + LABEL_HEIGHT;
+        // Row 0 (`probe-a`, probability) has alpha=0 on the black corner -> pure white/black.
+        assert_eq!(sheet.get_pixel(GAP, row0_y).0[..3], [255, 255, 255]);
+        assert_eq!(sheet.get_pixel(GAP + pw + GAP, row0_y).0[..3], [0, 0, 0]);
+        // Row 1 (`probe-b`, logits) applies sigmoid(0) = 0.5 -> alpha ~128 -> 50% gray on white.
+        assert_eq!(sheet.get_pixel(GAP, row1_y).0[..3], [127, 127, 127]);
+        assert_ne!(
+            sheet.get_pixel(GAP + 1, row0_y + 1),
+            sheet.get_pixel(GAP + 1, row1_y + 1)
+        );
+
+        // If one model fails to open/run, its row shows the error and the rest still render.
+        run_cut(&config, &input, &["--compare", "probe-bad,probe-a"]).unwrap();
+        let fallback_sheet = image::open(dir.join("s_compare_1.png")).unwrap().to_rgba8();
+        assert_eq!(fallback_sheet.dimensions(), compare_size(64, 48, 2));
+        assert_ne!(
+            fallback_sheet.get_pixel(GAP, row0_y).0[..3],
+            [255, 255, 255]
+        );
+        assert_eq!(
+            fallback_sheet.get_pixel(GAP, row1_y).0[..3],
+            [255, 255, 255]
+        );
+
+        // Batch runs ignore `*_compare*.png` outputs.
+        let found = collect_inputs(&dir, None).unwrap();
+        assert_eq!(found.files, vec![input]);
+        assert_eq!(found.skipped_results, 2);
+
+        // Invalid combinations are rejected.
+        assert!(
+            Cli::try_parse_from(["hasami", "cut", "x.png", "--compare", "a,b", "--model", "a"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["hasami", "cut", "x.png", "--compare", "a,b", "--preview"])
+                .is_err()
+        );
+        assert!(run_cut(&config, &dir.join("s.png"), &["--compare", ""]).is_err());
+        assert!(
+            run_cut(
+                &config,
+                &dir.join("s.png"),
+                &["--compare", "probe-a", "-f", "webp"]
+            )
+            .is_err()
+        );
     }
 
     // --- `hasami upscale` and `hasami process` ----------------------------------------------

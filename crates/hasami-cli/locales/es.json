@@ -202,5 +202,11 @@
   "calibrate.miss_scores": "puntuación de {expected}: {expected_score}, mejor puntuación: {best_score}; le faltan {gap} para ganar",
   "calibrate.miss_stats": "zonas planas {flat} %, gradientes suaves {soft} %, ruido {noise}, bloques JPEG {blockiness}, bordes {edges} %, {colors} colores",
   "calibrate.unlabeled_title": "Imágenes sin etiqueta ({count}); no se analizaron y no se adivinó ninguna etiqueta:",
-  "calibrate.missing_title": "Etiquetas cuyo archivo no está en la carpeta ({count}):"
+  "calibrate.missing_title": "Etiquetas cuyo archivo no está en la carpeta ({count}):",
+  "cut.err_compare_empty": "--compare necesita al menos un id de modelo (p. ej. --compare ben2-base,birefnet-lite).",
+  "cut.err_compare_not_png": "--compare siempre genera una hoja de contacto PNG (`_compare.png`); quita --format o usa una ruta .png.",
+  "cut.compare_model_fail": "Aviso: el modelo `{id}` falló ({message}); se registra el fallo en su fila y se continúa.",
+  "cut.compare_row_ok": "{id} | {backend} | {secs} s",
+  "cut.compare_row_failed": "{id} | {device} | FALLO",
+  "cut.compare_model_progress": "  comparando {id}: {backend}, {secs} s"
 }

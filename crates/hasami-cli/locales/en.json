@@ -202,5 +202,11 @@
   "calibrate.miss_scores": "score of {expected}: {expected_score}, best score: {best_score}; it is {gap} short of winning",
   "calibrate.miss_stats": "flat areas {flat} %, soft gradients {soft} %, noise {noise}, JPEG blockiness {blockiness}, edges {edges} %, {colors} colors",
   "calibrate.unlabeled_title": "Images without a label ({count}); they were not analyzed and no label was guessed:",
-  "calibrate.missing_title": "Labels whose file is not in the folder ({count}):"
+  "calibrate.missing_title": "Labels whose file is not in the folder ({count}):",
+  "cut.err_compare_empty": "--compare needs at least one model id (e.g. --compare ben2-base,birefnet-lite).",
+  "cut.err_compare_not_png": "--compare always writes a PNG contact sheet (`_compare.png`); remove --format or use a .png output path.",
+  "cut.compare_model_fail": "Warning: model `{id}` failed ({message}); recording error row and continuing.",
+  "cut.compare_row_ok": "{id} | {backend} | {secs} s",
+  "cut.compare_row_failed": "{id} | {device} | FAILED",
+  "cut.compare_model_progress": "  comparing {id}: {backend}, {secs} s"
 }
