@@ -25,6 +25,7 @@ sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+vtracer = { workspace = true }
 webp = { workspace = true }
 
 [features]
@@ -33,4 +34,6 @@ avif-asm = ["ravif/asm"]
 
 [dev-dependencies]
 avif-parse = { workspace = true }
+resvg = { workspace = true }
+roxmltree = { workspace = true }
 tempfile = { workspace = true }

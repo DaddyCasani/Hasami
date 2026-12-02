@@ -184,7 +184,9 @@ pub fn encode_image_tuned(
             Ok(mem.to_vec())
         }
         ExportFormat::Avif => encode_avif(img, opts.quality, tuning.avif_speed),
-        ExportFormat::Svg => Err(HasamiError::not_implemented("export svg", "Phase 3")),
+        ExportFormat::Svg => Err(HasamiError::Encode(
+            "SVG is written by the vectorizer, not by the raster encoder".into(),
+        )),
     }
 }
 
@@ -289,14 +291,24 @@ pub fn export_image_unique_tuned(
     desired: &Path,
 ) -> Result<ExportReport> {
     let bytes = encode_image_tuned(img, opts, tuning)?;
+    write_unique_bytes(&bytes, opts.format, desired)
+}
+
+/// Writes already encoded `bytes` to `desired`, or to `desired_1`, `desired_2`... if that name is
+/// taken: nothing is ever overwritten. This is how SVG text gets to disk.
+pub fn write_unique_bytes(
+    bytes: &[u8],
+    format: ExportFormat,
+    desired: &Path,
+) -> Result<ExportReport> {
     ensure_parent_dir(desired)?;
     for n in 0..=MAX_UNIQUE_SUFFIX {
         let candidate = numbered_path(desired, n);
-        match write_new(&candidate, &bytes) {
+        match write_new(&candidate, bytes) {
             Ok(()) => {
                 return Ok(ExportReport {
                     path: candidate,
-                    format: opts.format,
+                    format,
                     bytes: bytes.len() as u64,
                 });
             }
@@ -686,7 +698,7 @@ mod tests {
     }
 
     #[test]
-    fn svg_reports_not_implemented() {
+    fn the_raster_encoder_refuses_svg() {
         let err = encode_image(
             &sample(),
             &ExportOptions {
@@ -695,7 +707,7 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(matches!(err, HasamiError::NotImplemented { .. }));
+        assert!(matches!(err, HasamiError::Encode(_)));
     }
 
     #[test]

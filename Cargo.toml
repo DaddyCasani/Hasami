@@ -64,11 +64,20 @@ ravif = { version = "0.13", default-features = false, features = ["threading"] }
 # Reads the AVIF container in tests (checks the alpha plane without a C AV1 decoder).
 avif-parse = "2"
 
+# Raster-to-SVG tracing. Pinned exactly: 1.0.0 is the first stable release of the 1.0 rewrite
+# (2026-11-30); see the justification in docs/VECTORIZE.md. Pure Rust, depends only on
+# visioncortex and flo_curves.
+vtracer = "=1.0.0"
+
 # MCP server (official Rust SDK)
 rmcp = { version = "3", features = ["server", "macros", "transport-io"] }
 
 # Tests only
 tempfile = "3"
+# SVG rasterizer and XML parser used ONLY by tests (licenses: resvg Apache-2.0 OR MIT,
+# tiny-skia BSD-3-Clause, roxmltree MIT OR Apache-2.0).
+resvg = { version = "0.50", default-features = false }
+roxmltree = "0.21"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
