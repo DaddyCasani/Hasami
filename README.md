@@ -244,7 +244,19 @@ Why:
 
 `--json` prints the same result with English keys, for scripts. The measurements, thresholds and their limits are in [docs/ANALYZE.md](docs/ANALYZE.md). The classification is a heuristic with provisional thresholds (the real images used to set them are fewer than 5 per class), so treat a low confidence, or an `uncertain` verdict, as "look at it yourself".
 
-With `--labels` the argument is a folder and the command checks the analysis against **your** labels (a CSV with `file,kind` lines): accuracy, a confusion matrix, the number of images per class (with a warning below 5 per class) and every misclassified image with its scores and measures. Files without a label are listed, never guessed. `--thresholds` loads an `AnalyzeThresholds` JSON (any subset of fields) to try other thresholds without recompiling. The label file format is in [docs/ANALYZE.md](docs/ANALYZE.md#calibrating-on-your-images).
+With `--labels` the argument is a folder and the command checks the analysis against **your** labels (a CSV with `file,kind` lines): accuracy, a confusion matrix, the number of images per class (with a warning below 5 per class) and every misclassified image with its scores and measures. Files without a label are listed, never guessed. `--thresholds` loads an `AnalyzeThresholds` JSON (any subset of fields) to try other thresholds without recompiling. The folder calibration format and `SOURCES.md` license policy are documented in [docs/ANALYZE.md](docs/ANALYZE.md#calibrating-on-your-images).
+
+### `hasami calibrate` & image policy
+
+```bash
+hasami calibrate <FOLDER> [--thresholds JSON] [--write JSON] [--json]
+hasami calibrate <FOLDER> --check-sources [--publish-fixtures tests/fixtures/real]
+```
+
+Evaluates and calibrates `analyze` on a `<folder>/<class>/` hierarchy (`logo`, `flat`, `lineart`, `pixelart`, `illustration`, `photo`) with no CSV needed:
+
+- **Honest 70% / 30% split**: each class is partitioned deterministically by file `SHA-256` into adjustment (70%) and test (30%) sets. Threshold search runs **only** on the adjustment set; precision/recall, confusion matrix, robustness drops (JPEG 60/80/95, 50% scale, 70% crop), and candidate measure acceptance are evaluated **only** on the held-out test set. Classes under 5 images are left uncalibrated (`< 8` warns of an unreliable split), and numbers on the adjustment set must never be read as generalization. Nothing is written unless `--write <json>` is passed.
+- **Image policy**: third-party test images remain strictly local (`hasami-test/`, `hasami-tests/`, `samples/`, `calibration/` are gitignored). `--check-sources` audits `SOURCES.md` files and rejects any image missing declared license metadata; `--publish-fixtures` copies **only verified CC0 or Public Domain** files into `tests/fixtures/real/` together with `LICENSES.md`.
 
 ### `hasami vectorize`
 
@@ -453,13 +465,13 @@ hasami/
 │   │       ├── preview.rs    #   White / black / checkerboard preview and compare sheets
 │   │       ├── export.rs     #   PNG/WebP/AVIF export, output path rules
 │   │       ├── upscale.rs    #   Tiled super-resolution, alpha modes, scale 2/4
-│   │       ├── analyze.rs    #   Image statistics and classification
-│   │       ├── calibration.rs #   Scoring of `analyze` against your own labels
+│   │       ├── analyze.rs    #   Image statistics, clean overlap guard, 3x3 mixed tiling, classification
+│   │       ├── calibration.rs #  Folder/SOURCES audit, 70/30 split, coordinate search, ablation, test robustness
 │   │       └── vectorize.rs  #   VTracer tracing, presets, Figma-oriented SVG (+ vectorize/)
 │   ├── hasami-mcp/           # MCP server over stdio (rmcp)
 │   └── hasami-cli/           # `hasami` binary (clap)
 │       ├── src/upscale_cmd.rs, process_cmd.rs  #   `hasami upscale` and `hasami process`
-│       ├── src/analyze_cmd.rs, calibrate_cmd.rs, vectorize_cmd.rs  #   `hasami analyze` and `hasami vectorize`
+│       ├── src/analyze_cmd.rs, calibrate_cmd.rs, vectorize_cmd.rs  #   `hasami analyze`, `calibrate`, and `vectorize`
 │       ├── src/i18n.rs       #   Language detection and message lookup
 │       ├── src/errors.rs     #   Typed error -> localized message
 │       └── locales/          #   en.json, es.json

@@ -189,6 +189,34 @@ each normalized to [-1, 1] (positive means photographic), are averaged with weig
 An image that is nearly all edges (`edge_density >= photo_min_edge_density`, 0.35) is texture or
 noise, not a drawing, and takes the photographic evidence from that.
 
+#### Ambiguous clean / compressed photo zone and `uncertain`
+
+Well-lit low-ISO photographs, bokeh portraits, or JPEG-smoothed photos carry little fine grain
+(`noise_level < photo_min_noise`). When such an image sits competing between `photo` and
+`illustration`, lacks large flat vector blocks (`flat_block_ratio < clean_ambiguous_max_flat`,
+0.25), and has continuous shading (`soft_gradient_ratio >= clean_ambiguous_min_soft`, 0.40) without
+being an extreme full-canvas gradient (`flat <= 0.02` and `soft >= 0.85`), `noise_level` cannot
+separate clean photographs from painted illustrations reliably. Rather than forcing a high-confidence
+label without real validation backing, the classifier caps confidence below `uncertain_below` and
+returns `uncertain` (`mixed_signals`).
+
+Five candidate robustness cues (`hf_energy_ratio` across scales, `local_texture_entropy` in 8x8
+patches, `gradient_curvature`, `tone_diversity`, and structure-tensor `edge_regularity`) are
+implemented in `calibration.rs` and evaluated automatically by `hasami calibrate`. Because no
+sufficient held-out real test set of clean photos vs. digital paintings exists in the workspace yet,
+none of them are baked into production classification rules until held-out `PRUEBA` validation proves
+positive generalization gain.
+
+#### Mixed-content images (3x3 tile check)
+
+Images wider/taller than `mixed_tile_grid * mixed_min_tile_side` (`3 * 64 = 192 px`) are also
+checked on a `3x3` tile grid (when `uncertain_below > 0`). Degenerate single-color or transparent
+background tiles and low-confidence tiles (`< mixed_min_tile_confidence`, 0.72) are skipped. If at
+least two strong `photo` tiles conflict with at least two strong vectorizable tiles (`drawing`), the
+minority share exceeds `mixed_disagreement_threshold` (0.25), and the tiles differ genuinely in
+noise/texture (`max_noise - min_noise >= 1.5` or `max_busy - min_busy >= 0.5`), the overall verdict
+becomes `uncertain` with reason `mixed_content`, recommending region-by-region inspection.
+
 ### Confidence and `uncertain`
 
 `confidence = 0.5 + 0.5 * min(1, gap / confidence_full_gap)`, where `gap` is the score of the best
@@ -257,11 +285,13 @@ keep their class.
 
 ## Known limits
 
-* **Mixed images**: a drawing pasted over a photograph (or the reverse) is judged by the mean of
-  its measures, not by regions, so it lands on one side with a moderate margin instead of
-  `uncertain`. There is no per-region measure yet.
+* **Clean well-lit or denoised photos vs. soft digital paintings**: without grainy micro-noise, both
+  can share moderate flat areas (`< 0.25`) and continuous gradients (`>= 0.40`), so `analyze`
+  returns `uncertain` in that overlap zone instead of guessing with false confidence.
 * **Photographs recompressed or shrunk hard** lose grain and soft gradients and drift toward
   `illustration`; crops of detailed illustrations drift toward `photo`.
+* **Mixed content smaller than 192x192** (below `3 * mixed_min_tile_side`) or where photographic vs.
+  drawn parts mix inside every tile is judged by whole-image statistics rather than tile voting.
 * **Round-numbered geometry** (rectangles whose sides are multiples of a common block) can look
   like enlarged pixel art to the run test. The grid-size and block-change conditions keep coarse
   grids out; an icon made of a handful of big squares is still classified as flat art, which is the
@@ -276,33 +306,104 @@ keep their class.
 
 ## Calibrating on your images
 
-Put your images in a folder and write a labels file next to it, one image per line:
+### 1. Local calibration folder layout & `SOURCES.md` image policy
 
-```
-file,kind
-# Lines starting with # and blank lines are ignored. Quote a file name that has a comma.
-# kind is one of: logo, flat_illustration, line_art, pixel_art, illustration, photo
-# Label what the image really is; do not copy the verdict of `hasami analyze`.
-first.png,logo
-"a, b.jpg",photo
-```
+Organize your calibration images locally (outside git-tracked directories — `.gitignore` ignores
+`hasami-test/`, `hasami-tests/`, `samples/`, and `calibration/`):
 
-An empty template (only the header and the comments) is accepted. Then:
-
-```
-hasami analyze <folder> --labels <labels.csv> [--thresholds <thresholds.json>] [--json]
+```text
+~/hasami-tests/calibration/
+├── logo/          # + optional SOURCES.md
+├── flat/
+├── lineart/
+├── pixelart/
+├── illustration/
+└── photo/
 ```
 
-It prints the accuracy (an `uncertain` verdict counts as wrong), the confusion matrix (rows are
-your labels, columns the verdicts), the number of labeled images per class with the warning below
-5 per class, and every misclassified image with its confidence, the score of the class you
-labeled against the best score, the gap, and the measures (flat areas, soft gradients, noise,
-JPEG blockiness, edges, colors) that explain it. Files of the folder that have no label are listed
-and are not analyzed: the tool never guesses a label. Labels whose file is not in the folder are
-listed too. The folder is read without recursion (the file names in the CSV are relative to it),
-and every problem in the labels file is reported at once, with its line.
+The folder name assigns the label (`logo`, `flat`, `lineart`, `pixelart`, `illustration`, `photo`);
+no CSV file is needed (the legacy `hasami analyze <dir> --labels <csv>` flow remains supported).
 
-`--thresholds` takes a JSON file with any subset of the `AnalyzeThresholds` fields, for example
-`{ "photo_min_noise": 2.5, "uncertain_below": 0.65 }`; a misspelled name is an error. The same
-option works on a single image. To see the structure and defaults, read the struct in
-`analyze.rs`.
+Each folder (or the root) can include a `SOURCES.md` Markdown table or bullet list declaring `file`,
+`source`, and `license` for every image:
+
+```markdown
+| file | source | license |
+| --- | --- | --- |
+| `sample.jpg` | https://example.org/item | CC0-1.0 |
+| `local_ref.png` | Artist credit / local archive | CC-BY-4.0 |
+```
+
+Audit and publish verified public fixtures with:
+
+```bash
+hasami calibrate ~/hasami-tests/calibration --check-sources
+hasami calibrate ~/hasami-tests/calibration --publish-fixtures tests/fixtures/real
+```
+
+* `--check-sources` lists which files are **publishable** (explicitly `CC0` or `Public Domain` with
+  a valid origin), which remain **local-only** (any other explicit license such as `CC-BY`), and
+  **rejects** (with non-zero exit status) any image missing from `SOURCES.md` or carrying an empty,
+  `TODO`, or undeclared license.
+* `--publish-fixtures <DIR>` refuses to run if any image lacks license metadata, copies **only**
+  verified CC0 / Public Domain images, and generates `<DIR>/LICENSES.md` with SHA-256 digests. All
+  non-CC0/PD images remain local-only and must never enter the repository.
+
+### 2. Running `hasami calibrate <folder>`
+
+```bash
+hasami calibrate ~/hasami-tests/calibration [--thresholds base.json] [--write tuned.json] [--json]
+```
+
+What it does:
+
+1. **Deterministic 70% / 30% split by content hash**: hashes every image's bytes (`SHA-256`), sorts
+   per class by hash, and splits each class into `train` (AJUSTE, 70%) and `test` (PRUEBA, 30%).
+2. **Class-count guards (when thresholds are provisional)**:
+   * Fewer than **5 images** in a class: its specific thresholds are **not calibrated** (`SKIPPED`),
+     keeping their starting values.
+   * Fewer than **8 images** in a class: emits a warning that the 70/30 split is unreliable.
+   * Fewer than **2 calibratable classes** (`>= 5` images each): threshold optimization is skipped
+     to prevent degenerate one-class overfitting.
+3. **Train-only coordinate search**: adjusts `AnalyzeThresholds` parameters **strictly on the 70%
+   `train` split**, minimizing the documented objective:
+
+   ```text
+   cost = error_rate + 0.25 * mean(max(0, 0.25 - margin)) - 0.05 * mean(margin) + 0.001 * drift
+   ```
+
+   where `margin = score(expected) - max_{other != expected} score(other)` (clamped to `[-1, 1]`).
+   Misclassifications dominate (`error_rate`), while the hinge/margin terms reward wide positive
+   separation margins rather than hugging training boundaries, and `drift` preserves baseline defaults
+   on ties.
+4. **Never overwrites defaults**: results are printed only; calibrated parameters are written to disk
+   only when `--write <json>` is given, and can later be loaded with `hasami analyze --thresholds <json>`
+   or `hasami calibrate --thresholds <json>`.
+5. **Held-out TEST evaluation & robustness drop**: evaluates strictly on the 30% `test` set and prints
+   baseline vs. tuned test accuracy, per-class precision/recall, the confusion matrix, misclassified
+   items with their stats, test accuracy drop on `jpeg_q95`, `jpeg_q80`, `jpeg_q60`, `scale_50` (50%
+   downscale), and `crop_70` (70% crop), plus the full-dataset measure separation table and
+   train/test candidate feature ablation (`KEPT` only when held-out `TEST` accuracy improves;
+   otherwise `DISCARDED` with reason).
+
+> **Warning on generalization**: Any accuracy or cost number computed on the 70% adjustment (`train`)
+> set is **not** a measure of generalization. Judge calibration quality strictly by the held-out
+> 30% `test` accuracy, per-class precision/recall, confusion matrix, and robustness drop. When
+> any active class has fewer than 5–8 real images, treat the resulting thresholds as **provisional**.
+
+### 3. Interpreting the calibration & separation tables
+
+* **Per-class Precision & Recall (TEST set)**: precision measures how often a predicted label was
+  truly that class (`TP / predicted`), and recall measures what share of true test samples were
+  recovered (`TP / support`). Because `uncertain` is counted as a wrong prediction in strict
+  accuracy, watch both accuracy and the `uncrt` column in the confusion matrix.
+* **Robustness drop (`drop pp`)**: difference in percentage points between unmodified test accuracy
+  and each degraded variant (`jpeg_q95/80/60`, `scale_50`, `crop_70`). Positive values mean accuracy
+  dropped; large drops under JPEG or scaling reveal fragile noise or pixel-block rules.
+* **Separation table**: summarizes each measure across the full dataset between its reported class
+  pair (`illustration vs photo` when both exist, or the widest-separated present pair) with both
+  class means, a midpoint threshold, and a standardized margin (`> 0` with `separates` when ranges or
+  clusters separate cleanly; `overlaps` otherwise).
+* **Candidate measures**: a new candidate cue is marked `KEPT` only when both `photo` and
+  `illustration` have `>= 5` samples and adding the cue improves **PRUEBA (TEST)** accuracy; cues
+  that fail validation or lack real test samples are marked `DISCARDED`.

@@ -244,7 +244,19 @@ Por qué:
 
 `--json` imprime el mismo resultado con claves en inglés, para scripts. Las mediciones, los umbrales y sus límites están en [docs/ANALYZE.md](docs/ANALYZE.md). La clasificación es una heurística con umbrales provisionales (las imágenes reales con que se fijaron son menos de 5 por clase): una confianza baja, o un veredicto `uncertain`, significa "míralo tú".
 
-Con `--labels` el argumento es una carpeta y el comando compara el análisis con **tus** etiquetas (un CSV con líneas `file,kind`): exactitud, matriz de confusión, número de imágenes por clase (con un aviso por debajo de 5 por clase) y cada imagen mal clasificada con sus puntuaciones y medidas. Los archivos sin etiqueta se listan, nunca se adivinan. `--thresholds` carga un JSON de `AnalyzeThresholds` (cualquier subconjunto de campos) para probar otros umbrales sin recompilar. El formato del archivo de etiquetas está en [docs/ANALYZE.md](docs/ANALYZE.md#calibrating-on-your-images).
+Con `--labels` el argumento es una carpeta y el comando compara el análisis con **tus** etiquetas (un CSV con líneas `file,kind`): exactitud, matriz de confusión, número de imágenes por clase (con un aviso por debajo de 5 por clase) y cada imagen mal clasificada con sus puntuaciones y medidas. Los archivos sin etiqueta se listan, nunca se adivinan. `--thresholds` carga un JSON de `AnalyzeThresholds` (cualquier subconjunto de campos) para probar otros umbrales sin recompilar. El formato de calibración por carpetas y la política de licencias están en [docs/ANALYZE.md](docs/ANALYZE.md#calibrating-on-your-images).
+
+### `hasami calibrate` y política de imágenes
+
+```bash
+hasami calibrate <CARPETA> [--thresholds JSON] [--write JSON] [--json]
+hasami calibrate <CARPETA> --check-sources [--publish-fixtures tests/fixtures/real]
+```
+
+Evalúa y calibra `analyze` sobre una estructura `<carpeta>/<clase>/` (`logo`, `flat`, `lineart`, `pixelart`, `illustration`, `photo`) sin necesidad de CSV:
+
+- **Partición honesta 70 % / 30 %**: reparte cada clase de forma determinista por `SHA-256` del archivo en ajuste (70 %) y prueba (30 %). La búsqueda de umbrales ocurre **solo** sobre ajuste; precisión/recall, matriz de confusión, caída de robustez (JPEG 60/80/95, escala 50 %, recorte 70 %) y aceptación de medidas candidatas se miden **solo** en prueba. Las clases con menos de 5 imágenes no se calibran (`< 8` avisa de partición poco fiable), y las métricas en ajuste nunca deben tomarse como generalización. No escribe nada salvo con `--write <json>`.
+- **Política de imágenes**: las imágenes de prueba de terceros permanecen solo en local (`hasami-test/`, `hasami-tests/`, `samples/` y `calibration/` están en `.gitignore`). `--check-sources` audita los `SOURCES.md` y rechaza cualquier archivo sin licencia declarada; `--publish-fixtures` copia **únicamente archivos verificados CC0 o de dominio público** a `tests/fixtures/real/` junto con `LICENSES.md`.
 
 ### `hasami vectorize`
 
@@ -453,13 +465,13 @@ hasami/
 │   │       ├── preview.rs    #   Hojas de vista previa y comparación blanco / negro / ajedrezado
 │   │       ├── export.rs     #   Export PNG/WebP/AVIF, reglas de rutas de salida
 │   │       ├── upscale.rs    #   Super-resolución por teselas, modos de alfa, escala 2/4
-│   │       ├── analyze.rs    #   Estadísticas de imagen y clasificación
-│   │       ├── calibration.rs #   Evaluación de `analyze` con tus propias etiquetas
+│   │       ├── analyze.rs    #   Estadísticas, zona ambigua honesta, teselas mixtas 3x3 y clasificación
+│   │       ├── calibration.rs #  Auditoría SOURCES.md, split 70/30, búsqueda, ablación y robustez en prueba
 │   │       └── vectorize.rs  #   Trazado con VTracer, presets, SVG para Figma (+ vectorize/)
 │   ├── hasami-mcp/           # Servidor MCP por stdio (rmcp)
 │   └── hasami-cli/           # Binario `hasami` (clap)
 │       ├── src/upscale_cmd.rs, process_cmd.rs  #   `hasami upscale` y `hasami process`
-│       ├── src/analyze_cmd.rs, calibrate_cmd.rs, vectorize_cmd.rs  #   `hasami analyze` y `hasami vectorize`
+│       ├── src/analyze_cmd.rs, calibrate_cmd.rs, vectorize_cmd.rs  #   `hasami analyze`, `calibrate` y `vectorize`
 │       ├── src/i18n.rs       #   Detección de idioma y búsqueda de mensajes
 │       ├── src/errors.rs     #   Error tipado -> mensaje localizado
 │       └── locales/          #   en.json, es.json
