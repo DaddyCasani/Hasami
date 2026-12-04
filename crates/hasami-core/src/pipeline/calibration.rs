@@ -17,10 +17,14 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use image::{DynamicImage, RgbaImage};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::analyze::{Analysis, Candidate, ImageKind, ImageStats};
+use super::analyze::{
+    Analysis, AnalyzeThresholds, Candidate, ImageKind, ImageStats, classify_with,
+    compute_stats_with,
+};
 
 /// Fewer labeled images than this in a class and the thresholds for it are provisional.
 pub const MIN_IMAGES_PER_CLASS: usize = 5;
@@ -870,6 +874,897 @@ pub fn publish_cc0_fixtures(root: &Path, dest: &Path) -> io::Result<PublishFixtu
     })
 }
 
+// ---------------------------------------------------------------------------------------
+// Deterministic 70/30 split, coordinate search calibration, metrics & test robustness
+// ---------------------------------------------------------------------------------------
+
+/// Minimum labeled images required in a class before calibrating its thresholds.
+pub const MIN_CLASS_FOR_CALIBRATION: usize = 5;
+/// Below this count per class, the 70/30 split is flagged as unreliable.
+pub const MIN_CLASS_FOR_RELIABLE_SPLIT: usize = 8;
+
+/// Cost function parameters documented in `docs/ANALYZE.md`:
+/// `cost = error_rate + HINGE_W * mean(max(0, MARGIN_TARGET - margin)) - MARGIN_W * mean(margin) + DRIFT_W * drift`
+pub const CALIBRATION_MARGIN_TARGET: f64 = 0.25;
+pub const CALIBRATION_HINGE_WEIGHT: f64 = 0.25;
+pub const CALIBRATION_MARGIN_WEIGHT: f64 = 0.05;
+pub const CALIBRATION_DRIFT_WEIGHT: f64 = 0.001;
+
+/// Per-class counts in the deterministic 70% train / 30% test split.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ClassSplitSummary {
+    pub kind: ImageKind,
+    pub total: usize,
+    pub train: usize,
+    pub test: usize,
+    /// `true` when `total < MIN_CLASS_FOR_CALIBRATION` (`< 5`): thresholds for this class stay frozen.
+    pub skipped_calibration: bool,
+    /// `true` when `0 < total < MIN_CLASS_FOR_RELIABLE_SPLIT` (`< 8`): 70/30 split is too small.
+    pub unreliable_split: bool,
+    /// `true` when this class participated in optimization (`total >= 5` and overall >= 2 classes).
+    pub calibrated: bool,
+}
+
+/// Stratified per-class split keyed deterministically by content SHA-256.
+#[derive(Debug, Clone)]
+pub struct StratifiedSplit<T> {
+    pub train: Vec<T>,
+    pub test: Vec<T>,
+    pub summary: Vec<ClassSplitSummary>,
+    pub calibrated_classes: Vec<ImageKind>,
+}
+
+/// Splits items deterministically 70% train / 30% test per class after sorting by
+/// `(sha256, relative_path)`.
+///
+/// For `n == 0`: `0 / 0`. For `n == 1`: `1 train / 0 test`. For `n >= 2`:
+/// `test = round(n * 0.30).clamp(1, n - 1)`, `train = n - test`.
+pub fn split_dataset_deterministic<T: Clone>(
+    items: &[T],
+    kind_of: impl Fn(&T) -> ImageKind,
+    sha256_of: impl Fn(&T) -> &str,
+    path_of: impl Fn(&T) -> &str,
+) -> StratifiedSplit<T> {
+    let mut by_class: BTreeMap<ImageKind, Vec<&T>> = BTreeMap::new();
+    for item in items {
+        by_class.entry(kind_of(item)).or_default().push(item);
+    }
+
+    let eligible_count = ImageKind::LABELS
+        .iter()
+        .filter(|k| {
+            by_class
+                .get(k)
+                .is_some_and(|v| v.len() >= MIN_CLASS_FOR_CALIBRATION)
+        })
+        .count();
+    let can_optimize = eligible_count >= 2;
+
+    let mut train = Vec::new();
+    let mut test = Vec::new();
+    let mut summary = Vec::new();
+    let mut calibrated_classes = Vec::new();
+
+    for kind in ImageKind::LABELS {
+        let mut group = by_class.remove(&kind).unwrap_or_default();
+        group.sort_by(|a, b| {
+            sha256_of(a)
+                .cmp(sha256_of(b))
+                .then_with(|| path_of(a).cmp(path_of(b)))
+        });
+        let total = group.len();
+        let test_n = match total {
+            0 | 1 => 0,
+            n => ((n as f64) * 0.30).round().clamp(1.0, (n - 1) as f64) as usize,
+        };
+        let train_n = total - test_n;
+        for (idx, item) in group.into_iter().enumerate() {
+            if idx < train_n {
+                train.push((*item).clone());
+            } else {
+                test.push((*item).clone());
+            }
+        }
+        let skipped = total < MIN_CLASS_FOR_CALIBRATION;
+        let unreliable = total > 0 && total < MIN_CLASS_FOR_RELIABLE_SPLIT;
+        let calibrated = can_optimize && !skipped;
+        if calibrated {
+            calibrated_classes.push(kind);
+        }
+        summary.push(ClassSplitSummary {
+            kind,
+            total,
+            train: train_n,
+            test: test_n,
+            skipped_calibration: skipped,
+            unreliable_split: unreliable,
+            calibrated,
+        });
+    }
+
+    StratifiedSplit {
+        train,
+        test,
+        summary,
+        calibrated_classes,
+    }
+}
+
+/// Precision and recall for one class derived from a [`CalibrationReport`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ClassPrecisionRecall {
+    pub kind: ImageKind,
+    pub support: usize,
+    pub predicted: usize,
+    pub true_positives: usize,
+    pub precision: Option<f64>,
+    pub recall: Option<f64>,
+}
+
+/// Computes precision and recall per class from `report.matrix`.
+pub fn per_class_metrics(report: &CalibrationReport) -> Vec<ClassPrecisionRecall> {
+    let n = ImageKind::LABELS.len();
+    ImageKind::LABELS
+        .iter()
+        .enumerate()
+        .map(|(idx, &kind)| {
+            let tp = report.matrix[idx][idx];
+            let support: usize = report.matrix[idx].iter().sum();
+            let predicted: usize = (0..n).map(|r| report.matrix[r][idx]).sum();
+            ClassPrecisionRecall {
+                kind,
+                support,
+                predicted,
+                true_positives: tp,
+                precision: (predicted > 0).then(|| tp as f64 / predicted as f64),
+                recall: (support > 0).then(|| tp as f64 / support as f64),
+            }
+        })
+        .collect()
+}
+
+/// Precomputed stats for one labeled image in train or test.
+#[derive(Debug, Clone)]
+pub struct PreparedImage {
+    pub relative_path: String,
+    pub sha256: String,
+    pub expected: ImageKind,
+    pub image: RgbaImage,
+    pub stats: ImageStats,
+}
+
+fn competing_best_score(candidates: &[Candidate], expected: ImageKind) -> f64 {
+    candidates
+        .iter()
+        .filter(|c| c.kind != expected)
+        .map(|c| c.score)
+        .fold(f64::NEG_INFINITY, f64::max)
+}
+
+/// Evaluates [`AnalyzeThresholds`] on cached `ImageStats` using the documented cost function:
+///
+/// `cost = error_rate + HINGE_W * mean(max(0, MARGIN_TARGET - margin)) - MARGIN_W * mean(margin) + DRIFT_W * drift`
+pub fn calibration_cost(
+    samples: &[&PreparedImage],
+    th: &AnalyzeThresholds,
+    baseline: &AnalyzeThresholds,
+) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let (mut errors, mut hinge_sum, mut margin_sum) = (0.0, 0.0, 0.0);
+    for sample in samples {
+        let analysis = classify_with(sample.stats.clone(), th);
+        if analysis.kind != sample.expected {
+            errors += 1.0;
+        }
+        let expected_score = score_of(&analysis.candidates, sample.expected);
+        let competing = competing_best_score(&analysis.candidates, sample.expected);
+        let signed_margin = if expected_score.is_finite() && competing.is_finite() {
+            (expected_score - competing).clamp(-1.0, 1.0)
+        } else if analysis.kind == sample.expected {
+            1.0
+        } else {
+            -1.0
+        };
+        hinge_sum += (CALIBRATION_MARGIN_TARGET - signed_margin).max(0.0);
+        margin_sum += signed_margin;
+    }
+    let n = samples.len() as f64;
+    let err_rate = errors / n;
+    let drift = normalized_threshold_drift(baseline, th);
+    err_rate + CALIBRATION_HINGE_WEIGHT * (hinge_sum / n)
+        - CALIBRATION_MARGIN_WEIGHT * (margin_sum / n)
+        + CALIBRATION_DRIFT_WEIGHT * drift
+}
+
+/// L1 parameter drift normalized across tunable fields so ties keep baseline thresholds.
+fn normalized_threshold_drift(a: &AnalyzeThresholds, b: &AnalyzeThresholds) -> f64 {
+    let pairs = [
+        (a.photo_max_flat_blocks, b.photo_max_flat_blocks, 0.25),
+        (a.photo_min_noise, b.photo_min_noise, 4.0),
+        (a.photo_min_soft_gradient, b.photo_min_soft_gradient, 1.0),
+        (a.photo_min_edge_density, b.photo_min_edge_density, 1.0),
+        (a.jpeg_blockiness_min, b.jpeg_blockiness_min, 1.0),
+        (a.evidence_weight_flat, b.evidence_weight_flat, 4.0),
+        (a.evidence_weight_noise, b.evidence_weight_noise, 4.0),
+        (a.evidence_weight_soft, b.evidence_weight_soft, 4.0),
+        (a.photo_min_smooth_blocks, b.photo_min_smooth_blocks, 0.5),
+        (a.photo_min_entropy, b.photo_min_entropy, 10.0),
+        (a.noisy_sigma, b.noisy_sigma, 5.0),
+        (
+            f64::from(a.logo_max_palette),
+            f64::from(b.logo_max_palette),
+            32.0,
+        ),
+        (a.logo_min_flat_blocks, b.logo_min_flat_blocks, 1.0),
+        (a.logo_min_dominant, b.logo_min_dominant, 1.0),
+        (a.logo_min_transparent, b.logo_min_transparent, 1.0),
+        (
+            f64::from(a.flat_max_palette),
+            f64::from(b.flat_max_palette),
+            128.0,
+        ),
+        (a.flat_min_flat_blocks, b.flat_min_flat_blocks, 1.0),
+        (a.line_min_two_tone, b.line_min_two_tone, 1.0),
+        (a.line_max_ink, b.line_max_ink, 1.0),
+        (a.line_min_ink, b.line_min_ink, 0.1),
+        (a.line_min_stroke_px, b.line_min_stroke_px, 10.0),
+        (a.line_max_stroke_rel, b.line_max_stroke_rel, 0.05),
+        (a.pixel_min_block_change, b.pixel_min_block_change, 0.5),
+        (
+            f64::from(a.pixel_max_exact_colors),
+            f64::from(b.pixel_max_exact_colors),
+            1024.0,
+        ),
+        (
+            f64::from(a.native_pixel_max_side),
+            f64::from(b.native_pixel_max_side),
+            256.0,
+        ),
+        (
+            f64::from(a.native_pixel_max_colors),
+            f64::from(b.native_pixel_max_colors),
+            128.0,
+        ),
+        (a.native_pixel_min_change, b.native_pixel_min_change, 0.5),
+        (
+            a.native_pixel_min_sharpness,
+            b.native_pixel_min_sharpness,
+            1.0,
+        ),
+        (a.uncertain_below, b.uncertain_below, 0.5),
+    ];
+    pairs
+        .iter()
+        .map(|(x, y, scale)| ((x - y) / scale).abs())
+        .sum()
+}
+
+struct FloatParam {
+    get: fn(&AnalyzeThresholds) -> f64,
+    set: fn(&mut AnalyzeThresholds, f64),
+    grid: &'static [f64],
+}
+
+fn search_float_param(
+    best: &mut AnalyzeThresholds,
+    best_cost: &mut f64,
+    param: &FloatParam,
+    train_samples: &[&PreparedImage],
+    baseline: &AnalyzeThresholds,
+) {
+    let cur = (param.get)(best);
+    let min_v = param.grid.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_v = param.grid.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mut candidates: Vec<f64> = param.grid.to_vec();
+    candidates.push(cur);
+    for factor in [0.85, 0.92, 1.08, 1.15] {
+        candidates.push((cur * factor).clamp(min_v, max_v));
+    }
+    let mut chosen = cur;
+    for v in candidates {
+        let rounded = (v * 10_000.0).round() / 10_000.0;
+        let mut probe = best.clone();
+        (param.set)(&mut probe, rounded);
+        let cost = calibration_cost(train_samples, &probe, baseline);
+        if cost + 1e-7 < *best_cost {
+            *best_cost = cost;
+            chosen = rounded;
+        }
+    }
+    (param.set)(best, chosen);
+}
+
+fn search_u32_param(
+    best: &mut AnalyzeThresholds,
+    best_cost: &mut f64,
+    get: fn(&AnalyzeThresholds) -> u32,
+    set: fn(&mut AnalyzeThresholds, u32),
+    grid: &[u32],
+    train_samples: &[&PreparedImage],
+    baseline: &AnalyzeThresholds,
+) {
+    let cur = get(best);
+    let mut chosen = cur;
+    for &v in grid.iter().chain(std::iter::once(&cur)) {
+        let mut probe = best.clone();
+        set(&mut probe, v);
+        let cost = calibration_cost(train_samples, &probe, baseline);
+        if cost + 1e-7 < *best_cost {
+            *best_cost = cost;
+            chosen = v;
+        }
+    }
+    set(best, chosen);
+}
+
+/// Runs coordinate-descent optimization of [`AnalyzeThresholds`] strictly over `train` samples
+/// belonging to `calibrated_classes`. Classes with fewer than 5 images keep their initial thresholds.
+pub fn optimize_thresholds_on_train(
+    train: &[PreparedImage],
+    calibrated_classes: &[ImageKind],
+    initial: &AnalyzeThresholds,
+) -> AnalyzeThresholds {
+    if calibrated_classes.len() < 2 {
+        return initial.clone();
+    }
+    let samples: Vec<&PreparedImage> = train
+        .iter()
+        .filter(|s| calibrated_classes.contains(&s.expected))
+        .collect();
+    if samples.is_empty() {
+        return initial.clone();
+    }
+
+    let has = |k: ImageKind| calibrated_classes.contains(&k);
+    let mut float_params: Vec<FloatParam> = Vec::new();
+    if has(ImageKind::PixelArt) {
+        float_params.extend([
+            FloatParam {
+                get: |t| t.pixel_min_block_change,
+                set: |t, v| t.pixel_min_block_change = v,
+                grid: &[0.04, 0.06, 0.08, 0.10, 0.12, 0.15],
+            },
+            FloatParam {
+                get: |t| t.native_pixel_min_change,
+                set: |t, v| t.native_pixel_min_change = v,
+                grid: &[0.08, 0.12, 0.15, 0.20, 0.25],
+            },
+            FloatParam {
+                get: |t| t.native_pixel_min_sharpness,
+                set: |t, v| t.native_pixel_min_sharpness = v,
+                grid: &[0.75, 0.85, 0.90, 0.95],
+            },
+        ]);
+    }
+    if has(ImageKind::LineArt) {
+        float_params.extend([
+            FloatParam {
+                get: |t| t.line_min_ink,
+                set: |t, v| t.line_min_ink = v,
+                grid: &[0.002, 0.005, 0.01, 0.02],
+            },
+            FloatParam {
+                get: |t| t.line_max_ink,
+                set: |t, v| t.line_max_ink = v,
+                grid: &[0.20, 0.28, 0.35, 0.45, 0.55],
+            },
+            FloatParam {
+                get: |t| t.line_min_two_tone,
+                set: |t, v| t.line_min_two_tone = v,
+                grid: &[0.80, 0.85, 0.90, 0.92, 0.95],
+            },
+            FloatParam {
+                get: |t| t.line_min_stroke_px,
+                set: |t, v| t.line_min_stroke_px = v,
+                grid: &[2.5, 3.0, 4.0, 5.0, 6.0],
+            },
+            FloatParam {
+                get: |t| t.line_max_stroke_rel,
+                set: |t, v| t.line_max_stroke_rel = v,
+                grid: &[0.004, 0.006, 0.010, 0.015],
+            },
+        ]);
+    }
+    if has(ImageKind::Logo) {
+        float_params.extend([
+            FloatParam {
+                get: |t| t.logo_min_flat_blocks,
+                set: |t, v| t.logo_min_flat_blocks = v,
+                grid: &[0.35, 0.45, 0.50, 0.60, 0.70],
+            },
+            FloatParam {
+                get: |t| t.logo_min_dominant,
+                set: |t, v| t.logo_min_dominant = v,
+                grid: &[0.25, 0.30, 0.35, 0.45, 0.55],
+            },
+            FloatParam {
+                get: |t| t.logo_min_transparent,
+                set: |t, v| t.logo_min_transparent = v,
+                grid: &[0.10, 0.15, 0.20, 0.30],
+            },
+        ]);
+    }
+    if has(ImageKind::FlatIllustration) {
+        float_params.push(FloatParam {
+            get: |t| t.flat_min_flat_blocks,
+            set: |t, v| t.flat_min_flat_blocks = v,
+            grid: &[0.25, 0.35, 0.40, 0.50, 0.60],
+        });
+    }
+    if has(ImageKind::Logo) || has(ImageKind::FlatIllustration) {
+        float_params.extend([
+            FloatParam {
+                get: |t| t.photo_min_smooth_blocks,
+                set: |t, v| t.photo_min_smooth_blocks = v,
+                grid: &[0.12, 0.16, 0.20, 0.28, 0.35],
+            },
+            FloatParam {
+                get: |t| t.photo_min_entropy,
+                set: |t, v| t.photo_min_entropy = v,
+                grid: &[5.5, 6.0, 6.5, 7.2, 8.0],
+            },
+            FloatParam {
+                get: |t| t.noisy_sigma,
+                set: |t, v| t.noisy_sigma = v,
+                grid: &[1.5, 2.0, 2.5, 3.0, 3.5],
+            },
+        ]);
+    }
+    if has(ImageKind::Illustration) || has(ImageKind::Photo) {
+        float_params.extend([
+            FloatParam {
+                get: |t| t.photo_max_flat_blocks,
+                set: |t, v| t.photo_max_flat_blocks = v,
+                grid: &[0.04, 0.07, 0.10, 0.14, 0.18, 0.22],
+            },
+            FloatParam {
+                get: |t| t.photo_min_noise,
+                set: |t, v| t.photo_min_noise = v,
+                grid: &[1.0, 1.4, 1.8, 2.0, 2.5, 3.0, 3.5],
+            },
+            FloatParam {
+                get: |t| t.photo_min_soft_gradient,
+                set: |t, v| t.photo_min_soft_gradient = v,
+                grid: &[0.35, 0.45, 0.52, 0.60, 0.68, 0.75],
+            },
+            FloatParam {
+                get: |t| t.photo_min_edge_density,
+                set: |t, v| t.photo_min_edge_density = v,
+                grid: &[0.20, 0.28, 0.35, 0.45, 0.55],
+            },
+            FloatParam {
+                get: |t| t.jpeg_blockiness_min,
+                set: |t, v| t.jpeg_blockiness_min = v,
+                grid: &[1.12, 1.20, 1.25, 1.35, 1.50],
+            },
+            FloatParam {
+                get: |t| t.evidence_weight_flat,
+                set: |t, v| t.evidence_weight_flat = v,
+                grid: &[1.0, 1.5, 2.0, 3.0],
+            },
+            FloatParam {
+                get: |t| t.evidence_weight_noise,
+                set: |t, v| t.evidence_weight_noise = v,
+                grid: &[0.5, 1.0, 1.5, 2.0],
+            },
+            FloatParam {
+                get: |t| t.evidence_weight_soft,
+                set: |t, v| t.evidence_weight_soft = v,
+                grid: &[0.5, 1.0, 1.5, 2.0],
+            },
+        ]);
+    }
+    float_params.push(FloatParam {
+        get: |t| t.uncertain_below,
+        set: |t, v| t.uncertain_below = v,
+        grid: &[0.54, 0.57, 0.60, 0.64, 0.68, 0.72],
+    });
+
+    let mut best = initial.clone();
+    let mut best_cost = calibration_cost(&samples, &best, initial);
+
+    for _pass in 0..3 {
+        let pass_start = best_cost;
+        if has(ImageKind::PixelArt) {
+            search_u32_param(
+                &mut best,
+                &mut best_cost,
+                |t| t.pixel_max_exact_colors,
+                |t, v| t.pixel_max_exact_colors = v,
+                &[64, 128, 256, 512],
+                &samples,
+                initial,
+            );
+            search_u32_param(
+                &mut best,
+                &mut best_cost,
+                |t| t.native_pixel_max_side,
+                |t, v| t.native_pixel_max_side = v,
+                &[64, 96, 128, 192, 256],
+                &samples,
+                initial,
+            );
+            search_u32_param(
+                &mut best,
+                &mut best_cost,
+                |t| t.native_pixel_max_colors,
+                |t, v| t.native_pixel_max_colors = v,
+                &[16, 24, 32, 48, 64],
+                &samples,
+                initial,
+            );
+        }
+        if has(ImageKind::Logo) {
+            search_u32_param(
+                &mut best,
+                &mut best_cost,
+                |t| t.logo_max_palette,
+                |t, v| t.logo_max_palette = v,
+                &[4, 6, 8, 12, 16],
+                &samples,
+                initial,
+            );
+        }
+        if has(ImageKind::FlatIllustration) {
+            search_u32_param(
+                &mut best,
+                &mut best_cost,
+                |t| t.flat_max_palette,
+                |t, v| t.flat_max_palette = v,
+                &[24, 32, 48, 64, 96],
+                &samples,
+                initial,
+            );
+        }
+        for param in &float_params {
+            search_float_param(&mut best, &mut best_cost, param, &samples, initial);
+        }
+        if (pass_start - best_cost).abs() < 1e-7 {
+            break;
+        }
+    }
+
+    best
+}
+
+/// Difference of one `AnalyzeThresholds` field before and after calibration.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ThresholdChange {
+    pub field: String,
+    pub before: f64,
+    pub after: f64,
+}
+
+/// Lists every scalar parameter that changed between `before` and `after`.
+pub fn diff_thresholds(
+    before: &AnalyzeThresholds,
+    after: &AnalyzeThresholds,
+) -> Vec<ThresholdChange> {
+    let checks: [(&str, f64, f64); 29] = [
+        (
+            "photo_max_flat_blocks",
+            before.photo_max_flat_blocks,
+            after.photo_max_flat_blocks,
+        ),
+        (
+            "photo_min_noise",
+            before.photo_min_noise,
+            after.photo_min_noise,
+        ),
+        (
+            "photo_min_soft_gradient",
+            before.photo_min_soft_gradient,
+            after.photo_min_soft_gradient,
+        ),
+        (
+            "photo_min_edge_density",
+            before.photo_min_edge_density,
+            after.photo_min_edge_density,
+        ),
+        (
+            "jpeg_blockiness_min",
+            before.jpeg_blockiness_min,
+            after.jpeg_blockiness_min,
+        ),
+        (
+            "evidence_weight_flat",
+            before.evidence_weight_flat,
+            after.evidence_weight_flat,
+        ),
+        (
+            "evidence_weight_noise",
+            before.evidence_weight_noise,
+            after.evidence_weight_noise,
+        ),
+        (
+            "evidence_weight_soft",
+            before.evidence_weight_soft,
+            after.evidence_weight_soft,
+        ),
+        (
+            "photo_min_smooth_blocks",
+            before.photo_min_smooth_blocks,
+            after.photo_min_smooth_blocks,
+        ),
+        (
+            "photo_min_entropy",
+            before.photo_min_entropy,
+            after.photo_min_entropy,
+        ),
+        ("noisy_sigma", before.noisy_sigma, after.noisy_sigma),
+        (
+            "logo_max_palette",
+            f64::from(before.logo_max_palette),
+            f64::from(after.logo_max_palette),
+        ),
+        (
+            "logo_min_flat_blocks",
+            before.logo_min_flat_blocks,
+            after.logo_min_flat_blocks,
+        ),
+        (
+            "logo_min_dominant",
+            before.logo_min_dominant,
+            after.logo_min_dominant,
+        ),
+        (
+            "logo_min_transparent",
+            before.logo_min_transparent,
+            after.logo_min_transparent,
+        ),
+        (
+            "flat_max_palette",
+            f64::from(before.flat_max_palette),
+            f64::from(after.flat_max_palette),
+        ),
+        (
+            "flat_min_flat_blocks",
+            before.flat_min_flat_blocks,
+            after.flat_min_flat_blocks,
+        ),
+        (
+            "line_min_two_tone",
+            before.line_min_two_tone,
+            after.line_min_two_tone,
+        ),
+        ("line_max_ink", before.line_max_ink, after.line_max_ink),
+        ("line_min_ink", before.line_min_ink, after.line_min_ink),
+        (
+            "line_min_stroke_px",
+            before.line_min_stroke_px,
+            after.line_min_stroke_px,
+        ),
+        (
+            "line_max_stroke_rel",
+            before.line_max_stroke_rel,
+            after.line_max_stroke_rel,
+        ),
+        (
+            "pixel_min_block_change",
+            before.pixel_min_block_change,
+            after.pixel_min_block_change,
+        ),
+        (
+            "pixel_max_exact_colors",
+            f64::from(before.pixel_max_exact_colors),
+            f64::from(after.pixel_max_exact_colors),
+        ),
+        (
+            "native_pixel_max_side",
+            f64::from(before.native_pixel_max_side),
+            f64::from(after.native_pixel_max_side),
+        ),
+        (
+            "native_pixel_max_colors",
+            f64::from(before.native_pixel_max_colors),
+            f64::from(after.native_pixel_max_colors),
+        ),
+        (
+            "native_pixel_min_change",
+            before.native_pixel_min_change,
+            after.native_pixel_min_change,
+        ),
+        (
+            "native_pixel_min_sharpness",
+            before.native_pixel_min_sharpness,
+            after.native_pixel_min_sharpness,
+        ),
+        (
+            "uncertain_below",
+            before.uncertain_below,
+            after.uncertain_below,
+        ),
+    ];
+    checks
+        .into_iter()
+        .filter(|(_, a, b)| (a - b).abs() > 1e-7)
+        .map(|(field, a, b)| ThresholdChange {
+            field: field.to_owned(),
+            before: a,
+            after: b,
+        })
+        .collect()
+}
+
+/// Accuracy drop result for one robustness transform on the held-out test set.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RobustnessVariantResult {
+    pub variant: String,
+    pub correct: usize,
+    pub total: usize,
+    pub accuracy: f64,
+    /// Accuracy drop relative to the unmodified held-out test set (in percentage points: positive
+    /// means accuracy decreased).
+    pub drop_pp: f64,
+}
+
+fn transform_jpeg(img: &RgbaImage, quality: u8) -> RgbaImage {
+    let rgb = DynamicImage::ImageRgba8(img.clone()).to_rgb8();
+    let mut bytes = Vec::new();
+    if image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality)
+        .encode_image(&rgb)
+        .is_ok()
+        && let Ok(decoded) = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg)
+    {
+        return decoded.to_rgba8();
+    }
+    img.clone()
+}
+
+fn transform_half(img: &RgbaImage) -> RgbaImage {
+    image::imageops::resize(
+        img,
+        (img.width() / 2).max(1),
+        (img.height() / 2).max(1),
+        image::imageops::FilterType::Triangle,
+    )
+}
+
+fn transform_crop_70(img: &RgbaImage) -> RgbaImage {
+    let w = (img.width() * 7 / 10).max(1);
+    let h = (img.height() * 7 / 10).max(1);
+    let x = (img.width().saturating_sub(w)) / 2;
+    let y = (img.height().saturating_sub(h)) / 2;
+    image::imageops::crop_imm(img, x, y, w, h).to_image()
+}
+
+type ImageTransform = (&'static str, fn(&RgbaImage) -> RgbaImage);
+
+/// Evaluates held-out test robustness across JPEG compression (q95, q80, q60), 50% downscale,
+/// and 70% center crop, reporting accuracy and drop against `baseline_test_accuracy`.
+pub fn evaluate_test_robustness(
+    test: &[PreparedImage],
+    thresholds: &AnalyzeThresholds,
+    baseline_test_accuracy: f64,
+) -> Vec<RobustnessVariantResult> {
+    let transforms: [ImageTransform; 5] = [
+        ("jpeg_q95", |img| transform_jpeg(img, 95)),
+        ("jpeg_q80", |img| transform_jpeg(img, 80)),
+        ("jpeg_q60", |img| transform_jpeg(img, 60)),
+        ("scale_50", transform_half),
+        ("crop_70", transform_crop_70),
+    ];
+
+    transforms
+        .into_iter()
+        .map(|(name, tf)| {
+            let mut correct = 0usize;
+            for item in test {
+                let variant_img = tf(&item.image);
+                let verdict =
+                    classify_with(compute_stats_with(&variant_img, thresholds), thresholds);
+                if verdict.kind == item.expected {
+                    correct += 1;
+                }
+            }
+            let total = test.len();
+            let accuracy = if total == 0 {
+                0.0
+            } else {
+                correct as f64 / total as f64
+            };
+            RobustnessVariantResult {
+                variant: name.to_owned(),
+                correct,
+                total,
+                accuracy,
+                drop_pp: if total == 0 {
+                    0.0
+                } else {
+                    (baseline_test_accuracy - accuracy) * 100.0
+                },
+            }
+        })
+        .collect()
+}
+
+/// End-to-end outcome of calibrating on a folder dataset.
+#[derive(Debug, Clone, Serialize)]
+pub struct FolderCalibrationResult {
+    pub split_summary: Vec<ClassSplitSummary>,
+    pub calibrated_classes: Vec<ImageKind>,
+    pub optimization_skipped: bool,
+    pub cost_formula: String,
+    pub train_cost_before: f64,
+    pub train_cost_after: f64,
+    pub thresholds_before: AnalyzeThresholds,
+    pub thresholds_after: AnalyzeThresholds,
+    pub threshold_changes: Vec<ThresholdChange>,
+    pub test_baseline_accuracy: f64,
+    pub test_report: CalibrationReport,
+    pub per_class_test: Vec<ClassPrecisionRecall>,
+    pub robustness: Vec<RobustnessVariantResult>,
+}
+
+/// Runs deterministic 70/30 split, optimizes thresholds ONLY on train, and evaluates ONLY on test
+/// (including per-class precision/recall and robustness drops).
+pub fn calibrate_prepared_dataset(
+    items: &[PreparedImage],
+    initial: &AnalyzeThresholds,
+) -> FolderCalibrationResult {
+    let split = split_dataset_deterministic(
+        items,
+        |item| item.expected,
+        |item| &item.sha256,
+        |item| &item.relative_path,
+    );
+
+    let optimization_skipped = split.calibrated_classes.len() < 2;
+    let train_refs: Vec<&PreparedImage> = split
+        .train
+        .iter()
+        .filter(|item| split.calibrated_classes.contains(&item.expected))
+        .collect();
+    let train_cost_before = calibration_cost(&train_refs, initial, initial);
+    let tuned = optimize_thresholds_on_train(&split.train, &split.calibrated_classes, initial);
+    let train_cost_after = calibration_cost(&train_refs, &tuned, initial);
+
+    let test_before_samples: Vec<Sample> = split
+        .test
+        .iter()
+        .map(|item| Sample {
+            file: item.relative_path.clone(),
+            expected: item.expected,
+            analysis: classify_with(item.stats.clone(), initial),
+        })
+        .collect();
+    let test_before_report = evaluate(&test_before_samples);
+
+    let test_after_samples: Vec<Sample> = split
+        .test
+        .iter()
+        .map(|item| Sample {
+            file: item.relative_path.clone(),
+            expected: item.expected,
+            analysis: classify_with(item.stats.clone(), &tuned),
+        })
+        .collect();
+    let test_report = evaluate(&test_after_samples);
+    let per_class_test = per_class_metrics(&test_report);
+    let robustness = evaluate_test_robustness(&split.test, &tuned, test_report.accuracy);
+    let threshold_changes = diff_thresholds(initial, &tuned);
+
+    FolderCalibrationResult {
+        split_summary: split.summary,
+        calibrated_classes: split.calibrated_classes,
+        optimization_skipped,
+        cost_formula: format!(
+            "error_rate + {CALIBRATION_HINGE_WEIGHT} * mean(max(0, {CALIBRATION_MARGIN_TARGET} - margin)) - {CALIBRATION_MARGIN_WEIGHT} * mean(margin) + {CALIBRATION_DRIFT_WEIGHT} * drift"
+        ),
+        train_cost_before,
+        train_cost_after,
+        thresholds_before: initial.clone(),
+        thresholds_after: tuned,
+        threshold_changes,
+        test_baseline_accuracy: test_before_report.accuracy,
+        test_report,
+        per_class_test,
+        robustness,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1076,5 +1971,203 @@ mod tests {
         assert!(licenses_md.contains("photo/cc0_tree.png"));
         assert!(licenses_md.contains("CC0-1.0"));
         assert!(!licenses_md.contains("attrib.png"));
+    }
+
+    fn make_prepared(
+        rel: &str,
+        expected: ImageKind,
+        img: image::RgbaImage,
+        th: &AnalyzeThresholds,
+    ) -> PreparedImage {
+        let mut buf = Vec::new();
+        DynamicImage::ImageRgba8(img.clone())
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        let sha256 = sha256_bytes(&buf);
+        let stats = compute_stats_with(&img, th);
+        PreparedImage {
+            relative_path: rel.to_owned(),
+            sha256,
+            expected,
+            image: img,
+            stats,
+        }
+    }
+
+    fn make_synth_logo(seed: u32) -> RgbaImage {
+        let mut img = RgbaImage::from_pixel(128, 128, image::Rgba([255, 255, 255, 255]));
+        let cx1 = 42.0 + f64::from(seed % 15);
+        let cy1 = 46.0 + f64::from(seed % 7);
+        let cx2 = 82.0 - f64::from(seed % 10);
+        let cy2 = 82.0 - f64::from(seed % 9);
+        for y in 0..128 {
+            for x in 0..128 {
+                let d1 = (f64::from(x) - cx1).powi(2) + (f64::from(y) - cy1).powi(2);
+                let d2 = (f64::from(x) - cx2).powi(2) + (f64::from(y) - cy2).powi(2);
+                if d1 < 22.0 * 22.0 {
+                    img.put_pixel(x, y, image::Rgba([220, 30, 30, 255]));
+                } else if d2 < 20.0 * 20.0 {
+                    img.put_pixel(x, y, image::Rgba([20, 90, 210, 255]));
+                }
+            }
+        }
+        img
+    }
+
+    fn make_synth_photo(seed: u64) -> RgbaImage {
+        let mut s = seed + 17;
+        let phase = (seed % 7) as f64 * 0.4;
+        RgbaImage::from_fn(128, 128, |x, y| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let n0 = ((s & 0xff) as i32 % 19) - 9;
+            let n1 = (((s >> 8) & 0xff) as i32 % 19) - 9;
+            let n2 = (((s >> 16) & 0xff) as i32 % 19) - 9;
+            let fx = f64::from(x) / 128.0;
+            let fy = f64::from(y) / 128.0;
+            let w0 = ((fx * 7.0 + phase).sin() * 90.0) as i32;
+            let w1 = ((fy * 9.0 + fx * 3.0 + phase).cos() * 90.0) as i32;
+            let w2 = (((fx + fy) * 11.0 - phase).sin() * 90.0) as i32;
+            let r = (128 + w0 + n0).clamp(0, 255) as u8;
+            let g = (128 + w1 + n1).clamp(0, 255) as u8;
+            let b = (128 + w2 + n2).clamp(0, 255) as u8;
+            image::Rgba([r, g, b, 255])
+        })
+    }
+
+    #[test]
+    fn split_is_deterministic_by_content_hash_and_flags_small_classes() {
+        let th = AnalyzeThresholds::default();
+        let mut items = Vec::new();
+        for i in 0u32..10 {
+            items.push(make_prepared(
+                &format!("logo/l{i}.png"),
+                ImageKind::Logo,
+                make_synth_logo(i),
+                &th,
+            ));
+        }
+        for i in 0u32..6 {
+            items.push(make_prepared(
+                &format!("photo/p{i}.png"),
+                ImageKind::Photo,
+                make_synth_photo(u64::from(i)),
+                &th,
+            ));
+        }
+        for i in 0u32..4 {
+            items.push(make_prepared(
+                &format!("flat/f{i}.png"),
+                ImageKind::FlatIllustration,
+                make_synth_logo(100 + i),
+                &th,
+            ));
+        }
+
+        let mut reversed = items.clone();
+        reversed.reverse();
+
+        let split_a = split_dataset_deterministic(
+            &items,
+            |x| x.expected,
+            |x| &x.sha256,
+            |x| &x.relative_path,
+        );
+        let split_b = split_dataset_deterministic(
+            &reversed,
+            |x| x.expected,
+            |x| &x.sha256,
+            |x| &x.relative_path,
+        );
+
+        let paths_a: Vec<&str> = split_a
+            .test
+            .iter()
+            .map(|x| x.relative_path.as_str())
+            .collect();
+        let paths_b: Vec<&str> = split_b
+            .test
+            .iter()
+            .map(|x| x.relative_path.as_str())
+            .collect();
+        assert_eq!(paths_a, paths_b);
+
+        let logo_sum = split_a
+            .summary
+            .iter()
+            .find(|s| s.kind == ImageKind::Logo)
+            .unwrap();
+        assert_eq!((logo_sum.total, logo_sum.train, logo_sum.test), (10, 7, 3));
+        assert!(logo_sum.calibrated && !logo_sum.unreliable_split && !logo_sum.skipped_calibration);
+
+        let photo_sum = split_a
+            .summary
+            .iter()
+            .find(|s| s.kind == ImageKind::Photo)
+            .unwrap();
+        assert_eq!(
+            (photo_sum.total, photo_sum.train, photo_sum.test),
+            (6, 4, 2)
+        );
+        assert!(
+            photo_sum.calibrated && photo_sum.unreliable_split && !photo_sum.skipped_calibration
+        );
+
+        let flat_sum = split_a
+            .summary
+            .iter()
+            .find(|s| s.kind == ImageKind::FlatIllustration)
+            .unwrap();
+        assert_eq!((flat_sum.total, flat_sum.train, flat_sum.test), (4, 3, 1));
+        assert!(!flat_sum.calibrated && flat_sum.skipped_calibration);
+    }
+
+    #[test]
+    fn coordinate_search_tunes_on_train_and_evaluates_on_test_with_robustness() {
+        // Deliberately miscalibrate logo and photo thresholds before running optimizer.
+        let skewed = AnalyzeThresholds {
+            logo_max_palette: 1,
+            photo_min_noise: 12.0,
+            ..AnalyzeThresholds::default()
+        };
+
+        let mut items = Vec::new();
+        for i in 0u32..10 {
+            items.push(make_prepared(
+                &format!("logo/l{i}.png"),
+                ImageKind::Logo,
+                make_synth_logo(i),
+                &skewed,
+            ));
+            items.push(make_prepared(
+                &format!("photo/p{i}.png"),
+                ImageKind::Photo,
+                make_synth_photo(u64::from(i) + 1),
+                &skewed,
+            ));
+        }
+
+        let res = calibrate_prepared_dataset(&items, &skewed);
+        assert!(!res.optimization_skipped);
+        assert!(res.train_cost_after < res.train_cost_before);
+        assert!(res.test_report.accuracy > res.test_baseline_accuracy);
+        assert!(
+            (res.test_report.accuracy - 1.0).abs() < 1e-9,
+            "acc={}, misses={:#?}, changes={:#?}",
+            res.test_report.accuracy,
+            res.test_report.misclassified,
+            res.threshold_changes
+        );
+        assert!(!res.threshold_changes.is_empty());
+        assert_eq!(res.robustness.len(), 5);
+
+        let logo_m = res
+            .per_class_test
+            .iter()
+            .find(|m| m.kind == ImageKind::Logo)
+            .unwrap();
+        assert_eq!(logo_m.precision, Some(1.0));
+        assert_eq!(logo_m.recall, Some(1.0));
     }
 }
