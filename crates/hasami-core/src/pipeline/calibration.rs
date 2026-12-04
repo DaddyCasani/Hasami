@@ -22,8 +22,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::analyze::{
-    Analysis, AnalyzeThresholds, Candidate, ImageKind, ImageStats, classify_with,
-    compute_stats_with,
+    Analysis, AnalyzeThresholds, BLOCK, Candidate, ImageKind, ImageStats, VISIBLE_ALPHA,
+    classify_with, compute_stats_with,
 };
 
 /// Fewer labeled images than this in a class and the thresholds for it are provisional.
@@ -1133,6 +1133,8 @@ fn normalized_threshold_drift(a: &AnalyzeThresholds, b: &AnalyzeThresholds) -> f
             b.native_pixel_min_sharpness,
             1.0,
         ),
+        (a.clean_ambiguous_max_flat, b.clean_ambiguous_max_flat, 0.5),
+        (a.clean_ambiguous_min_soft, b.clean_ambiguous_min_soft, 0.5),
         (a.uncertain_below, b.uncertain_below, 0.5),
     ];
     pairs
@@ -1354,6 +1356,16 @@ pub fn optimize_thresholds_on_train(
                 set: |t, v| t.evidence_weight_soft = v,
                 grid: &[0.5, 1.0, 1.5, 2.0],
             },
+            FloatParam {
+                get: |t| t.clean_ambiguous_max_flat,
+                set: |t, v| t.clean_ambiguous_max_flat = v,
+                grid: &[0.12, 0.18, 0.25, 0.35],
+            },
+            FloatParam {
+                get: |t| t.clean_ambiguous_min_soft,
+                set: |t, v| t.clean_ambiguous_min_soft = v,
+                grid: &[0.25, 0.35, 0.40, 0.50],
+            },
         ]);
     }
     float_params.push(FloatParam {
@@ -1442,7 +1454,7 @@ pub fn diff_thresholds(
     before: &AnalyzeThresholds,
     after: &AnalyzeThresholds,
 ) -> Vec<ThresholdChange> {
-    let checks: [(&str, f64, f64); 29] = [
+    let checks: [(&str, f64, f64); 31] = [
         (
             "photo_max_flat_blocks",
             before.photo_max_flat_blocks,
@@ -1572,6 +1584,16 @@ pub fn diff_thresholds(
             after.native_pixel_min_sharpness,
         ),
         (
+            "clean_ambiguous_max_flat",
+            before.clean_ambiguous_max_flat,
+            after.clean_ambiguous_max_flat,
+        ),
+        (
+            "clean_ambiguous_min_soft",
+            before.clean_ambiguous_min_soft,
+            after.clean_ambiguous_min_soft,
+        ),
+        (
             "uncertain_below",
             before.uncertain_below,
             after.uncertain_below,
@@ -1680,6 +1702,590 @@ pub fn evaluate_test_robustness(
         .collect()
 }
 
+/// Candidate robustness measures evaluated for separating clean/compressed photos from
+/// illustrations without overfitting.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CandidateFeatures {
+    /// Fine-scale (1 px) vs 2x2-downsampled (2 px) Laplacian energy ratio over non-busy pixels.
+    pub hf_energy_ratio: f64,
+    /// Mean local Shannon entropy (bits, 0..4) of quantized luminance residuals inside non-busy 8x8 blocks.
+    pub local_texture_entropy: f64,
+    /// Mean second-order luminance curvature across soft-gradient pixels.
+    pub gradient_curvature: f64,
+    /// Fraction of 5-bit RGB bins carrying >= 0.05 % of visible pixels (0..1).
+    pub tone_diversity: f64,
+    /// Mean structure-tensor gradient-direction coherence across edges (0..1).
+    pub edge_regularity: f64,
+}
+
+/// Computes the 5 candidate measures requested for photo-vs-illustration evaluation.
+pub fn measure_candidate_features(img: &RgbaImage, th: &AnalyzeThresholds) -> CandidateFeatures {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if w < 3 || h < 3 {
+        return CandidateFeatures {
+            hf_energy_ratio: 0.0,
+            local_texture_entropy: 0.0,
+            gradient_curvature: 0.0,
+            tone_diversity: 0.0,
+            edge_regularity: 0.0,
+        };
+    }
+
+    let n_px = w * h;
+    let mut luma = vec![0.0f64; n_px];
+    let mut vis = vec![false; n_px];
+    let mut hist5 = vec![0u32; 32_768];
+    let mut visible = 0u64;
+
+    for (idx, p) in img.pixels().enumerate() {
+        if p[3] >= VISIBLE_ALPHA {
+            vis[idx] = true;
+            visible += 1;
+            let y = 0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]);
+            luma[idx] = y;
+            let bin = (usize::from(p[0]) >> 3) << 10
+                | (usize::from(p[1]) >> 3) << 5
+                | (usize::from(p[2]) >> 3);
+            hist5[bin] += 1;
+        }
+    }
+
+    if visible == 0 {
+        return CandidateFeatures {
+            hf_energy_ratio: 0.0,
+            local_texture_entropy: 0.0,
+            gradient_curvature: 0.0,
+            tone_diversity: 0.0,
+            edge_regularity: 0.0,
+        };
+    }
+
+    // Tone diversity: share of populated 5-bit color bins (>= 0.05% visible pixels) normalized to
+    // 512 active tones.
+    let min_tone_count = (0.0005 * visible as f64).ceil().max(1.0) as u32;
+    let active_bins = hist5.iter().filter(|&&c| c >= min_tone_count).count() as f64;
+    let tone_diversity = (active_bins / 512.0).clamp(0.0, 1.0);
+
+    let at = |x: usize, y: usize| -> usize { y * w + x };
+    let edge_thr = f64::from(th.edge_step);
+    let grad_floor = f64::from(th.gradient_floor);
+
+    // 1. Fine HF Laplacian energy & gradient curvature on soft interior pixels.
+    let (mut e_fine_sum, mut e_fine_n) = (0.0, 0u64);
+    let (mut curv_sum, mut curv_n) = (0.0, 0u64);
+
+    // Also precompute per-pixel gradient components for edge regularity.
+    let mut gx_buf = vec![0.0f64; n_px];
+    let mut gy_buf = vec![0.0f64; n_px];
+    let mut edge_mask = vec![false; n_px];
+
+    for y in 1..(h - 1) {
+        for x in 1..(w - 1) {
+            let c = at(x, y);
+            let l = at(x - 1, y);
+            let r = at(x + 1, y);
+            let u = at(x, y - 1);
+            let d = at(x, y + 1);
+            if !(vis[c] && vis[l] && vis[r] && vis[u] && vis[d]) {
+                continue;
+            }
+            let lc = luma[c];
+            let step = (lc - luma[r])
+                .abs()
+                .max((lc - luma[d]).abs())
+                .max((lc - luma[l]).abs())
+                .max((lc - luma[u]).abs());
+
+            let gx = luma[r] - luma[l];
+            let gy = luma[d] - luma[u];
+            gx_buf[c] = gx;
+            gy_buf[c] = gy;
+            if step >= edge_thr {
+                edge_mask[c] = true;
+            } else {
+                let lap = 4.0 * lc - luma[l] - luma[r] - luma[u] - luma[d];
+                e_fine_sum += lap * lap;
+                e_fine_n += 1;
+                if step >= grad_floor {
+                    let curvx = (luma[l] - 2.0 * lc + luma[r]).abs();
+                    let curvy = (luma[u] - 2.0 * lc + luma[d]).abs();
+                    curv_sum += 0.5 * (curvx + curvy);
+                    curv_n += 1;
+                }
+            }
+        }
+    }
+
+    // 2. Coarse 2x2-downsampled Laplacian energy over non-edge regions.
+    let (w2, h2) = (w / 2, h / 2);
+    let (mut e_coarse_sum, mut e_coarse_n) = (0.0, 0u64);
+    if w2 >= 3 && h2 >= 3 {
+        let mut luma2 = vec![0.0f64; w2 * h2];
+        let mut vis2 = vec![false; w2 * h2];
+        for y2 in 0..h2 {
+            for x2 in 0..w2 {
+                let coords = [
+                    at(2 * x2, 2 * y2),
+                    at(2 * x2 + 1, 2 * y2),
+                    at(2 * x2, 2 * y2 + 1),
+                    at(2 * x2 + 1, 2 * y2 + 1),
+                ];
+                if coords.iter().all(|&i| vis[i]) {
+                    vis2[y2 * w2 + x2] = true;
+                    luma2[y2 * w2 + x2] = 0.25
+                        * (luma[coords[0]] + luma[coords[1]] + luma[coords[2]] + luma[coords[3]]);
+                }
+            }
+        }
+        for y in 1..(h2 - 1) {
+            for x in 1..(w2 - 1) {
+                let c = y * w2 + x;
+                let (l, r, u, d) = (c - 1, c + 1, c - w2, c + w2);
+                if !(vis2[c] && vis2[l] && vis2[r] && vis2[u] && vis2[d]) {
+                    continue;
+                }
+                let lc = luma2[c];
+                let step = (lc - luma2[r]).abs().max((lc - luma2[d]).abs());
+                if step < edge_thr {
+                    let lap = 4.0 * lc - luma2[l] - luma2[r] - luma2[u] - luma2[d];
+                    e_coarse_sum += lap * lap;
+                    e_coarse_n += 1;
+                }
+            }
+        }
+    }
+    let e_fine = if e_fine_n == 0 {
+        0.0
+    } else {
+        e_fine_sum / e_fine_n as f64
+    };
+    let e_coarse = if e_coarse_n == 0 {
+        0.0
+    } else {
+        e_coarse_sum / e_coarse_n as f64
+    };
+    let hf_energy_ratio = (e_fine / (e_coarse + 1.0)).clamp(0.0, 20.0);
+
+    // 3. Local texture entropy inside non-busy 8x8 blocks (quantized 3x3 residual).
+    let block = (BLOCK as usize).min(w).min(h).max(1);
+    let (nx, ny) = (w / block, h / block);
+    let (mut ent_sum, mut ent_n) = (0.0, 0u64);
+    for by in 0..ny {
+        for bx in 0..nx {
+            let (x0, y0) = (bx * block, by * block);
+            let (x1, y1) = ((x0 + block).min(w - 1), (y0 + block).min(h - 1));
+            let mut has_edge = false;
+            let mut bins = [0u32; 16];
+            let mut count = 0u32;
+            for y in y0.max(1)..y1 {
+                for x in x0.max(1)..x1 {
+                    let idx = at(x, y);
+                    if !vis[idx] || edge_mask[idx] {
+                        if edge_mask[idx] {
+                            has_edge = true;
+                        }
+                        continue;
+                    }
+                    let mut mean = 0.0;
+                    let mut all_vis = true;
+                    for dy in [-1isize, 0, 1] {
+                        for dx in [-1isize, 0, 1] {
+                            let ni = at((x as isize + dx) as usize, (y as isize + dy) as usize);
+                            if !vis[ni] {
+                                all_vis = false;
+                            }
+                            mean += luma[ni];
+                        }
+                    }
+                    if !all_vis {
+                        continue;
+                    }
+                    mean /= 9.0;
+                    let res = luma[idx] - mean;
+                    let q = ((res + 16.0) / 2.0).floor().clamp(0.0, 15.0) as usize;
+                    bins[q] += 1;
+                    count += 1;
+                }
+            }
+            if has_edge || count < 4 {
+                continue;
+            }
+            let h_ent: f64 = bins
+                .iter()
+                .filter(|&&c| c > 0)
+                .map(|&c| {
+                    let p = f64::from(c) / f64::from(count);
+                    -p * p.log2()
+                })
+                .sum();
+            ent_sum += h_ent;
+            ent_n += 1;
+        }
+    }
+    let local_texture_entropy = if ent_n == 0 {
+        0.0
+    } else {
+        ent_sum / ent_n as f64
+    };
+
+    // 4. Edge regularity via structure-tensor coherence on strong edges.
+    let (mut reg_sum, mut reg_n) = (0.0, 0u64);
+    for y in 1..(h - 1) {
+        for x in 1..(w - 1) {
+            let c = at(x, y);
+            if !edge_mask[c] {
+                continue;
+            }
+            let (mut jxx, mut jyy, mut jxy) = (0.0, 0.0, 0.0);
+            for dy in [-1isize, 0, 1] {
+                for dx in [-1isize, 0, 1] {
+                    let ni = at((x as isize + dx) as usize, (y as isize + dy) as usize);
+                    let gx = gx_buf[ni];
+                    let gy = gy_buf[ni];
+                    jxx += gx * gx;
+                    jyy += gy * gy;
+                    jxy += gx * gy;
+                }
+            }
+            let trace = jxx + jyy;
+            if trace > 1e-6 {
+                let diff = jxx - jyy;
+                let coh = (diff * diff + 4.0 * jxy * jxy).sqrt() / trace;
+                reg_sum += coh;
+                reg_n += 1;
+            }
+        }
+    }
+
+    CandidateFeatures {
+        hf_energy_ratio,
+        local_texture_entropy,
+        gradient_curvature: if curv_n == 0 {
+            0.0
+        } else {
+            curv_sum / curv_n as f64
+        },
+        tone_diversity,
+        edge_regularity: if reg_n == 0 {
+            0.0
+        } else {
+            reg_sum / reg_n as f64
+        },
+    }
+}
+
+/// Separation stats for one measure calculated over the full dataset.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FeatureSeparationRow {
+    pub measure: String,
+    pub best_pair: String,
+    pub class_low_mean: f64,
+    pub class_high_mean: f64,
+    /// Midpoint threshold between the two best-separated classes (`None` if < 2 classes).
+    pub threshold: Option<f64>,
+    /// Standardized separation margin (Fisher / Cohen-d magnitude; positive gap, negative if overlapping).
+    pub margin: f64,
+    /// `true` when the raw ranges or distributions cleanly separate without heavy overlap (`margin >= 0.8`).
+    pub separates: bool,
+}
+
+/// Reason a candidate measure was discarded during held-out test validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateDiscardReason {
+    InsufficientTestSamples,
+    NoTestImprovement,
+    DegradedTestAccuracy,
+}
+
+/// Evaluation of one experimental photo-vs-illustration measure on train vs held-out test.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CandidateEvaluation {
+    pub measure: String,
+    pub kept: bool,
+    pub discard_reason: Option<CandidateDiscardReason>,
+    pub train_accuracy_delta_pp: f64,
+    pub test_accuracy_delta_pp: f64,
+    pub threshold_on_train: Option<f64>,
+}
+
+fn feature_value(item: &PreparedImage, feat: &CandidateFeatures, name: &str) -> f64 {
+    match name {
+        "noise_level" => item.stats.noise_level,
+        "flat_block_ratio" => item.stats.flat_block_ratio,
+        "soft_gradient_ratio" => item.stats.soft_gradient_ratio,
+        "jpeg_blockiness" => item.stats.jpeg_blockiness,
+        "edge_density" => item.stats.edge_density,
+        "color_entropy" => item.stats.color_entropy,
+        "hf_energy_ratio" => feat.hf_energy_ratio,
+        "local_texture_entropy" => feat.local_texture_entropy,
+        "gradient_curvature" => feat.gradient_curvature,
+        "tone_diversity" => feat.tone_diversity,
+        "edge_regularity" => feat.edge_regularity,
+        _ => 0.0,
+    }
+}
+
+fn best_pair_separation(
+    by_class: &BTreeMap<ImageKind, Vec<f64>>,
+    measure: &str,
+) -> FeatureSeparationRow {
+    let present: Vec<(ImageKind, &[f64])> = by_class
+        .iter()
+        .filter(|(_, vals)| !vals.is_empty())
+        .map(|(&k, v)| (k, v.as_slice()))
+        .collect();
+
+    if present.len() < 2 {
+        let single_mean = present
+            .first()
+            .map_or(0.0, |(_, v)| v.iter().sum::<f64>() / v.len() as f64);
+        return FeatureSeparationRow {
+            measure: measure.to_owned(),
+            best_pair: "n/a".to_owned(),
+            class_low_mean: single_mean,
+            class_high_mean: single_mean,
+            threshold: None,
+            margin: 0.0,
+            separates: false,
+        };
+    }
+
+    // Prefer reporting `illustration` vs `photo` when both are present so photo/drawing separation
+    // is always explicit; otherwise pick the widest separated pair across all classes.
+    let pairs: Vec<(usize, usize)> = if let (Some(i), Some(p)) = (
+        present
+            .iter()
+            .position(|(k, _)| *k == ImageKind::Illustration),
+        present.iter().position(|(k, _)| *k == ImageKind::Photo),
+    ) {
+        vec![(i, p)]
+    } else {
+        let mut all = Vec::new();
+        for a in 0..present.len() {
+            for b in (a + 1)..present.len() {
+                all.push((a, b));
+            }
+        }
+        all
+    };
+
+    let mut best: Option<FeatureSeparationRow> = None;
+    for (a, b) in pairs {
+        let (ka, va) = present[a];
+        let (kb, vb) = present[b];
+        let ma = va.iter().sum::<f64>() / va.len() as f64;
+        let mb = vb.iter().sum::<f64>() / vb.len() as f64;
+        let vara = va.iter().map(|x| (x - ma).powi(2)).sum::<f64>() / va.len() as f64;
+        let varb = vb.iter().map(|x| (x - mb).powi(2)).sum::<f64>() / vb.len() as f64;
+        let pooled_sd = (0.5 * (vara + varb)).sqrt().max(1e-6);
+
+        let (low_k, low_v, low_m, high_k, high_v, high_m) = if ma <= mb {
+            (ka, va, ma, kb, vb, mb)
+        } else {
+            (kb, vb, mb, ka, va, ma)
+        };
+        let low_max = low_v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let high_min = high_v.iter().copied().fold(f64::INFINITY, f64::min);
+        let raw_gap = high_min - low_max;
+        let cohen_d = (high_m - low_m) / pooled_sd;
+        let margin = if raw_gap > 0.0 {
+            cohen_d.max(raw_gap / pooled_sd)
+        } else {
+            (raw_gap / pooled_sd).min(cohen_d * 0.25)
+        };
+        let row = FeatureSeparationRow {
+            measure: measure.to_owned(),
+            best_pair: format!("{} vs {}", low_k.as_str(), high_k.as_str()),
+            class_low_mean: low_m,
+            class_high_mean: high_m,
+            threshold: Some(0.5 * (low_m + high_m)),
+            margin,
+            separates: raw_gap > 0.0 || cohen_d >= 1.2,
+        };
+        let replace = best.as_ref().is_none_or(|prev| row.margin > prev.margin);
+        if replace {
+            best = Some(row);
+        }
+    }
+
+    best.expect("at least 2 classes exist")
+}
+
+/// Evaluates all current and candidate features across the full dataset, and runs strict
+/// train-fit / held-out-test ablation on candidate photo-vs-illustration features.
+pub fn analyze_features_and_ablation(
+    all: &[PreparedImage],
+    train: &[PreparedImage],
+    test: &[PreparedImage],
+    tuned: &AnalyzeThresholds,
+) -> (Vec<FeatureSeparationRow>, Vec<CandidateEvaluation>) {
+    let mut feats_by_path: BTreeMap<&str, CandidateFeatures> = BTreeMap::new();
+    for item in all {
+        feats_by_path.insert(
+            item.relative_path.as_str(),
+            measure_candidate_features(&item.image, tuned),
+        );
+    }
+
+    let core_measures = [
+        "noise_level",
+        "flat_block_ratio",
+        "soft_gradient_ratio",
+        "jpeg_blockiness",
+        "edge_density",
+        "color_entropy",
+    ];
+    let candidate_measures = [
+        "hf_energy_ratio",
+        "local_texture_entropy",
+        "gradient_curvature",
+        "tone_diversity",
+        "edge_regularity",
+    ];
+
+    let mut separation_table = Vec::new();
+    for measure in core_measures.into_iter().chain(candidate_measures) {
+        let mut by_class: BTreeMap<ImageKind, Vec<f64>> = BTreeMap::new();
+        for item in all {
+            let f = &feats_by_path[item.relative_path.as_str()];
+            by_class
+                .entry(item.expected)
+                .or_default()
+                .push(feature_value(item, f, measure));
+        }
+        separation_table.push(best_pair_separation(&by_class, measure));
+    }
+
+    let is_pi = |k: ImageKind| matches!(k, ImageKind::Photo | ImageKind::Illustration);
+    let total_photo = all
+        .iter()
+        .filter(|x| x.expected == ImageKind::Photo)
+        .count();
+    let total_illus = all
+        .iter()
+        .filter(|x| x.expected == ImageKind::Illustration)
+        .count();
+    let train_pi: Vec<&PreparedImage> = train.iter().filter(|x| is_pi(x.expected)).collect();
+    let test_pi: Vec<&PreparedImage> = test.iter().filter(|x| is_pi(x.expected)).collect();
+
+    let enough_data = total_photo >= MIN_CLASS_FOR_CALIBRATION
+        && total_illus >= MIN_CLASS_FOR_CALIBRATION
+        && train_pi.iter().any(|x| x.expected == ImageKind::Photo)
+        && train_pi
+            .iter()
+            .any(|x| x.expected == ImageKind::Illustration)
+        && test_pi.iter().any(|x| x.expected == ImageKind::Photo)
+        && test_pi
+            .iter()
+            .any(|x| x.expected == ImageKind::Illustration);
+
+    let baseline_train_acc = if train_pi.is_empty() {
+        0.0
+    } else {
+        train_pi
+            .iter()
+            .filter(|x| classify_with(x.stats.clone(), tuned).kind == x.expected)
+            .count() as f64
+            / train_pi.len() as f64
+    };
+    let baseline_test_acc = if test_pi.is_empty() {
+        0.0
+    } else {
+        test_pi
+            .iter()
+            .filter(|x| classify_with(x.stats.clone(), tuned).kind == x.expected)
+            .count() as f64
+            / test_pi.len() as f64
+    };
+
+    let candidate_evaluations = candidate_measures
+        .into_iter()
+        .map(|measure| {
+            if !enough_data {
+                return CandidateEvaluation {
+                    measure: measure.to_owned(),
+                    kept: false,
+                    discard_reason: Some(CandidateDiscardReason::InsufficientTestSamples),
+                    train_accuracy_delta_pp: 0.0,
+                    test_accuracy_delta_pp: 0.0,
+                    threshold_on_train: None,
+                };
+            }
+
+            // Pick midpoint threshold strictly from train mean of photo vs illustration and test
+            // directional override on train first.
+            let mut train_photo_vals = Vec::new();
+            let mut train_illus_vals = Vec::new();
+            for x in &train_pi {
+                let v = feature_value(x, &feats_by_path[x.relative_path.as_str()], measure);
+                if x.expected == ImageKind::Photo {
+                    train_photo_vals.push(v);
+                } else {
+                    train_illus_vals.push(v);
+                }
+            }
+            let mp = train_photo_vals.iter().sum::<f64>() / train_photo_vals.len() as f64;
+            let mi = train_illus_vals.iter().sum::<f64>() / train_illus_vals.len() as f64;
+            let thr = 0.5 * (mp + mi);
+            let photo_is_high = mp >= mi;
+
+            let eval_with_cue = |subset: &[&PreparedImage]| -> f64 {
+                let hits = subset
+                    .iter()
+                    .filter(|x| {
+                        let base = classify_with(x.stats.clone(), tuned);
+                        let top2_pi = matches!(
+                            base.candidates.first().map(|c| c.kind),
+                            Some(ImageKind::Photo | ImageKind::Illustration)
+                        );
+                        let pred = if top2_pi
+                            && (base.kind == ImageKind::Uncertain || is_pi(base.kind))
+                        {
+                            let v =
+                                feature_value(x, &feats_by_path[x.relative_path.as_str()], measure);
+                            let votes_photo = if photo_is_high { v >= thr } else { v <= thr };
+                            if votes_photo {
+                                ImageKind::Photo
+                            } else {
+                                ImageKind::Illustration
+                            }
+                        } else {
+                            base.kind
+                        };
+                        pred == x.expected
+                    })
+                    .count();
+                hits as f64 / subset.len() as f64
+            };
+
+            let train_with = eval_with_cue(&train_pi);
+            let test_with = eval_with_cue(&test_pi);
+            let train_delta_pp = (train_with - baseline_train_acc) * 100.0;
+            let test_delta_pp = (test_with - baseline_test_acc) * 100.0;
+
+            let (kept, discard_reason) = if test_delta_pp > 1e-6 {
+                (true, None)
+            } else if test_delta_pp < -1e-6 {
+                (false, Some(CandidateDiscardReason::DegradedTestAccuracy))
+            } else {
+                (false, Some(CandidateDiscardReason::NoTestImprovement))
+            };
+
+            CandidateEvaluation {
+                measure: measure.to_owned(),
+                kept,
+                discard_reason,
+                train_accuracy_delta_pp: train_delta_pp,
+                test_accuracy_delta_pp: test_delta_pp,
+                threshold_on_train: Some(thr),
+            }
+        })
+        .collect();
+
+    (separation_table, candidate_evaluations)
+}
+
 /// End-to-end outcome of calibrating on a folder dataset.
 #[derive(Debug, Clone, Serialize)]
 pub struct FolderCalibrationResult {
@@ -1696,10 +2302,12 @@ pub struct FolderCalibrationResult {
     pub test_report: CalibrationReport,
     pub per_class_test: Vec<ClassPrecisionRecall>,
     pub robustness: Vec<RobustnessVariantResult>,
+    pub separation_table: Vec<FeatureSeparationRow>,
+    pub candidate_features: Vec<CandidateEvaluation>,
 }
 
 /// Runs deterministic 70/30 split, optimizes thresholds ONLY on train, and evaluates ONLY on test
-/// (including per-class precision/recall and robustness drops).
+/// (including per-class precision/recall, robustness drops, and feature separation/ablation).
 pub fn calibrate_prepared_dataset(
     items: &[PreparedImage],
     initial: &AnalyzeThresholds,
@@ -1745,6 +2353,8 @@ pub fn calibrate_prepared_dataset(
     let per_class_test = per_class_metrics(&test_report);
     let robustness = evaluate_test_robustness(&split.test, &tuned, test_report.accuracy);
     let threshold_changes = diff_thresholds(initial, &tuned);
+    let (separation_table, candidate_features) =
+        analyze_features_and_ablation(items, &split.train, &split.test, &tuned);
 
     FolderCalibrationResult {
         split_summary: split.summary,
@@ -1762,6 +2372,8 @@ pub fn calibrate_prepared_dataset(
         test_report,
         per_class_test,
         robustness,
+        separation_table,
+        candidate_features,
     }
 }
 
@@ -2169,5 +2781,38 @@ mod tests {
             .unwrap();
         assert_eq!(logo_m.precision, Some(1.0));
         assert_eq!(logo_m.recall, Some(1.0));
+    }
+
+    #[test]
+    fn candidate_features_and_ablation_discard_unverified_when_test_insufficient() {
+        let th = AnalyzeThresholds::default();
+        let photo_f = measure_candidate_features(&make_synth_photo(1), &th);
+        let logo_f = measure_candidate_features(&make_synth_logo(1), &th);
+        assert!(photo_f.tone_diversity > logo_f.tone_diversity);
+        assert!(photo_f.local_texture_entropy > logo_f.local_texture_entropy);
+
+        // With < 5 images per class in photo & illustration, every experimental cue must be
+        // discarded (`InsufficientTestSamples`) instead of promoted without real test proof.
+        let mut tiny_items = Vec::new();
+        for i in 0u32..3 {
+            tiny_items.push(make_prepared(
+                &format!("photo/p{i}.png"),
+                ImageKind::Photo,
+                make_synth_photo(u64::from(i)),
+                &th,
+            ));
+            tiny_items.push(make_prepared(
+                &format!("illustration/a{i}.png"),
+                ImageKind::Illustration,
+                make_synth_logo(i),
+                &th,
+            ));
+        }
+        let tiny_res = calibrate_prepared_dataset(&tiny_items, &th);
+        assert_eq!(tiny_res.separation_table.len(), 11);
+        assert_eq!(tiny_res.candidate_features.len(), 5);
+        assert!(tiny_res.candidate_features.iter().all(|c| {
+            !c.kept && c.discard_reason == Some(CandidateDiscardReason::InsufficientTestSamples)
+        }));
     }
 }

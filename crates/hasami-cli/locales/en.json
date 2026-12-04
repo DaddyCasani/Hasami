@@ -262,5 +262,19 @@
   "calibrate.robustness_title": "Robustness on TEST set (vs {baseline} % test baseline):",
   "calibrate.robustness_row": "{variant}: {correct}/{total} ({percent} %, drop {drop} pp)",
   "calibrate.wrote_thresholds": "Saved calibrated thresholds to `{path}` (use with `hasami analyze --thresholds {path}`).",
-  "calibrate.err_write_thresholds": "Could not write calibrated thresholds to `{path}`."
+  "calibrate.err_write_thresholds": "Could not write calibrated thresholds to `{path}`.",
+  "calibrate.sep_title": "Measure separation across the full dataset:",
+  "calibrate.sep_header_measure": "Measure",
+  "calibrate.sep_header_pair": "Classes",
+  "calibrate.sep_header_means": "Means",
+  "calibrate.sep_header_margin": "Margin",
+  "calibrate.sep_header_status": "Status",
+  "calibrate.sep_yes": "separates",
+  "calibrate.sep_no": "overlaps",
+  "calibrate.cand_title": "Candidate photo-vs-illustration measures (kept only if TEST accuracy improves):",
+  "calibrate.cand_kept": "{measure}: KEPT (test delta {test_delta} pp, train delta {train_delta} pp, thr {thr})",
+  "calibrate.cand_discarded": "{measure}: DISCARDED — {reason} (test delta {test_delta} pp, train delta {train_delta} pp)",
+  "calibrate.cand_reason_insufficient": "fewer than 5 labeled images in photo/illustration to validate held-out improvement",
+  "calibrate.cand_reason_no_gain": "did not improve held-out TEST accuracy",
+  "calibrate.cand_reason_degraded": "reduced held-out TEST accuracy"
 }

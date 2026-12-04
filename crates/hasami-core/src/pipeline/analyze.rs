@@ -76,6 +76,11 @@ pub struct AnalyzeThresholds {
     pub evidence_weight_soft: f64,
     /// `jpeg_blockiness` at or above this means the file was JPEG compressed.
     pub jpeg_blockiness_min: f64,
+    /// Below `photo_min_noise`, photo-vs-illustration verdicts with fewer flat blocks than this
+    /// and soft gradients at or above `clean_ambiguous_min_soft` fall back to `uncertain` instead
+    /// of guessing between a clean/recompressed photo and a painterly illustration.
+    pub clean_ambiguous_max_flat: f64,
+    pub clean_ambiguous_min_soft: f64,
 
     // --- No photographic look (required of logos and flat illustrations) ------------------
     /// Share of smooth (gradient or texture) blocks.
@@ -164,6 +169,8 @@ impl Default for AnalyzeThresholds {
             evidence_weight_noise: 1.0,
             evidence_weight_soft: 1.0,
             jpeg_blockiness_min: 1.25,
+            clean_ambiguous_max_flat: 0.25,
+            clean_ambiguous_min_soft: 0.40,
             photo_min_smooth_blocks: 0.20,
             photo_min_entropy: 6.5,
             noisy_sigma: 2.5,
@@ -1429,15 +1436,29 @@ pub fn classify_with(stats: ImageStats, th: &AnalyzeThresholds) -> Analysis {
         .map(|&i| candidate(CLASS_ORDER[i], scores.effective[i]))
         .collect();
     let ev = scores.evidence;
+    let pair = (CLASS_ORDER[first], CLASS_ORDER[second]);
+    let photo_vs_drawing = matches!(
+        pair,
+        (ImageKind::Photo, ImageKind::Illustration) | (ImageKind::Illustration, ImageKind::Photo)
+    );
+    // Clean, well-lit, or JPEG-smoothed photographs overlap with painterly illustrations when
+    // grain is below `photo_min_noise`, flat blocks stay below `clean_ambiguous_max_flat`, and
+    // continuous gradients are neither minimal nor near-100%-ramp with zero flat blocks. Return
+    // honest `uncertain` instead of forcing a confident guess on insufficient evidence.
+    let extreme_pure_photo_ramp = s.flat_block_ratio <= 0.02 && s.soft_gradient_ratio >= 0.85;
+    let clean_photo_ambiguous = !tiny
+        && photo_vs_drawing
+        && s.noise_level < th.photo_min_noise
+        && s.edge_density < th.photo_min_edge_density
+        && s.flat_block_ratio < th.clean_ambiguous_max_flat
+        && s.soft_gradient_ratio >= th.clean_ambiguous_min_soft
+        && !extreme_pure_photo_ramp;
 
     // --- No clear winner --------------------------------------------------------------------
-    if scores.effective[first] < 0.0 || confidence < th.uncertain_below {
-        let pair = (CLASS_ORDER[first], CLASS_ORDER[second]);
-        let photo_vs_drawing = matches!(
-            pair,
-            (ImageKind::Photo, ImageKind::Illustration)
-                | (ImageKind::Illustration, ImageKind::Photo)
-        );
+    if scores.effective[first] < 0.0 || confidence < th.uncertain_below || clean_photo_ambiguous {
+        if clean_photo_ambiguous && confidence >= th.uncertain_below {
+            confidence = (th.uncertain_below - 0.01).max(0.5);
+        }
         if photo_vs_drawing {
             reasons.add(
                 "mixed_signals",
@@ -2174,5 +2195,43 @@ mod tests {
         let c = analyze(&illus);
         assert_eq!(c.kind, ImageKind::FlatIllustration);
         assert!(c.cut_hints.iter().any(|h| h.code == "compare_anime_models"));
+    }
+
+    #[test]
+    fn clean_low_noise_photo_vs_illustration_overlap_is_honestly_uncertain() {
+        // Simulated clean / denoised studio photo with smooth bokeh (14% flat blocks, low noise
+        // 0.5, 65% soft gradients) must return `uncertain` with photo & illustration candidates,
+        // instead of forcing `illustration` at high confidence.
+        let base = compute_stats(&gradient(256, 256));
+        let clean_bokeh_photo = ImageStats {
+            flat_block_ratio: 0.14,
+            smooth_block_ratio: 0.80,
+            busy_block_ratio: 0.06,
+            soft_gradient_ratio: 0.65,
+            noise_level: 0.5,
+            edge_density: 0.04,
+            jpeg_blockiness: 1.0,
+            ..base.clone()
+        };
+        let a = classify(clean_bokeh_photo);
+        assert_eq!(a.kind, ImageKind::Uncertain);
+        assert!(a.confidence < AnalyzeThresholds::default().uncertain_below);
+        assert!(a.reasons.iter().any(|r| r.code == "mixed_signals"));
+        let top2: Vec<ImageKind> = a.candidates.iter().take(2).map(|c| c.kind).collect();
+        assert!(top2.contains(&ImageKind::Photo));
+        assert!(top2.contains(&ImageKind::Illustration));
+
+        // Clear flat-block drawing (55% flat, 18% soft) must remain `illustration`.
+        let clear_cel_art = ImageStats {
+            flat_block_ratio: 0.55,
+            smooth_block_ratio: 0.30,
+            busy_block_ratio: 0.15,
+            soft_gradient_ratio: 0.18,
+            noise_level: 0.4,
+            edge_density: 0.03,
+            jpeg_blockiness: 1.0,
+            ..base
+        };
+        assert_eq!(classify(clear_cel_art).kind, ImageKind::Illustration);
     }
 }

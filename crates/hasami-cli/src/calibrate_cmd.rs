@@ -9,11 +9,11 @@ use hasami_core::pipeline::analyze::{
     AnalyzeThresholds, ImageKind, analyze_with, compute_stats_with,
 };
 use hasami_core::pipeline::calibration::{
-    CalibrationReport, ClassSplitSummary, FolderCalibrationResult, LabelError, LabelProblem,
-    MIN_CLASS_FOR_CALIBRATION, MIN_CLASS_FOR_RELIABLE_SPLIT, MIN_IMAGES_PER_CLASS, Miss,
-    PreparedImage, RejectionReason, Sample, SourcesAuditReport, audit_calibration_sources,
-    calibrate_prepared_dataset, evaluate, matrix_columns, parse_labels, publish_cc0_fixtures,
-    scan_calibration_folder,
+    CalibrationReport, CandidateDiscardReason, ClassSplitSummary, FolderCalibrationResult,
+    LabelError, LabelProblem, MIN_CLASS_FOR_CALIBRATION, MIN_CLASS_FOR_RELIABLE_SPLIT,
+    MIN_IMAGES_PER_CLASS, Miss, PreparedImage, RejectionReason, Sample, SourcesAuditReport,
+    audit_calibration_sources, calibrate_prepared_dataset, evaluate, matrix_columns, parse_labels,
+    publish_cc0_fixtures, scan_calibration_folder,
 };
 
 use crate::analyze_cmd::kind_label;
@@ -371,6 +371,75 @@ fn print_folder_calibration(
                     drop = format!("{:+.1}", row.drop_pp)
                 )
             );
+        }
+    }
+
+    if !res.separation_table.is_empty() {
+        println!();
+        println!("{}", t!("calibrate.sep_title"));
+        println!(
+            "  {:<23} {:<24} {:<16} {:>7} {:<10}",
+            t!("calibrate.sep_header_measure"),
+            t!("calibrate.sep_header_pair"),
+            t!("calibrate.sep_header_means"),
+            t!("calibrate.sep_header_margin"),
+            t!("calibrate.sep_header_status")
+        );
+        for row in &res.separation_table {
+            let means = format!("{:.2} / {:.2}", row.class_low_mean, row.class_high_mean);
+            let status = if row.separates {
+                t!("calibrate.sep_yes")
+            } else {
+                t!("calibrate.sep_no")
+            };
+            println!(
+                "  {:<23} {:<24} {:<16} {:>+7.2} {:<10}",
+                row.measure, row.best_pair, means, row.margin, status
+            );
+        }
+    }
+
+    if !res.candidate_features.is_empty() {
+        println!();
+        println!("{}", t!("calibrate.cand_title"));
+        for c in &res.candidate_features {
+            if c.kept {
+                let thr = c
+                    .threshold_on_train
+                    .map_or_else(|| t!("calibrate.na"), |v| format!("{v:.3}"));
+                println!(
+                    "  - {}",
+                    t!(
+                        "calibrate.cand_kept",
+                        measure = c.measure,
+                        test_delta = format!("{:+.1}", c.test_accuracy_delta_pp),
+                        train_delta = format!("{:+.1}", c.train_accuracy_delta_pp),
+                        thr = thr
+                    )
+                );
+            } else {
+                let reason = match c.discard_reason {
+                    Some(CandidateDiscardReason::InsufficientTestSamples) | None => {
+                        t!("calibrate.cand_reason_insufficient")
+                    }
+                    Some(CandidateDiscardReason::NoTestImprovement) => {
+                        t!("calibrate.cand_reason_no_gain")
+                    }
+                    Some(CandidateDiscardReason::DegradedTestAccuracy) => {
+                        t!("calibrate.cand_reason_degraded")
+                    }
+                };
+                println!(
+                    "  - {}",
+                    t!(
+                        "calibrate.cand_discarded",
+                        measure = c.measure,
+                        reason = reason,
+                        test_delta = format!("{:+.1}", c.test_accuracy_delta_pp),
+                        train_delta = format!("{:+.1}", c.train_accuracy_delta_pp)
+                    )
+                );
+            }
         }
     }
 

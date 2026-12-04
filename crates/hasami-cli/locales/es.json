@@ -262,5 +262,19 @@
   "calibrate.robustness_title": "Robustez sobre el conjunto de PRUEBA (frente al {baseline} % base):",
   "calibrate.robustness_row": "{variant}: {correct}/{total} ({percent} %, caída {drop} pp)",
   "calibrate.wrote_thresholds": "Umbrales calibrados guardados en `{path}` (úsalos con `hasami analyze --thresholds {path}`).",
-  "calibrate.err_write_thresholds": "No se pudieron guardar los umbrales calibrados en `{path}`."
+  "calibrate.err_write_thresholds": "No se pudieron guardar los umbrales calibrados en `{path}`.",
+  "calibrate.sep_title": "Separación de medidas sobre el conjunto completo:",
+  "calibrate.sep_header_measure": "Medida",
+  "calibrate.sep_header_pair": "Clases",
+  "calibrate.sep_header_means": "Medias",
+  "calibrate.sep_header_margin": "Margen",
+  "calibrate.sep_header_status": "Estado",
+  "calibrate.sep_yes": "separa",
+  "calibrate.sep_no": "se solapa",
+  "calibrate.cand_title": "Medidas candidatas foto vs ilustración (solo se conservan si mejoran PRUEBA):",
+  "calibrate.cand_kept": "{measure}: CONSERVADA (delta prueba {test_delta} pp, ajuste {train_delta} pp, umbral {thr})",
+  "calibrate.cand_discarded": "{measure}: DESCARTADA — {reason} (delta prueba {test_delta} pp, ajuste {train_delta} pp)",
+  "calibrate.cand_reason_insufficient": "menos de 5 imágenes etiquetadas en photo/illustration para validar mejora real en prueba",
+  "calibrate.cand_reason_no_gain": "no mejoró la exactitud en el conjunto de PRUEBA",
+  "calibrate.cand_reason_degraded": "empeoró la exactitud en el conjunto de PRUEBA"
 }
