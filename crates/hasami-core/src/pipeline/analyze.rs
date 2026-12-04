@@ -147,6 +147,16 @@ pub struct AnalyzeThresholds {
     pub low_contrast_max_dist: f64,
     /// Minimum share of visible pixels in that dark low-contrast zone to flag `low_contrast_subject`.
     pub low_contrast_min_ratio: f64,
+
+    // --- Mixed-content detection (tile voting) --------------------------------------------
+    /// Tile grid dimension (`mixed_tile_grid x mixed_tile_grid`, default `3`).
+    pub mixed_tile_grid: u32,
+    /// Minimum pixel width/height per tile before mixed-content tiling runs.
+    pub mixed_min_tile_side: u32,
+    /// Minimum tile confidence required for a tile to cast a vote.
+    pub mixed_min_tile_confidence: f64,
+    /// Minimum minority vote share across informative tiles to trigger `mixed_content` (`uncertain`).
+    pub mixed_disagreement_threshold: f64,
 }
 
 impl Default for AnalyzeThresholds {
@@ -206,6 +216,10 @@ impl Default for AnalyzeThresholds {
             low_contrast_min_dist: 0.03,
             low_contrast_max_dist: 0.22,
             low_contrast_min_ratio: 0.08,
+            mixed_tile_grid: 3,
+            mixed_min_tile_side: 64,
+            mixed_min_tile_confidence: 0.62,
+            mixed_disagreement_threshold: 0.25,
         }
     }
 }
@@ -342,7 +356,7 @@ pub struct ImageStats {
 }
 
 /// Every reason code [`analyze`] can emit (front ends localize by these).
-pub const REASON_CODES: [&str; 17] = [
+pub const REASON_CODES: [&str; 18] = [
     "empty",
     "single_color",
     "tiny",
@@ -359,6 +373,7 @@ pub const REASON_CODES: [&str; 17] = [
     "noise",
     "photo_not_vectorizable",
     "mixed_signals",
+    "mixed_content",
     "close_call",
 ];
 
@@ -1311,6 +1326,126 @@ fn build_cut_hints(
     hints
 }
 
+/// Detects strongly conflicting photographic vs vectorizable regions across a `grid x grid`
+/// tiling of the image and overrides the verdict to `uncertain` with reason `mixed_content`.
+fn detect_mixed_content(img: &RgbaImage, th: &AnalyzeThresholds, analysis: &mut Analysis) {
+    let grid = th.mixed_tile_grid;
+    if th.uncertain_below <= 0.0 || grid < 2 || th.mixed_disagreement_threshold >= 1.0 {
+        return;
+    }
+    let (w, h) = (img.width(), img.height());
+    if w / grid < th.mixed_min_tile_side || h / grid < th.mixed_min_tile_side {
+        return;
+    }
+    if analysis
+        .reasons
+        .iter()
+        .any(|r| r.code == "empty" || r.code == "single_color")
+    {
+        return;
+    }
+
+    let mut photo_tiles = 0usize;
+    let mut drawing_tiles = 0usize;
+    let mut drawing_counts: BTreeMap<ImageKind, usize> = BTreeMap::new();
+    let mut min_noise = f64::INFINITY;
+    let mut max_noise = f64::NEG_INFINITY;
+    let mut min_busy = f64::INFINITY;
+    let mut max_busy = f64::NEG_INFINITY;
+
+    for ty in 0..grid {
+        for tx in 0..grid {
+            let x0 = tx * w / grid;
+            let x1 = (tx + 1) * w / grid;
+            let y0 = ty * h / grid;
+            let y1 = (ty + 1) * h / grid;
+            let tile = image::imageops::crop_imm(img, x0, y0, x1 - x0, y1 - y0).to_image();
+            let tile_res = classify_with(compute_stats_with(&tile, th), th);
+            if tile_res
+                .reasons
+                .iter()
+                .any(|r| r.code == "empty" || r.code == "single_color")
+                || tile_res.stats.transparent_ratio >= 0.90
+                || tile_res.kind == ImageKind::Uncertain
+                || tile_res.confidence < th.mixed_min_tile_confidence
+            {
+                continue;
+            }
+            min_noise = min_noise.min(tile_res.stats.noise_level);
+            max_noise = max_noise.max(tile_res.stats.noise_level);
+            min_busy = min_busy.min(tile_res.stats.busy_block_ratio);
+            max_busy = max_busy.max(tile_res.stats.busy_block_ratio);
+            if tile_res.kind == ImageKind::Photo {
+                photo_tiles += 1;
+            } else {
+                drawing_tiles += 1;
+                *drawing_counts.entry(tile_res.kind).or_default() += 1;
+            }
+        }
+    }
+
+    let informative = photo_tiles + drawing_tiles;
+    let minority = photo_tiles.min(drawing_tiles);
+    let signal_contrast = (max_noise - min_noise) >= 1.5 || (max_busy - min_busy) >= 0.5;
+    if informative < 4 || minority < 2 || !signal_contrast {
+        return;
+    }
+    let disagreement = minority as f64 / informative as f64;
+    if disagreement <= th.mixed_disagreement_threshold {
+        return;
+    }
+
+    let was_uncertain = analysis.kind == ImageKind::Uncertain;
+    let top_drawing = drawing_counts
+        .into_iter()
+        .max_by_key(|&(_, count)| count)
+        .map_or(ImageKind::Illustration, |(kind, _)| kind);
+    analysis.kind = ImageKind::Uncertain;
+    analysis.vectorizable = true;
+    analysis.recommended_preset = None;
+    analysis.confidence = (th.uncertain_below - 0.05).max(0.50);
+
+    // Ensure the top two readings reflect the conflicting tile buckets (`photo` vs `top_drawing`).
+    let mut ordered = Vec::new();
+    let (first_kind, second_kind) = if photo_tiles >= drawing_tiles {
+        (ImageKind::Photo, top_drawing)
+    } else {
+        (top_drawing, ImageKind::Photo)
+    };
+    if let Some(c) = analysis.candidates.iter().find(|c| c.kind == first_kind) {
+        ordered.push(c.clone());
+    }
+    if let Some(c) = analysis.candidates.iter().find(|c| c.kind == second_kind) {
+        ordered.push(c.clone());
+    }
+    for c in &analysis.candidates {
+        if c.kind != first_kind && c.kind != second_kind {
+            ordered.push(c.clone());
+        }
+    }
+    analysis.candidates = ordered;
+
+    let mut values = BTreeMap::new();
+    values.insert("grid".to_owned(), f64::from(grid));
+    values.insert("photo_tiles".to_owned(), photo_tiles as f64);
+    values.insert("drawing_tiles".to_owned(), drawing_tiles as f64);
+    values.insert("disagreement".to_owned(), pct(disagreement));
+    let mixed_reason = Reason {
+        code: "mixed_content".to_owned(),
+        message: format!(
+            "Mixed content across {grid}x{grid} tiles ({photo_tiles} photo vs {drawing_tiles} vectorizable tiles, {:.1}% disagreement): review region by region before cutting or vectorizing.",
+            pct(disagreement)
+        ),
+        values,
+    };
+    if was_uncertain {
+        analysis.reasons.retain(|r| r.code != "mixed_content");
+        analysis.reasons.insert(0, mixed_reason);
+    } else {
+        analysis.reasons = vec![mixed_reason];
+    }
+}
+
 /// Analyzes an image: statistics plus the verdict.
 pub fn analyze(img: &RgbaImage) -> Analysis {
     analyze_with(img, &AnalyzeThresholds::default())
@@ -1319,6 +1454,7 @@ pub fn analyze(img: &RgbaImage) -> Analysis {
 /// [`analyze`] with explicit thresholds.
 pub fn analyze_with(img: &RgbaImage, th: &AnalyzeThresholds) -> Analysis {
     let mut analysis = classify_with(compute_stats_with(img, th), th);
+    detect_mixed_content(img, th, &mut analysis);
     let (solid, low_contrast) = measure_cut_profile(img, th);
     analysis.cut_hints = build_cut_hints(
         analysis.kind,
@@ -2233,5 +2369,69 @@ mod tests {
             ..base
         };
         assert_eq!(classify(clear_cel_art).kind, ImageKind::Illustration);
+    }
+
+    #[test]
+    fn half_photo_half_flat_drawing_is_uncertain_mixed_content() {
+        // Left half: smooth photograph-like gradient with noise; right half: flat logo drawing.
+        let (w, h) = (384, 384);
+        let mut mixed = solid(w, h, WHITE);
+        let mut rng = Rng(42);
+        for y in 0..h {
+            for x in 0..(w / 2) {
+                let fx = f64::from(x) / f64::from(w);
+                let fy = f64::from(y) / f64::from(h);
+                let n = (rng.next() % 17) as i32 - 8;
+                let r = ((128.0 + 90.0 * (fx * 9.0).sin()) as i32 + n).clamp(0, 255) as u8;
+                let g = ((128.0 + 90.0 * (fy * 11.0).cos()) as i32 + n).clamp(0, 255) as u8;
+                let b = ((128.0 + 90.0 * ((fx + fy) * 7.0).sin()) as i32 + n).clamp(0, 255) as u8;
+                mixed.put_pixel(x, y, Rgba([r, g, b, 255]));
+            }
+        }
+        // Paint crisp multi-color flat shapes on the right half (like a vector/flat drawing).
+        let flat_palette = [
+            Rgba([220, 40, 40, 255]),
+            Rgba([30, 90, 200, 255]),
+            Rgba([250, 200, 30, 255]),
+            Rgba([50, 150, 90, 255]),
+            Rgba([140, 70, 180, 255]),
+        ];
+        for y in 0..h {
+            for x in (w / 2)..w {
+                let band = ((x - w / 2) / 37 + (y / 53) * 2) as usize % flat_palette.len();
+                mixed.put_pixel(x, y, flat_palette[band]);
+            }
+        }
+        paint(&mut mixed, Rgba([220, 40, 40, 255]), |x, y| {
+            (x - 288.0).powi(2) + (y - 120.0).powi(2) < 42.0 * 42.0
+        });
+
+        let a = analyze(&mixed);
+        assert_eq!(a.kind, ImageKind::Uncertain, "{:#?}", a.reasons);
+        assert!(a.vectorizable);
+        assert!(a.reasons.iter().any(|r| r.code == "mixed_content"));
+        let msg = a
+            .reasons
+            .iter()
+            .find(|r| r.code == "mixed_content")
+            .unwrap()
+            .message
+            .to_ascii_lowercase();
+        assert!(msg.contains("mixed content"), "{msg}");
+        assert!(msg.contains("region by region"), "{msg}");
+
+        // Setting the disagreement threshold above 100% disables the mixed-content override cleanly.
+        let no_mixed = AnalyzeThresholds {
+            mixed_disagreement_threshold: 1.0,
+            ..AnalyzeThresholds::default()
+        };
+        let without_override = analyze_with(&mixed, &no_mixed);
+        assert!(
+            !without_override
+                .reasons
+                .iter()
+                .any(|r| r.code == "mixed_content")
+        );
+        assert_ne!(without_override.kind, ImageKind::Uncertain);
     }
 }

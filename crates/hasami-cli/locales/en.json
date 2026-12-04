@@ -165,6 +165,7 @@
   "analyze.reason.illustration_regions": "Defined regions: {flat_block_ratio} % flat areas, little grain (noise {noise_level}) and {soft_gradient_ratio} % soft gradients, the profile of a drawing or a digital painting.",
   "analyze.reason.illustration_heavy_svg": "Tracing keeps the shading as flat color layers, so the SVG will be large; {min_colors} to {max_colors} colors work best.",
   "analyze.reason.mixed_signals": "Mixed signals ({flat_block_ratio} % flat areas, noise {noise_level}, {soft_gradient_ratio} % soft gradients): some are typical of photographs and some of drawings.",
+  "analyze.reason.mixed_content": "Mixed content across {grid}x{grid} tiles ({photo_tiles} photo vs {drawing_tiles} vectorizable tiles, {disagreement} % disagreement): review region by region before cutting or vectorizing.",
   "analyze.reason.close_call": "The image fits two kinds almost equally well: {first} and {second}.",
   "analyze.reason.noise": "Fine noise or grain is present (estimated sigma {noise_level} levels).",
   "analyze.reason.photo_not_vectorizable": "Tracing this kind of image gives a huge SVG that looks worse than the original; a raster format (WebP or AVIF) is the better output.",

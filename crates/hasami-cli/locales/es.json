@@ -165,6 +165,7 @@
   "analyze.reason.illustration_regions": "Regiones definidas: {flat_block_ratio} % de zonas planas, poco grano (ruido {noise_level}) y {soft_gradient_ratio} % de degradados suaves, el perfil de un dibujo o de una pintura digital.",
   "analyze.reason.illustration_heavy_svg": "Vectorizar conserva el sombreado como capas de color plano, así que el SVG será grande; van mejor entre {min_colors} y {max_colors} colores.",
   "analyze.reason.mixed_signals": "Señales mezcladas ({flat_block_ratio} % de zonas planas, ruido {noise_level}, {soft_gradient_ratio} % de degradados suaves): unas son típicas de fotografías y otras de dibujos.",
+  "analyze.reason.mixed_content": "Contenido mixto en cuadrícula {grid}x{grid} ({photo_tiles} teselas de foto frente a {drawing_tiles} vectorizables, {disagreement} % de discrepancia): revisa región por región antes de recortar o vectorizar.",
   "analyze.reason.close_call": "La imagen encaja casi igual con dos tipos: {first} y {second}.",
   "analyze.reason.noise": "Hay ruido o grano fino (sigma estimada {noise_level} niveles).",
   "analyze.reason.photo_not_vectorizable": "Vectorizar este tipo de imagen da un SVG enorme que se ve peor que el original; un formato ráster (WebP o AVIF) es la mejor salida.",

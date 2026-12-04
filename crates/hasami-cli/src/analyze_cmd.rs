@@ -163,6 +163,13 @@ pub fn reason_text(reason: &Reason, analysis: &Analysis) -> String {
             noise_level = v("noise_level"),
             soft_gradient_ratio = v("soft_gradient_ratio")
         ),
+        "mixed_content" => t!(
+            "analyze.reason.mixed_content",
+            grid = v("grid"),
+            photo_tiles = v("photo_tiles"),
+            drawing_tiles = v("drawing_tiles"),
+            disagreement = v("disagreement")
+        ),
         "close_call" => t!(
             "analyze.reason.close_call",
             first = candidate(0),
