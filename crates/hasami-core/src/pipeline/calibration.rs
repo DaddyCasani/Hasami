@@ -2092,7 +2092,7 @@ fn best_pair_separation(
         let margin = if raw_gap > 0.0 {
             cohen_d.max(raw_gap / pooled_sd)
         } else {
-            (raw_gap / pooled_sd).min(cohen_d * 0.25)
+            (raw_gap / pooled_sd).min(0.0)
         };
         let row = FeatureSeparationRow {
             measure: measure.to_owned(),
@@ -2101,7 +2101,7 @@ fn best_pair_separation(
             class_high_mean: high_m,
             threshold: Some(0.5 * (low_m + high_m)),
             margin,
-            separates: raw_gap > 0.0 || cohen_d >= 1.2,
+            separates: margin > 0.0,
         };
         let replace = best.as_ref().is_none_or(|prev| row.margin > prev.margin);
         if replace {
