@@ -1,18 +1,195 @@
 //! `hasami analyze <folder> --labels <csv>`: checks `analyze` against images a person has labeled.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use clap::Args;
 use hasami_core::pipeline::analyze::{AnalyzeThresholds, ImageKind, analyze_with};
 use hasami_core::pipeline::calibration::{
-    CalibrationReport, LabelError, LabelProblem, MIN_IMAGES_PER_CLASS, Miss, Sample, evaluate,
-    matrix_columns, parse_labels,
+    CalibrationReport, LabelError, LabelProblem, MIN_IMAGES_PER_CLASS, Miss, RejectionReason,
+    Sample, SourcesAuditReport, audit_calibration_sources, evaluate, matrix_columns, parse_labels,
+    publish_cc0_fixtures,
 };
 
 use crate::analyze_cmd::kind_label;
 use crate::i18n::t;
 use crate::{is_supported_input, load_image};
+
+/// CLI arguments for `hasami calibrate <FOLDER>`.
+#[derive(Debug, Args)]
+pub struct CalibrateArgs {
+    /// Root folder with one subfolder per class (`logo`, `flat`, `lineart`, `pixelart`,
+    /// `illustration`, `photo`).
+    pub folder: PathBuf,
+
+    /// Audit `SOURCES.md` files: list publishable CC0/Public-Domain images, local-only images, and
+    /// reject any image lacking declared license metadata.
+    #[arg(long)]
+    pub check_sources: bool,
+
+    /// Copy verified CC0/Public-Domain images from `<folder>` into `DIR` (typically
+    /// `tests/fixtures/real`) and write `LICENSES.md`. Fails if any image lacks declared license
+    /// metadata.
+    #[arg(long, value_name = "DIR")]
+    pub publish_fixtures: Option<PathBuf>,
+
+    /// Print the result as JSON (English keys).
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Runs `hasami calibrate <FOLDER>`.
+pub fn run_command(args: CalibrateArgs) -> Result<()> {
+    if !args.folder.is_dir() {
+        bail!(t!("calibrate.err_not_dir", path = args.folder.display()));
+    }
+
+    if let Some(dest) = &args.publish_fixtures {
+        let audit = audit_calibration_sources(&args.folder)?;
+        let report = publish_cc0_fixtures(&args.folder, dest).map_err(|e| {
+            anyhow::anyhow!(t!(
+                "calibrate.err_publish_failed",
+                dest = dest.display(),
+                error = e
+            ))
+        })?;
+        if args.json {
+            let value = serde_json::json!({
+                "folder": args.folder.display().to_string(),
+                "destination": dest.display().to_string(),
+                "published": report,
+                "audit": audit,
+            });
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        } else {
+            print_sources_audit(&args.folder, &audit);
+            println!(
+                "{}",
+                t!(
+                    "calibrate.published_ok",
+                    count = report.copied,
+                    dest = dest.display(),
+                    licenses = report.licenses_file.display()
+                )
+            );
+        }
+        return Ok(());
+    }
+
+    let _ = args.check_sources;
+    let audit = audit_calibration_sources(&args.folder)?;
+    if args.json {
+        let value = serde_json::json!({
+            "folder": args.folder.display().to_string(),
+            "audit": audit,
+        });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        print_sources_audit(&args.folder, &audit);
+    }
+    if !audit.rejected.is_empty() {
+        bail!(t!(
+            "calibrate.err_sources_rejected",
+            count = audit.rejected.len()
+        ));
+    }
+    Ok(())
+}
+
+fn rejection_text(reason: RejectionReason) -> String {
+    match reason {
+        RejectionReason::MissingFromSources => t!("calibrate.sources_reason_missing_entry"),
+        RejectionReason::UndeclaredLicense => t!("calibrate.sources_reason_undeclared_license"),
+        RejectionReason::MissingSource => t!("calibrate.sources_reason_missing_source"),
+        RejectionReason::DuplicateEntry => t!("calibrate.sources_reason_duplicate"),
+    }
+}
+
+fn print_sources_audit(folder: &Path, audit: &SourcesAuditReport) {
+    println!(
+        "{}",
+        t!(
+            "calibrate.sources_summary",
+            folder = folder.display(),
+            total = audit.total_images,
+            publishable = audit.publishable.len(),
+            local_only = audit.local_only.len(),
+            rejected = audit.rejected.len()
+        )
+    );
+    if !audit.unknown_dirs.is_empty() {
+        println!(
+            "{}",
+            t!(
+                "calibrate.sources_unknown_dirs",
+                dirs = audit.unknown_dirs.join(", ")
+            )
+        );
+    }
+    if !audit.publishable.is_empty() {
+        println!();
+        println!(
+            "{}",
+            t!(
+                "calibrate.sources_publishable_title",
+                count = audit.publishable.len()
+            )
+        );
+        for item in &audit.publishable {
+            println!(
+                "  - {}",
+                t!(
+                    "calibrate.sources_item",
+                    path = item.relative_path,
+                    license = item.license,
+                    source = item.source
+                )
+            );
+        }
+    }
+    if !audit.local_only.is_empty() {
+        println!();
+        println!(
+            "{}",
+            t!(
+                "calibrate.sources_local_title",
+                count = audit.local_only.len()
+            )
+        );
+        for item in &audit.local_only {
+            println!(
+                "  - {}",
+                t!(
+                    "calibrate.sources_item",
+                    path = item.relative_path,
+                    license = item.license,
+                    source = item.source
+                )
+            );
+        }
+    }
+    if !audit.rejected.is_empty() {
+        println!();
+        println!(
+            "{}",
+            t!(
+                "calibrate.sources_rejected_title",
+                count = audit.rejected.len()
+            )
+        );
+        for item in &audit.rejected {
+            println!(
+                "  - {}",
+                t!(
+                    "calibrate.sources_rejected_item",
+                    path = item.relative_path,
+                    reason = rejection_text(item.reason)
+                )
+            );
+        }
+    }
+}
 
 /// Loads `AnalyzeThresholds` from a JSON file. Missing fields keep their default; unknown ones are
 /// an error.
@@ -335,5 +512,46 @@ mod tests {
         let bad = dir.path().join("bad.json");
         std::fs::write(&bad, r#"{ "uncertain_belw": 0.7 }"#).unwrap();
         assert!(load_thresholds(&bad).is_err());
+    }
+
+    #[test]
+    fn check_sources_lists_publishable_and_rejects_unlicensed() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = dir.path().join("photo");
+        std::fs::create_dir_all(&photo).unwrap();
+        write_png(&photo, "a.png");
+        write_png(&photo, "b.png");
+        std::fs::write(
+            photo.join("SOURCES.md"),
+            "| file | source | license |\n| --- | --- | --- |\n| a.png | Wikimedia | CC0 |\n",
+        )
+        .unwrap();
+
+        let err = run_command(CalibrateArgs {
+            folder: dir.path().to_path_buf(),
+            check_sources: true,
+            publish_fixtures: None,
+            json: false,
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("1"));
+
+        std::fs::write(
+            photo.join("SOURCES.md"),
+            "| file | source | license |\n| --- | --- | --- |\n| a.png | Wikimedia | CC0 |\n| b.png | Artist | CC-BY-4.0 |\n",
+        )
+        .unwrap();
+
+        let dest = tempfile::tempdir().unwrap();
+        run_command(CalibrateArgs {
+            folder: dir.path().to_path_buf(),
+            check_sources: false,
+            publish_fixtures: Some(dest.path().to_path_buf()),
+            json: false,
+        })
+        .unwrap();
+        assert!(dest.path().join("photo/a.png").is_file());
+        assert!(!dest.path().join("photo/b.png").exists());
+        assert!(dest.path().join("LICENSES.md").is_file());
     }
 }

@@ -223,5 +223,19 @@
   "cut.method_auto_ai_transparent": "Method: ai (border is already mostly transparent; color keying skipped).",
   "cut.method_auto_ai": "Method: ai (border is not uniform: {coverage} % coverage around {color}, dispersion {dispersion}).",
   "cut.method_explicit_key": "Method: key (forced by --method key; border {color}, {coverage} % coverage).",
-  "cut.warn_key_non_uniform": "Warning: the background border is not uniform ({coverage} % coverage around {color}, dispersion {dispersion}); keying may leave artifacts. Try --method ai."
+  "cut.warn_key_non_uniform": "Warning: the background border is not uniform ({coverage} % coverage around {color}, dispersion {dispersion}); keying may leave artifacts. Try --method ai.",
+  "calibrate.sources_summary": "Source audit for `{folder}`: {total} images ({publishable} publishable CC0/PD, {local_only} local-only, {rejected} rejected)",
+  "calibrate.sources_unknown_dirs": "Note: ignored subdirectories that are not class names: {dirs}",
+  "calibrate.sources_publishable_title": "Publishable (CC0 / Public Domain) ({count}):",
+  "calibrate.sources_local_title": "Local-only (non-CC0/PD license) ({count}):",
+  "calibrate.sources_rejected_title": "Rejected (missing or undeclared license/source) ({count}):",
+  "calibrate.sources_item": "{path} — license: {license} (source: {source})",
+  "calibrate.sources_rejected_item": "{path}: {reason}",
+  "calibrate.sources_reason_missing_entry": "no matching entry in SOURCES.md",
+  "calibrate.sources_reason_undeclared_license": "license is missing, empty or placeholder (TODO/unknown)",
+  "calibrate.sources_reason_missing_source": "CC0/PD entry is missing an origin/source",
+  "calibrate.sources_reason_duplicate": "duplicate entry in SOURCES.md",
+  "calibrate.err_sources_rejected": "{count} file(s) lack declared license metadata in SOURCES.md",
+  "calibrate.published_ok": "Copied {count} CC0/Public-Domain fixture(s) to `{dest}` and wrote `{licenses}`",
+  "calibrate.err_publish_failed": "Could not publish CC0/PD fixtures into `{dest}`: {error}"
 }

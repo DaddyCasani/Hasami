@@ -223,5 +223,19 @@
   "cut.method_auto_ai_transparent": "Método: ai (el borde ya es mayoritariamente transparente; no se usa keying).",
   "cut.method_auto_ai": "Método: ai (el borde no es uniforme: cobertura {coverage} % sobre {color}, dispersión {dispersion}).",
   "cut.method_explicit_key": "Método: key (forzado con --method key; borde {color}, cobertura {coverage} %).",
-  "cut.warn_key_non_uniform": "Aviso: el fondo del borde no es uniforme (cobertura {coverage} % sobre {color}, dispersión {dispersion}); el recorte por color puede dejar artefactos. Prueba --method ai."
+  "cut.warn_key_non_uniform": "Aviso: el fondo del borde no es uniforme (cobertura {coverage} % sobre {color}, dispersión {dispersion}); el recorte por color puede dejar artefactos. Prueba --method ai.",
+  "calibrate.sources_summary": "Auditoría de fuentes de `{folder}`: {total} imágenes ({publishable} publicables CC0/DP, {local_only} solo locales, {rejected} rechazadas)",
+  "calibrate.sources_unknown_dirs": "Nota: subcarpetas ignoradas que no corresponden a clases: {dirs}",
+  "calibrate.sources_publishable_title": "Publicables (CC0 / Dominio público) ({count}):",
+  "calibrate.sources_local_title": "Solo locales (licencia distinta de CC0/DP) ({count}):",
+  "calibrate.sources_rejected_title": "Rechazadas (sin licencia u origen declarado) ({count}):",
+  "calibrate.sources_item": "{path} — licencia: {license} (origen: {source})",
+  "calibrate.sources_rejected_item": "{path}: {reason}",
+  "calibrate.sources_reason_missing_entry": "sin entrada en SOURCES.md",
+  "calibrate.sources_reason_undeclared_license": "licencia ausente, vacía o provisional (TODO/unknown)",
+  "calibrate.sources_reason_missing_source": "entrada CC0/DP sin origen declarado",
+  "calibrate.sources_reason_duplicate": "entrada duplicada en SOURCES.md",
+  "calibrate.err_sources_rejected": "{count} archivo(s) no tienen licencia declarada en SOURCES.md",
+  "calibrate.published_ok": "Copiado(s) {count} archivo(s) CC0/Dominio público a `{dest}` y generado `{licenses}`",
+  "calibrate.err_publish_failed": "No se pudieron publicar los archivos CC0/DP en `{dest}`: {error}"
 }

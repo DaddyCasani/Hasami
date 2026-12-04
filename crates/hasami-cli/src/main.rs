@@ -116,6 +116,8 @@ enum Command {
     Process(process_cmd::ProcessArgs),
     /// Measure an image and say whether (and with which preset) it is worth vectorizing.
     Analyze(analyze_cmd::AnalyzeArgs),
+    /// Calibrate `analyze` on a `<folder>/<class>/` dataset or audit `SOURCES.md` licenses.
+    Calibrate(calibrate_cmd::CalibrateArgs),
     /// Trace an image (or every image in a folder) to a clean SVG for Figma.
     Vectorize(vectorize_cmd::VectorizeArgs),
     /// Manage the model catalog and cache.
@@ -526,6 +528,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Upscale(args) => upscale_cmd::run(config, args).await,
         Command::Process(args) => process_cmd::run(config, args).await,
         Command::Analyze(args) => analyze_cmd::run(args),
+        Command::Calibrate(args) => calibrate_cmd::run_command(args),
         Command::Vectorize(args) => vectorize_cmd::run(args),
         Command::Models(cmd) => cmd_models(config, cmd).await,
         Command::Doctor(args) => cmd_doctor(config, args),
